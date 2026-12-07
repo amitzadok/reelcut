@@ -20,8 +20,9 @@ from conftest import NODE, ROOT, make_index, needs_node, seg
 
 TIMING = ROOT / "reelcut" / "web" / "static" / "timing.js"
 LIVE = ROOT / "reelcut" / "web" / "static" / "live.js"
+PROBES = [-0.2, 0.0, 0.13, 0.5, 0.77, 1.0, 1.3]   # moments of a shot (0 = its in-point, 1 = its out-point) where levels are compared
 SCRIPT = """
-const RC = require(process.argv[1]);
+const RC = require(process.argv[1]), PROBES = %s;
 const cases = JSON.parse(require("fs").readFileSync(0, "utf8"));
 console.log(JSON.stringify(cases.map(({ plan, clips, styles }) => ({
   timeline: RC.timeline(plan).map((x) => [x.start, x.dur]),
@@ -29,10 +30,14 @@ console.log(JSON.stringify(cases.map(({ plan, clips, styles }) => ({
   total: RC.totalDur(plan),
   words: RC.outputWords(plan, clips),
   captions: styles.map((st) => RC.captionEvents(plan, clips, st)),
+  levels: plan.segments.map((s) => { const tidy = { ...s, levels: RC.tidyLevels(s) }; return [tidy.levels, PROBES.map((u) => RC.levelAt(tidy, s.start + u * (s.end - s.start)))]; }),
 }))));
-"""
-# subtitle styles that lay the same words out differently: lines of one word and of many, big and small letters
-STYLES = [{}, {"max_words": 1, "size": 112, "punct": True, "lead": 0.12}, {"max_words": 5, "size": 60, "lead": 0}]
+""" % json.dumps(PROBES)
+# subtitle styles that lay the same words out differently: lines of one word and of many, big and small
+# letters, at the bottom, at the top and in the middle of the frame
+STYLES = [{}, {"max_words": 1, "size": 112, "punct": True, "lead": 0.12, "position": "top", "box": True},
+          {"max_words": 5, "size": 61, "lead": 0, "position": "center"}]
+TEXTS = ["עקבו", "כך עורכים רילז ב-30 שניות", "שורה ראשונה\nושורה שנייה ארוכה יותר מהראשונה", "Follow for more tips like this one, every single week"]
 TRANSITIONS = ["cut", "cut", "cut", "fade", "dissolve", "slideleft", "zoomin"]
 
 
@@ -43,9 +48,18 @@ def random_plan(rng: random.Random, index: dict) -> EditPlan:
         dur = index["clips"][cid]["duration"]
         start = round(rng.uniform(0, dur - 0.5), 2)
         end = round(min(dur, start + rng.uniform(0.15, 4.0)), 2)
+        # level points as the editor leaves them, and as a careless revision might: out of order, outside the shot
+        levels = [{"t": round(rng.uniform(start - 1, end + 1), 2), "v": round(rng.uniform(-0.2, 2.3), 2)}
+                  for _ in range(rng.choice([0, 0, 1, 2, 4, 7]))]
         segs.append(seg(cid, start, end, keep_audio=rng.random() < 0.8, speed=rng.choice([0.5, 0.75, 1, 1, 1, 1.25, 1.5, 2]),
-                        transition=rng.choice(TRANSITIONS), transition_duration=round(rng.uniform(0.05, 1.8), 2)))
-    return EditPlan.model_validate({"title": "", "concept": "", "segments": segs, "overlays": [], "captions": True,
+                        transition=rng.choice(TRANSITIONS), transition_duration=round(rng.uniform(0.05, 1.8), 2),
+                        volume=round(rng.uniform(0, 2), 2), levels=levels))
+    texts = []
+    for _ in range(rng.choice([0, 1, 2, 3])):
+        at = round(rng.uniform(0, 8), 2)
+        texts.append({"text": rng.choice(TEXTS), "start": at, "end": round(at + rng.uniform(0.4, 4), 2),
+                      "position": rng.choice(["top", "center", "bottom"]), "style": rng.choice(["hook", "label", "cta"])})
+    return EditPlan.model_validate({"title": "", "concept": "", "segments": segs, "overlays": texts, "captions": True,
                                     "music_mood": None, "ig_caption": "", "hashtags": [], "cover_time": 0, "notes": ""})
 
 
@@ -64,7 +78,7 @@ def test_python_and_javascript_agree_on_timing(tmp_path):
     assert out.returncode == 0, out.stderr
     results = json.loads(out.stdout)
     assert len(results) == len(plans)
-    spoken = shown = 0
+    spoken = shown = moved = drawn = 0
     for p, js in zip(plans, results):
         assert [v for row in js["timeline"] for v in row] == pytest.approx([v for row in p.timeline() for v in row], abs=1e-9)
         assert js["transitions"] == pytest.approx([p.transition_at(i) for i in range(len(p.segments))], abs=1e-9)
@@ -80,9 +94,20 @@ def test_python_and_javascript_agree_on_timing(tmp_path):
             assert [(e["words"], e["hi"]) for e in js_events] == [(e["words"], e["hi"]) for e in py_events]
             assert [e["start"] for e in js_events] == pytest.approx([e["start"] for e in py_events], abs=1e-9)
             assert [e["end"] for e in js_events] == pytest.approx([e["end"] for e in py_events], abs=1e-9)
+            # and a line that moves out of the way of an on-screen text moves just as far in both
+            assert [e["shift"] for e in js_events] == [e["shift"] for e in py_events]
             shown += len(py_events)
+            moved += sum(1 for e in py_events if e["shift"])
+        # the level line of every shot: the same points after tidying, the same level at the same moments
+        for s, (js_points, js_levels) in zip(p.segments, js["levels"]):
+            s = s.model_copy(deep=True)
+            s.tidy_levels()
+            assert all(s.start <= q.t <= s.end and 0 <= q.v <= 2 for q in s.levels)
+            assert [v for q in js_points for v in (q["t"], q["v"])] == pytest.approx([v for q in s.levels for v in (q.t, q.v)], abs=1.5e-3)
+            assert js_levels == pytest.approx([s.level_at(s.start + u * (s.end - s.start)) for u in PROBES], abs=3e-3)
+            drawn += len(s.levels)
     assert spoken > 300      # the comparison really covered words, not only empty lists
-    assert shown > 900
+    assert shown > 900 and moved > 100 and drawn > 300
 
 
 @needs_node

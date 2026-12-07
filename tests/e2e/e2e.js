@@ -44,7 +44,7 @@ const NAME = 'boker-bayam';
      The rows keep clear of the texts and the subtitles: in a file they are part of the picture,
      in the live view they are laid over it. */
   const GRID = [];
-  for (const y of [0.04, 0.09, 0.14, 0.28, 0.34, 0.4, 0.46, 0.78, 0.84, 0.9, 0.96]) for (let x = 0.1; x < 1; x += 0.2) GRID.push([x, y]);
+  for (const y of [0.04, 0.09, 0.14, 0.28, 0.34, 0.4, 0.46, 0.84, 0.9, 0.96]) for (let x = 0.1; x < 1; x += 0.2) GRID.push([x, y]);
   const fileColours = (url, t) => page.evaluate(async ({ url, t, pts }) => {
     const v = document.createElement('video');
     v.muted = true; v.preload = 'auto'; v.src = url;
@@ -356,6 +356,70 @@ const NAME = 'boker-bayam';
   await saved();
   p = await project();
   check('two undos bring the sound back as it was', p.plan.segments[ai].keep_audio === true && p.plan.segments[ai].volume === 1);
+
+  // ---------------------------------------------------------------- level points: the sound goes down and up inside one piece
+  const seg0 = p.plan.segments[ai];
+  const aclip = () => page.locator(`.aclip[data-i="${ai}"]`).boundingBox();
+  const dotAt = async (k) => { const b = await page.locator(`.aclip[data-i="${ai}"] .lpt[data-k="${k}"]`).boundingBox(); return [b.x + b.width / 2, b.y + b.height / 2]; };
+  const levels = async () => (await project()).plan.segments[ai].levels;
+  let bx = await aclip();
+  await page.mouse.dblclick(bx.x + bx.width * 0.5, bx.y + bx.height * 0.5);
+  await saved();
+  let pts = await levels();
+  check('a double click on the level line puts a point there, and one on each edge of the piece',
+    pts.length === 3 && Math.abs(pts[0].t - seg0.start) < 0.011 && Math.abs(pts[2].t - seg0.end) < 0.011
+    && Math.abs(pts[1].t - (seg0.start + seg0.end) / 2) < 0.1 && pts.every((q) => q.v === 1), JSON.stringify(pts));
+  let [dx, dy] = await dotAt(1);
+  await page.mouse.move(dx, dy);
+  await page.mouse.down(); await page.mouse.move(dx, dy + 14, { steps: 5 });
+  const tip = await page.locator('.lptip').innerText();
+  check('while it is dragged, the point shows its level and its moment', /^\d+% · \d\d:\d\d\.\d$/.test(tip), tip);
+  await page.mouse.up();
+  await saved();
+  pts = await levels();
+  check('dragging the point down makes a dip', pts.length === 3 && pts[1].v < 0.75 && pts[1].v > 0.1 && pts[0].v === 1 && pts[2].v === 1, JSON.stringify(pts));
+  check('the lane shows the range of levels', (await page.locator(`.aclip[data-i="${ai}"] .pct`).innerText()) === `${Math.round(pts[1].v * 100)}–100%`,
+    await page.locator(`.aclip[data-i="${ai}"] .pct`).innerText());
+  // heard at once: around the point the piece plays at the level of the line
+  const reelT = (t) => page.evaluate(({ i, t }) => { const x = S.plan.segments[i]; return RC.timeline(S.plan)[i].start + (t - x.start) / (x.speed || 1); }, { i: ai, t });
+  const dipAt = await reelT(pts[1].t);
+  await seek(dipAt - 0.3);
+  await page.keyboard.press('Space');
+  await page.waitForFunction((t) => S.live.time > t, dipAt - 0.05, { timeout: 15000 });
+  const got = await page.evaluate((i) => {
+    const d = S.live.debug(), x = S.plan.segments[i], el = d.elements.find((e) => !e.paused && e.key.startsWith(x.clip_id + '#'));
+    return el ? [el.level, RC.levelAt(x, el.t)] : null;
+  }, ai);
+  await page.keyboard.press('Space');
+  check('the live view follows the line', !!got && Math.abs(got[0] - got[1]) < 0.06 && got[0] < 0.9, JSON.stringify(got));
+  await shot('07a-level-points');
+  // a cut through the dip: both halves keep the line, with a point on the new edge of each
+  await page.evaluate((t) => setPlayhead(t), dipAt);
+  await page.keyboard.press('KeyS');
+  await saved();
+  p = await project();
+  const [half1, half2] = [p.plan.segments[ai].levels, p.plan.segments[ai + 1].levels];
+  check('a cut keeps the line on both sides', half1.length === 2 && half2.length === 2 && Math.abs(half1[1].v - pts[1].v) < 0.03 && Math.abs(half2[0].v - pts[1].v) < 0.03
+    && half1[0].v === 1 && half2[1].v === 1, JSON.stringify([half1, half2]));
+  await page.keyboard.press('Control+KeyZ');
+  await saved();
+  // a double click on a point removes it; with no slope left the piece is back to one level
+  [dx, dy] = await dotAt(1);
+  await page.mouse.dblclick(dx, dy);
+  await saved();
+  p = await project();
+  check('a double click on a point removes it', p.plan.segments[ai].levels.length === 0 && p.plan.segments[ai].volume === 1, JSON.stringify(p.plan.segments[ai].levels));
+  // the ready-made slopes of the sound tool
+  await page.click('#fade-in');
+  await page.click('#fade-out');
+  await saved();
+  pts = await levels();
+  check('the fade buttons start the piece from silence and end it in silence', pts.length === 4 && pts[0].v === 0 && pts[3].v === 0 && pts[1].v === 1 && pts[2].v === 1
+    && Math.abs(pts[0].t - seg0.start) < 0.011 && Math.abs(pts[3].t - seg0.end) < 0.011 && pts[1].t - pts[0].t > 0.2 && pts[3].t - pts[2].t > 0.2, JSON.stringify(pts));
+  await page.click('#pts-clear');
+  await saved();
+  p = await project();
+  check('removing the points brings back one level', p.plan.segments[ai].levels.length === 0 && p.plan.segments[ai].volume === 1);
   const mb = await page.locator('.mus').boundingBox(), keyM = p.render_key;
   await page.mouse.move(mb.x + 200, mb.y + mb.height / 2);
   await page.mouse.down(); await page.mouse.move(mb.x + 200, mb.y + mb.height / 2 - 6, { steps: 3 }); await page.mouse.up();
@@ -533,6 +597,55 @@ const NAME = 'boker-bayam';
   await shot('14-style');
   await page.goto(BASE + '/');
   await page.waitForSelector('.pcard');
+
+  // ---------------------------------------------------------------- the windows can be resized, the timeline most of all
+  await page.goto(`${BASE}/#/p/${NAME}`);
+  await page.waitForSelector('.tclip');
+  const size = (sel) => page.evaluate((q) => { const r = document.querySelector(q).getBoundingClientRect(); return [r.width, r.height]; }, sel);
+  const pull = async (sel, mx, my) => {
+    const b = await page.locator(sel).boundingBox(), x = b.x + b.width / 2, y = b.y + b.height / 2;
+    await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x + mx, y + my, { steps: 6 }); await page.mouse.up();
+    await page.waitForTimeout(250);
+  };
+  const [, tl0] = await size('#tl'), [, lane0] = await size('.track.h-sound'), [, pic0] = await size('.track.h-video'), [panel0] = await size('#panel');
+  await pull('.rz-tl', 0, -220);
+  check('dragging its upper border makes the timeline taller', Math.abs((await size('#tl'))[1] - tl0 - 220) < 4, `${tl0} -> ${(await size('#tl'))[1]}`);
+  const [, lane1] = await size('.track.h-sound'), [, pic1] = await size('.track.h-video');
+  check('the extra height goes to the lanes, the sound lane most of all', lane1 > lane0 + 90 && pic1 > pic0 + 50 && lane1 - lane0 > pic1 - pic0, `sound ${lane0} -> ${lane1}, picture ${pic0} -> ${pic1}`);
+  await pull('.rz-panel', -90, 0);
+  check('the tools panel can be made wider', Math.abs((await size('#panel'))[0] - panel0 - 90) < 4, `${panel0} -> ${(await size('#panel'))[0]}`);
+  const [view0] = await size('#viewer');
+  await pull('.rz-viewer', -60, 0);
+  check('and so can the viewer', Math.abs((await size('#viewer'))[0] - view0 - 60) < 4, `${view0} -> ${(await size('#viewer'))[0]}`);
+  await shot('15-tall-timeline');
+  await page.reload();
+  await page.waitForSelector('.tclip');
+  check('the sizes are remembered', Math.abs((await size('#tl'))[1] - tl0 - 220) < 4 && Math.abs((await size('#panel'))[0] - panel0 - 90) < 4);
+  for (const k of ['tl', 'panel', 'viewer']) { await page.dblclick(`.rz-${k}`); await page.waitForTimeout(150); }
+  check('a double click on a border puts it back', Math.abs((await size('#tl'))[1] - tl0) < 2 && Math.abs((await size('#panel'))[0] - panel0) < 2 && Math.abs((await size('#viewer'))[0] - view0) < 2);
+  await page.click('#cmd-tall');
+  await page.waitForTimeout(200);
+  check('the button on the timeline makes it tall in one click', (await size('#tl'))[1] > tl0 + 150, `${(await size('#tl'))[1]}`);
+  await page.click('#cmd-tall');
+  await page.waitForTimeout(200);
+  check('and back', Math.abs((await size('#tl'))[1] - tl0) < 2);
+
+  // ---------------------------------------------------------------- "bottom" is low in the frame, and the subtitles keep clear of it
+  await liveReady();
+  await page.evaluate(() => edit((pl) => {
+    pl.overlays = [{ text: 'עקבו לעוד\nטיפים כאלה', start: 0, end: RC.totalDur(pl), position: 'bottom', style: 'cta', animation: 'none' }];
+    pl.captions = true;
+  }));
+  await page.evaluate(() => putSettings({ style: { ...S.project.style, position: 'bottom', size: 84, max_words: 3, box: false } }).then(() => refreshMeta()).then(() => syncLive()));
+  const spokenAt = await page.evaluate(() => { const w = RC.outputWords(S.plan, S.index.clips); return w.length ? w[0].start + 0.05 : null; });
+  await seek(spokenAt);
+  const place = await page.evaluate(() => {
+    const frame = document.querySelector('.lv').getBoundingClientRect(), rel = (el) => { const r = el.getBoundingClientRect(); return [(r.top - frame.top) / frame.height, (r.bottom - frame.top) / frame.height]; };
+    return { text: rel(document.querySelector('.lv-ov.at-bottom')), cap: rel(document.querySelector('.lv-cap > span')), shift: S.live.debug().caption.shift };
+  });
+  check('a text at the bottom sits low in the frame', Math.abs(place.text[1] - 1520 / 1920) < 0.01 && place.text[0] > 0.68, JSON.stringify(place.text));
+  check('the subtitle moved up, clear of the text', place.shift > 10 && place.cap[1] < place.text[0], JSON.stringify(place));
+  await shot('16-bottom-text');
 
   // ---------------------------------------------------------------- the server refuses other websites
   const foreign = await page.request.post(`${BASE}/api/projects/${NAME}/render`, { data: {}, headers: { Origin: 'https://example.com' } });

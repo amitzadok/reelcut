@@ -71,6 +71,7 @@ const IC = {
   mute: '<path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="m23 9-6 6M17 9l6 6"/>',
   look: '<path d="M12 2.7 6.3 8.4a8 8 0 1 0 11.4 0z"/>',
   trans: '<rect x="2" y="6" width="11" height="12" rx="2"/><path d="M17 6h3a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-3"/>',
+  tall: '<path d="M12 3v18M7 8l5-5 5 5M7 16l5 5 5-5"/>',
   help: '<circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01"/>',
   back: '<path d="M9 18l6-6-6-6"/>',
   wave: '<path d="M3 10v4M7.5 6v12M12 3v18M16.5 7v10M21 10v4"/>',
@@ -159,13 +160,14 @@ const PERF = { views: "צפיות", reach: "חשיפה", likes: "לייקים", 
 const KEYS = [
   ["רווח", "ניגון ועצירה"], ["S", "חיתוך הקטע במקום הסמן"], ["D", "שכפול הנבחר"], ["Delete", "מחיקת הנבחר"],
   ["⌘Z", "ביטול הפעולה האחרונה"], ["⇧⌘Z", "ביצוע שוב"], ["← →", "פריים אחד (עם Shift: שנייה)"], ["Esc", "ביטול הבחירה"],
-  ["⌘ + גלגלת", "הגדלה והקטנה של ציר הזמן"], ["גרירת קצה של קטע", "קיצור או הארכה"], ["גרירת קטע", "שינוי הסדר"], ["Alt בזמן גרירה", "בלי הצמדה לקצב המוזיקה"],
+  ["⌘ + גלגלת", "הגדלה והקטנה של ציר הזמן"], ["גרירת קצה של קטע", "קיצור או הארכה"], ["גרירת קטע", "שינוי הסדר"], ["Alt בזמן גרירה", "בלי הצמדה (לקצב, לסמן, ל-100%)"],
+  ["לחיצה כפולה על קו הסאונד", "נקודת עוצמה חדשה"], ["לחיצה כפולה על נקודה", "מחיקת הנקודה"],
 ];
 
 // ================================================================== timing (timing.js mirrors plan.py)
 const { outDur, transAt, timeline, totalDur } = RC;
 function normalize(pl) {
-  for (const s of pl.segments) { s.transition ??= "cut"; s.transition_duration ??= 0.4; s.zoom ??= "none"; s.look ??= "none"; s.volume ??= 1; }
+  for (const s of pl.segments) { s.transition ??= "cut"; s.transition_duration ??= 0.4; s.zoom ??= "none"; s.look ??= "none"; s.volume ??= 1; s.levels ??= []; }
   for (const o of pl.overlays) o.animation ??= "fade";
   pl.fade_in ??= false; pl.fade_out ??= false;
   return pl;
@@ -180,6 +182,7 @@ const S = {
   renderKey: null,                                   // fingerprint of the saved edit; a render is fresh when it carries the same one
   draft: { chat: "", settings: null, perf: null },   // what the user typed and did not send/save yet
   music: null, peaks: {}, brand: null, csv: null, trk: null, preRevise: null, styleT: null,
+  tap: null, pt: null,                               // the sound lane: the last click (for double clicks) and the point being dragged
   openMsgs: new Set(), openNotes: false, src: null,  // src: the source player of the piece being trimmed (kept across redraws)
 };
 
@@ -409,15 +412,68 @@ function renderProject() {
     fill(app, top, onboarding());
   } else {
     fill(app, top,
-      h("div", { class: "editor" },
+      h("div", { class: "editor", id: "editor" },
         h("aside", { class: "panel", id: "panel" }),
         h("section", { class: "viewer", id: "viewer" }),
         h("section", { class: "insp", id: "insp" }),
-        h("section", { class: "tlwrap", id: "tl" })));
+        h("section", { class: "tlwrap", id: "tl" }),
+        divider("tl"), divider("panel"), divider("viewer")));
+    applyLayout();
     startLive();
     renderViewer(); renderTools(); renderStage(); renderTimeline();
   }
   renderTop();
+}
+
+// ---- the sizes of the windows: the borders between them can be dragged, and the sizes are remembered on this computer
+const LAYOUT_KEY = "reelcut.layout";
+const LAYOUT = (() => { try { return JSON.parse(localStorage.getItem(LAYOUT_KEY)) || {}; } catch { return {}; } })();  // {tl, panel, viewer}: px
+const PANE = { tl: "#tl", panel: "#panel", viewer: "#viewer" };
+function layoutLimits() {
+  const ed = $("#editor"), w = ed.clientWidth, hgt = ed.clientHeight;
+  const panel = [300, Math.max(300, Math.min(700, w - 560))], pw = clamp(LAYOUT.panel ?? 384, ...panel);
+  return { tl: [TL_H, Math.max(TL_H, hgt - 140)], panel, viewer: [200, Math.max(200, w - pw - 280)] };
+}
+function applyLayout() {
+  const ed = $("#editor");
+  if (!ed) return;
+  const lim = layoutLimits();
+  for (const k of Object.keys(PANE)) {
+    if (LAYOUT[k] == null) ed.style.removeProperty(`--${k}-size`);
+    else ed.style.setProperty(`--${k}-size`, clamp(LAYOUT[k], ...lim[k]) + "px");
+  }
+}
+function setLayout(k, px) {
+  if (px == null) delete LAYOUT[k]; else LAYOUT[k] = Math.round(clamp(px, ...layoutLimits()[k]));
+  applyLayout();
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(LAYOUT)); } catch { /* private window: the size holds until the page is closed */ }
+}
+const tallTimeline = () => !!$("#tl") && $("#tl").clientHeight > TL_H + 40;
+function toggleTallTimeline() { setLayout("tl", tallTimeline() ? null : Math.round($("#editor").clientHeight * 0.58)); renderTimeline(); }
+function divider(k) {
+  const el = h("div", { class: `rz rz-${k}`, title: "גרירה משנה את גודל החלון · לחיצה כפולה מחזירה אותו לגודל הרגיל" });
+  el.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const box = $(PANE[k]).getBoundingClientRect(), size0 = k === "tl" ? box.height : box.width, x0 = e.clientX, y0 = e.clientY;
+    let moved = false, raf = 0;
+    const onMove = (ev) => {
+      // the timeline grows upwards; the side windows grow to the left, since the page runs right to left
+      const d = k === "tl" ? y0 - ev.clientY : x0 - ev.clientX;
+      if (!moved && Math.abs(d) < 3) return;
+      if (!moved) { moved = true; document.body.classList.add(k === "tl" ? "rz-row" : "rz-col"); }
+      setLayout(k, size0 + d);
+      if (!raf) raf = requestAnimationFrame(() => { raf = 0; renderTimeline(); });
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
+      document.body.classList.remove("rz-row", "rz-col");
+      if (moved) renderTimeline();
+    };
+    window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
+  });
+  el.addEventListener("dblclick", () => { setLayout(k, null); renderTimeline(); });
+  return el;
 }
 
 function onboarding() {
@@ -811,6 +867,7 @@ function soundTool() {
   const idx = scopeIdx().filter((k) => hasSound(pl.segments[k]));
   const one = selSeg() != null && !S.allScope;
   const vol = common(idx, "volume"), on = idx.some((k) => pl.segments[k].keep_audio);
+  const drawn = idx.filter((k) => pl.segments[k].levels.length);   // pieces with level points on their line
   const musicIn = h("input", { type: "file", accept: "audio/*", class: "hidden", id: "musicfile", onchange: async () => {
     const fd = new FormData(); fd.append("file", musicIn.files[0]);
     try { await api("POST", `/api/projects/${enc()}/music`, fd); toast("המוזיקה נוספה"); await refreshMeta(); renderTimeline(); } catch (e) { toast(e.message, true); }
@@ -820,9 +877,18 @@ function soundTool() {
     scopeBar(),
     !idx.length ? h("p", { class: "muted small", style: { margin: 0 } }, one ? "בקטע הזה אין סאונד." : "בחומר אין סאונד.") : [
       sw(one ? "להשמיע את הסאונד של הקטע" : "להשמיע את הסאונד המקורי", on, (v) => setSegs(idx, "keep_audio", v)),
-      on ? slider("עוצמה", vol ?? pl.segments[idx[0]].volume, { min: 0, max: 2, step: 0.05, k: "segvol" }, (v) => setSegs(idx, "volume", v)) : null,
-      on && vol == null ? h("div", { class: "small muted" }, "לקטעים עוצמות שונות. הזזת המחוון תשווה ביניהם.") : null,
-      h("div", { class: "small muted" }, "אפשר גם ישירות בציר הזמן: גוררים את קו העוצמה שעל הקטע למעלה או למטה.")],
+      on && !(one && drawn.length) ? slider("עוצמה", vol ?? pl.segments[idx[0]].volume, { min: 0, max: 2, step: 0.05, k: "segvol" },
+        (v) => edit((q) => idx.forEach((k) => { q.segments[k].volume = v; q.segments[k].levels = []; }))) : null,
+      on && !one && drawn.length ? h("div", { class: "small muted" }, "על חלק מהקטעים יש נקודות עוצמה. הזזת המחוון תסיר אותן ותשווה את העוצמה בכל הקטעים.")
+        : on && vol == null && !drawn.length ? h("div", { class: "small muted" }, "לקטעים עוצמות שונות. הזזת המחוון תשווה ביניהם.") : null,
+      on && one ? [
+        drawn.length ? h("div", { class: "row", id: "ptsrow" }, h("span", { class: "small" }, `על הקטע ${pl.segments[idx[0]].levels.length} נקודות עוצמה`), h("div", { class: "grow" }),
+          h("button", { class: "btn sm ghost", id: "pts-clear", onclick: () => edit((q) => clearLevels(q.segments[idx[0]])) }, "הסרת הנקודות")) : null,
+        h("div", { class: "row" },
+          h("button", { class: "btn sm", id: "fade-in", title: "הסאונד של הקטע עולה בהדרגה בתחילתו", onclick: () => fadeSound(idx[0], "in") }, "פייד אין"),
+          h("button", { class: "btn sm", id: "fade-out", title: "הסאונד של הקטע יורד בהדרגה בסופו", onclick: () => fadeSound(idx[0], "out") }, "פייד אאוט"),
+          h("button", { class: "btn sm ghost", id: "pt-add", title: "נקודת עוצמה חדשה בדיוק במקום שבו עומד הסמן", onclick: () => pointAtPlayhead(idx[0]) }, icon("plus", 13), "נקודה במקום הסמן"))] : null,
+      on ? h("div", { class: "small muted" }, "בציר הזמן: גרירת הקו הלבן שעל הקטע משנה את העוצמה של כולו. לחיצה כפולה על הקו מוסיפה נקודה, גרירת נקודה יוצרת עלייה או ירידה, ולחיצה כפולה על נקודה מוחקת אותה.") : null],
     h("h3", {}, "מוזיקה"),
     p.music ? [
       h("div", { class: "row" }, h("span", { class: "chip one", title: p.music }, icon("music", 12), p.music),
@@ -976,6 +1042,7 @@ function edit(fn, opts = {}) {
 }
 function afterEdit(opts = {}) {
   S.manual = true;
+  for (const s of S.plan.segments) s.levels = RC.tidyLevels(s);  // points of a piece that was trimmed or cut stay inside it
   fixSel();
   scheduleSave();
   syncLive();
@@ -1256,16 +1323,33 @@ function frameNear(cid, t) {
   return best.url;
 }
 function thumbAspect(cid) { const c = S.index.clips[cid]; return c ? Math.min(1.78, c.display_w / c.display_h) : 0.56; }
-const LANES = { text: 28, video: 58, sound: 40, cc: 20, music: 32 };  // heights, px
+const LANE0 = { text: 28, video: 58, sound: 60, cc: 20, music: 32 }, TL_H = 284;  // lane heights, px, in a timeline of the standard height
+let LANES = { ...LANE0 };
+// a taller timeline gives its extra height to the lanes where precise work happens: sound first, then picture and music
+function sizeLanes(el) {
+  const extra = Math.max(0, (el.clientHeight || TL_H) - TL_H), v = Math.round(extra * 0.32), m = Math.round(extra * 0.2);
+  LANES = { ...LANE0, video: LANE0.video + v, music: LANE0.music + m, sound: LANE0.sound + extra - v - m };
+}
 // where the level line sits inside a lane block of height H: 0 at the bottom, `max` at the top
 const laneH = (k) => LANES[k] - 9;  // a block inside a lane: 4px above and below, and the lane's own border
 const levelY = (v, max, H) => 1 + (H - 3) * (1 - clamp(v / max, 0, 1));
+const levelStep = (H) => (H > 110 ? 0.01 : H > 60 ? 0.02 : 0.05);  // a taller lane gives finer steps
+const SVGNS = "http://www.w3.org/2000/svg";
+// the level line of a piece: straight lines through `pts` ([x, y] in the block's own pixels)
+function levelLine(pts, w, hgt) {
+  const svg = document.createElementNS(SVGNS, "svg"), ln = document.createElementNS(SVGNS, "polyline");
+  svg.setAttribute("class", "lvls"); svg.setAttribute("width", w); svg.setAttribute("height", hgt);
+  ln.setAttribute("points", pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "));
+  svg.append(ln);
+  return svg;
+}
 
 // The toolbar is drawn once per render; the tracks below it are redrawn on their own (drawTracks),
 // so dragging the zoom slider or a clip edge never replaces the control under the pointer.
 function renderTimeline() {
   const el = $("#tl");
   if (!el || !S.plan) return;
+  sizeLanes(el);
   const pl = S.plan, total = totalDur(pl);
   const sc0 = $(".tlscroll", el);
   const keepScroll = sc0 ? sc0.scrollLeft : 0;
@@ -1288,6 +1372,7 @@ function renderTimeline() {
     h("input", { type: "range", id: "zoomr", min: 8, max: 260, value: S.pps, style: { width: "110px" }, oninput: (e) => { S.pps = +e.target.value; drawTracks(); } }),
     h("button", { class: "btn icon ghost", title: "הגדלת ציר הזמן", onclick: () => zoomBy(1.3) }, icon("zin")),
     h("button", { class: "btn sm ghost", id: "cmd-fit", title: "כל הסרטון ברוחב המסך", onclick: () => { S.pps = null; renderTimeline(); } }, "התאמה לרוחב"),
+    h("button", { class: "btn icon ghost" + (tallTimeline() ? " on" : ""), id: "cmd-tall", title: tallTimeline() ? "ציר זמן בגובה הרגיל" : "ציר זמן גבוה, לעבודה מדויקת (אפשר גם לגרור את הגבול העליון שלו)", onclick: toggleTallTimeline }, icon("tall")),
     h("button", { class: "btn icon ghost" + (S.showKeys ? " on" : ""), title: "קיצורי מקלדת", onclick: () => { S.showKeys = !S.showKeys; renderTimeline(); } }, icon("help")));
 
   // lane headers: a name (it opens the lane's tool) and, where it makes sense, an on/off button
@@ -1344,7 +1429,7 @@ function drawTracks() {
   ruler.addEventListener("pointerdown", (e) => scrubStart(e, ruler));
 
   // texts
-  const ttrack = h("div", { class: "track h-text" });
+  const ttrack = h("div", { class: "track h-text", style: { height: LANES.text + "px" } });
   if (!pl.overlays.length) ttrack.append(h("span", { class: "addhint", onclick: addText }, "+ טקסט"));
   pl.overlays.forEach((o, i) => {
     const el2 = h("div", { class: "tov" + (S.sel && S.sel.kind === "ov" && S.sel.i === i ? " sel" : ""), title: o.text,
@@ -1355,12 +1440,12 @@ function drawTracks() {
   });
 
   // picture
-  const vtrack = h("div", { class: "track h-video" });
+  const vtrack = h("div", { class: "track h-video", style: { height: LANES.video + "px" } });
   pl.segments.forEach((s, i) => {
     const { start, dur } = tl[i];
     const w = Math.max(6, dur * pps);
     const strip = h("div", { class: "strip" });
-    const tw = Math.max(20, 50 * thumbAspect(s.clip_id));
+    const tw = Math.max(20, (LANES.video - 8) * thumbAspect(s.clip_id));
     const n = Math.max(1, Math.min(40, Math.ceil(w / tw)));
     for (let k = 0; k < n; k++) { const url = frameNear(s.clip_id, s.start + (s.end - s.start) * (k + 0.5) / n); if (url) strip.append(h("img", { src: url, style: { width: tw + "px", filter: LOOKS[s.look] ? LOOKS[s.look][1] : "none" }, draggable: "false" })); }
     const fx = [s.reframe === "track" ? "◎" : "", s.zoom !== "none" ? "⤢" : "", s.speed !== 1 ? `${s.speed}×` : ""].filter(Boolean).join(" ");
@@ -1381,25 +1466,35 @@ function drawTracks() {
     }
   });
 
-  // sound of the pieces: waveform, a level line to drag, a mute button
-  const atrack = h("div", { class: "track h-sound" }), AH = laneH("sound");
+  // sound of the pieces: waveform, a level line to drag (through the points the creator placed on it), a mute button
+  const atrack = h("div", { class: "track h-sound", style: { height: LANES.sound + "px" } }), AH = laneH("sound");
   pl.segments.forEach((s, i) => {
     const { start, dur } = tl[i];
     const w = Math.max(6, dur * pps), has = hasSound(s), on = has && s.keep_audio;
     const kids = [];
     if (on) {
-      const pk = S.peaks[s.clip_id];
+      const span = (s.end - s.start) / w, pk = S.peaks[s.clip_id];
       if (!pk) loadPeaks(s.clip_id);
       else if (pk.peaks && pk.peaks.length) {
-        const cv = h("canvas", { class: "awave" }), span = (s.end - s.start) / w;
-        drawWave(cv, Math.round(w), AH, (x) => peakAt(pk, s.start + x * span, s.start + (x + 1) * span) * s.volume, "rgba(130,170,255,.8)");
+        const cv = h("canvas", { class: "awave" });
+        drawWave(cv, Math.round(w), AH, (x) => peakAt(pk, s.start + x * span, s.start + (x + 1) * span) * RC.levelAt(s, s.start + (x + 0.5) * span), "rgba(130,170,255,.8)");
         kids.push(cv);
       }
-      kids.push(h("div", { class: "lvl", style: { top: `${levelY(s.volume, 2, AH)}px` } }));
+      const px = (t) => (t - s.start) / span, py = (v) => levelY(v, 2, AH) + 1;
+      const shown = s.levels.map((p, k) => [p, k]).filter(([p]) => p.t >= s.start - 1e-6 && p.t <= s.end + 1e-6);
+      kids.push(levelLine([[0, py(RC.levelAt(s, s.start))], ...shown.map(([p]) => [px(p.t), py(p.v)]), [w, py(RC.levelAt(s, s.end))]], w, AH));
+      for (const [p, k] of shown) {
+        const held = S.pt && S.pt.i === i && S.pt.k === k;
+        const dot = h("div", { class: "lpt" + (held ? " held" : ""), "data-k": k, title: "גרירה מזיזה את הנקודה · לחיצה כפולה מוחקת אותה", style: { left: clamp(px(p.t), 5, Math.max(5, w - 5)) + "px", top: clamp(py(p.v), 5, AH - 5) + "px" } });
+        dot.addEventListener("pointerdown", (e) => pointPointer(e, i, k));
+        kids.push(dot);
+        if (held) kids.push(h("span", { class: "lptip" + (px(p.t) > w - 96 ? " left" : "") + (py(p.v) < 22 ? " under" : ""), style: { left: px(p.t) + "px", top: py(p.v) + "px" } }, `${pct(p.v)} · ${tc(start + (p.t - s.start) / (s.speed || 1))}`));
+      }
     }
     if (has && w > 26) kids.push(h("button", { class: "spk", title: on ? "השתקת הקטע" : "החזרת הסאונד לקטע", onpointerdown: (e) => e.stopPropagation(), onclick: () => setSegs([i], "keep_audio", !s.keep_audio) }, icon(on ? "vol" : "mute", 11)));
-    if (w > (has ? 70 : 84)) kids.push(h("span", { class: "pct" + (has ? "" : " lone") }, !has ? "ללא סאונד" : on ? pct(s.volume) : "מושתק"));
-    const a = h("div", { class: "aclip" + (on ? "" : " off") + (cur === i ? " sel" : ""), "data-i": i, title: on ? "גרירה למעלה או למטה משנה את העוצמה" : null,
+    if (w > (has ? 70 : 84)) kids.push(h("span", { class: "pct" + (has ? "" : " lone") }, !has ? "ללא סאונד" : on ? levelLabel(s) : "מושתק"));
+    const a = h("div", { class: "aclip" + (on ? "" : " off") + (cur === i ? " sel" : ""), "data-i": i,
+      title: on ? "גרירה למעלה או למטה משנה את העוצמה · לחיצה כפולה מוסיפה נקודה על הקו" : null,
       style: { left: X(start) + "px", width: w + "px", height: AH + "px", zIndex: i + 1 } }, kids);
     a.addEventListener("pointerdown", (e) => levelPointer(e, i));
     atrack.append(a);
@@ -1412,7 +1507,7 @@ function drawTracks() {
   else ctrack.append(h("span", { class: "addhint" }, "הכתוביות כבויות"));
 
   // music: waveform (the track loops, as in the render), a tick on every beat, and its level line
-  const mtrack = h("div", { class: "track h-music" }), MH = laneH("music");
+  const mtrack = h("div", { class: "track h-music", style: { height: LANES.music + "px" } }), MH = laneH("music");
   if (S.project.music) {
     const mw = Math.max(10, Math.round(X(total) - 12));
     const cv = h("canvas", { class: "mwave" });
@@ -1551,21 +1646,75 @@ function clipPointer(e, i) {
   window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
 }
 
-// the sound lane: drag up/down = the piece's level, click = select the piece and open the sound tool
+// "80%", or "20–100%" when the level changes along the piece
+function levelLabel(s) {
+  if (!s.levels.length) return pct(s.volume);
+  const vs = s.levels.map((p) => p.v), lo = Math.min(...vs), hi = Math.max(...vs);
+  return hi - lo < 0.005 ? pct(hi) : h("bdi", { dir: "ltr" }, `${Math.round(lo * 100)}–${Math.round(hi * 100)}%`);
+}
+// the first point on a piece comes with a point on each edge of it, so pulling it makes a slope right away
+function addLevelPoint(s, t) {
+  const v = r2(RC.levelAt(s, t)), gap = 0.05;
+  t = r2(clamp(t, s.start, s.end));
+  if (!s.levels.length) s.levels = [{ t: s.start, v }, { t: s.end, v }];
+  if (s.levels.some((p) => Math.abs(p.t - t) < gap)) return s.levels.findIndex((p) => Math.abs(p.t - t) < gap);
+  s.levels.push({ t, v });
+  s.levels.sort((a, b) => a.t - b.t);
+  return s.levels.findIndex((p) => p.t === t);
+}
+// when the points that are left are all on one level, the piece goes back to a plain line at that level
+function dropLevelPoint(s, k) {
+  const last = s.levels.splice(k, 1)[0], left = s.levels;
+  if (left.every((p) => Math.abs(p.v - left[0].v) < 0.005)) { s.volume = left.length ? left[0].v : last.v; s.levels = []; }
+}
+// without points the piece has one level again: the loudest it had
+function clearLevels(s) { if (s.levels.length) { s.volume = Math.max(...s.levels.map((p) => p.v)); s.levels = []; } }
+function pointAtPlayhead(i) {
+  const tl = timeline(S.plan)[i], s = S.plan.segments[i];
+  if (S.playhead < tl.start - 0.001 || S.playhead > tl.start + tl.dur + 0.001) return toast("הסמן לא עומד על הקטע הזה");
+  edit((p) => addLevelPoint(p.segments[i], s.start + (S.playhead - tl.start) * (s.speed || 1)));
+}
+// a ready-made slope at the start or the end of a piece
+function fadeSound(i, side) {
+  edit((p) => {
+    const s = p.segments[i], len = Math.min(0.6 * (s.speed || 1), (s.end - s.start) / 3);
+    const top = s.levels.length ? Math.max(...s.levels.map((q) => q.v)) : s.volume || 1;
+    if (!s.levels.length) s.levels = [{ t: s.start, v: top }, { t: s.end, v: top }];
+    const a = side === "in" ? s.start : s.end - len, b = side === "in" ? s.start + len : s.end;
+    const after = RC.levelAt(s, side === "in" ? b : a) || top;
+    s.levels = s.levels.filter((q) => q.t < a - 0.02 || q.t > b + 0.02);
+    s.levels.push(side === "in" ? { t: r2(a), v: 0 } : { t: r2(a), v: after }, side === "in" ? { t: r2(b), v: after } : { t: r2(b), v: 0 });
+    s.levels.sort((x, y) => x.t - y.t);
+  });
+}
+
+// the sound lane: drag up/down = the piece's level (the whole line), double click = a new point on
+// the line, click = select the piece and open the sound tool
 function levelPointer(e, i) {
   if (e.button !== 0) return;
   e.preventDefault();
   if (claudeBusy()) return;
-  const s0 = S.plan.segments[i], y0 = e.clientY, v0 = s0.volume, H = laneH("sound");
+  const s0 = S.plan.segments[i], y0 = e.clientY, v0 = s0.volume, pts0 = clone(s0.levels), H = laneH("sound"), step = levelStep(H);
   const live = hasSound(s0) && s0.keep_audio;
+  const box = e.currentTarget.getBoundingClientRect(), at = s0.start + clamp((e.clientX - box.left) / box.width, 0, 1) * (s0.end - s0.start);
+  const twice = live && S.tap && S.tap.i === i && e.timeStamp - S.tap.at < 400 && Math.hypot(e.clientX - S.tap.x, e.clientY - S.tap.y) < 6;
+  S.tap = { i, at: e.timeStamp, x: e.clientX, y: e.clientY };
+  if (twice) {
+    S.tap = null;
+    return edit((p) => { addLevelPoint(p.segments[i], at); S.sel = { kind: "seg", i }; });
+  }
   let moved = false;
   const onMove = (ev) => {
     const dy = ev.clientY - y0;
     if (!live || (!moved && Math.abs(dy) < 3)) return;
-    if (!moved) { snap(); moved = true; }
-    let v = Math.round(clamp(v0 - dy * 2 / H, 0, 2) * 20) / 20;
-    if (Math.abs(v - 1) < 0.08) v = 1;  // 100% is easy to land on
-    S.plan.segments[i].volume = v;
+    if (!moved) { snap(); moved = true; S.tap = null; }   // a drag is not the first half of a double click
+    const s = S.plan.segments[i], dv = -dy * 2 / (H - 3);
+    if (pts0.length) s.levels = pts0.map((p) => ({ t: p.t, v: Math.round(clamp(p.v + dv, 0, 2) * 100) / 100 }));
+    else {
+      let v = Math.round(clamp(v0 + dv, 0, 2) / step) * step;
+      if (Math.abs(v - 1) < Math.min(0.08, 6 / (H - 3))) v = 1;  // 100% is easy to land on
+      s.volume = Math.round(v * 100) / 100;
+    }
     S.sel = { kind: "seg", i };
     drawTracks();
     syncLive();
@@ -1575,6 +1724,48 @@ function levelPointer(e, i) {
     if (moved) return afterEdit();
     select({ kind: "seg", i }, "sound");
     setPlayhead(timeline(S.plan)[i].start + 0.01);
+  };
+  window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
+}
+// a point on the level line: drag = move it (in time between its neighbours, in level 0-200%), double click = remove it.
+// It catches on 100%, on the level of the points next to it and on the playhead; Alt lets it move freely.
+function pointPointer(e, i, k) {
+  if (e.button !== 0) return;
+  e.preventDefault(); e.stopPropagation();
+  if (claudeBusy()) return;
+  const s0 = S.plan.segments[i], p0 = { ...s0.levels[k] }, x0 = e.clientX, y0 = e.clientY, H = laneH("sound");
+  const twice = S.tap && S.tap.i === i && S.tap.k === k && e.timeStamp - S.tap.at < 400;
+  S.tap = { i, k, at: e.timeStamp, x: x0, y: y0 };
+  if (twice) {
+    S.tap = null; S.pt = null;
+    return edit((p) => dropLevelPoint(p.segments[i], k));
+  }
+  const pxPerLevel = (H - 3) / 2, near = (a, b) => Math.abs(a - b) < Math.min(0.08, 3 / pxPerLevel);
+  let moved = false;
+  const onMove = (ev) => {
+    const dx = ev.clientX - x0, dy = ev.clientY - y0;
+    if (!moved && Math.hypot(dx, dy) < 3) return;
+    if (!moved) { snap(); moved = true; S.tap = null; }
+    const s = S.plan.segments[i], pts = s.levels, sp = s.speed || 1, free = ev.altKey;
+    const lo = k > 0 ? pts[k - 1].t + RC.LEVEL_GAP : s.start, hi = k < pts.length - 1 ? pts[k + 1].t - RC.LEVEL_GAP : s.end;
+    let t = p0.t + (dx / S.pps) * sp, v = clamp(p0.v - dy / pxPerLevel, 0, 2);
+    if (!free) {
+      const head = s.start + (S.playhead - timeline(S.plan)[i].start) * sp;   // the playhead, in the piece's own footage
+      if (Math.abs(head - t) / sp * S.pps < 6) t = head;
+      const stops = [1, k > 0 ? pts[k - 1].v : null, k < pts.length - 1 ? pts[k + 1].v : null].filter((x) => x != null);
+      const stop = stops.find((x) => near(x, v));
+      if (stop != null) v = stop;
+    }
+    pts[k] = { t: r2(clamp(t, Math.min(lo, hi), Math.max(lo, hi))), v: Math.round(v * 100) / 100 };
+    S.sel = { kind: "seg", i }; S.pt = { i, k };
+    drawTracks();
+    syncLive();
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
+    S.pt = null;
+    if (moved) return afterEdit();
+    if (selSeg() !== i) select({ kind: "seg", i }, "sound");
   };
   window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
 }
@@ -1674,7 +1865,7 @@ function insertAtPlayhead(cid, start, end) {
   const at = i < 0 ? S.plan.segments.length : i + 1;
   edit((p) => {
     p.segments.splice(at, 0, { clip_id: cid, start: r2(start), end: r2(Math.min(c.duration, end)), role: "beat", reframe: "auto", keep_audio: c.has_audio,
-      speed: 1, reason: "נוסף ידנית", transition: "cut", transition_duration: 0.4, zoom: "none", look: "none", volume: 1 });
+      speed: 1, reason: "נוסף ידנית", transition: "cut", transition_duration: 0.4, zoom: "none", look: "none", volume: 1, levels: [] });
     S.sel = { kind: "seg", i: at };
   });
   toast(`נוסף לסרטון, כקטע ${at + 1}`);
@@ -1718,7 +1909,7 @@ function onKey(e) {
   else if (e.code === "ArrowLeft") { e.preventDefault(); setPlayhead(S.playhead - (e.shiftKey ? 1 : 1 / 30)); }
   else if (e.code === "Escape") { S.showKeys = false; select(null); }
 }
-window.addEventListener("resize", () => { if ($("#tl")) renderTimeline(); });
+window.addEventListener("resize", () => { if ($("#tl")) { applyLayout(); renderTimeline(); } });
 window.addEventListener("beforeunload", () => {
   if (S.saving === "saving" && S.project && S.plan) fetch(`/api/projects/${enc()}/plan`, { method: "PUT", keepalive: true, headers: { "content-type": "application/json" }, body: JSON.stringify(S.plan) });
 });

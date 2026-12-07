@@ -35,6 +35,12 @@ def has_filter(name: str) -> bool:
     return any(line.split()[1:2] == [name] for line in out.splitlines() if line.strip())
 
 
+@lru_cache(maxsize=None)
+def filter_has_option(name: str, option: str) -> bool:
+    out = run(["ffmpeg", "-hide_banner", "-h", f"filter={name}"])
+    return any(line.split()[:1] == [option] for line in out.splitlines())
+
+
 HDR_TRANSFERS = ("arib-std-b67", "smpte2084")  # HLG (iPhone) and PQ
 
 

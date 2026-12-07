@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import statistics
 import subprocess
 from pathlib import Path
@@ -110,14 +111,16 @@ def _smooth_track(samples: List[Tuple[float, Optional[float]]]) -> Optional[List
     return list(zip(ts, [float(x) for x in xs]))
 
 
-def _piecewise(points: List[Tuple[float, float]]) -> str:
-    """ffmpeg expression in `t`: linear between the points, held flat before and after."""
-    expr = f"{points[-1][1]:.1f}"
+def _piecewise(points: List[Tuple[float, float]], digits: int = 1) -> str:
+    """ffmpeg expression in `t`: linear between the points, held flat before and after.
+    `digits`: decimals of the values (pixels need one, sound levels more)."""
+    d = digits
+    expr = f"{points[-1][1]:.{d}f}"
     for (t0, p0), (t1, p1) in reversed(list(zip(points, points[1:]))):
         if t1 - t0 < 1e-3:
             continue
-        expr = f"if(lt(t,{t1:.3f}),{p0:.1f}+({p1 - p0:.1f})*(t-{t0:.3f})/{t1 - t0:.3f},{expr})"
-    return f"if(lt(t,{points[0][0]:.3f}),{points[0][1]:.1f},{expr})"
+        expr = f"if(lt(t,{t1:.3f}),{p0:.{d}f}+({p1 - p0:.{d}f})*(t-{t0:.3f})/{t1 - t0:.3f},{expr})"
+    return f"if(lt(t,{points[0][0]:.3f}),{points[0][1]:.{d}f},{expr})"
 
 
 def needs_side_crop(dw: int, dh: int) -> bool:
@@ -241,6 +244,17 @@ def _atempo(speed: float) -> str:
     return ",".join(parts) + ","
 
 
+def _level_filter(seg: Segment) -> str:
+    """The shot's own level, ending with a comma. It sits before any speed change, so `t` counts
+    seconds of the source from the in-point, which is how the level points are stored."""
+    if not seg.levels:
+        vol = seg.volume if seg.volume is not None else 1.0
+        return f"volume={vol:.3f},"
+    pts = [(p.t - seg.start, p.v) for p in seg.levels]
+    # the level is worked out once per block of sound: short blocks, so a fade has no audible steps
+    return f"asetnsamples=n=256:p=0,volume='{_piecewise(pts, 4)}':eval=frame,"
+
+
 LOOKS = {
     "warm": "colorbalance=rs=0.07:gs=0.02:bs=-0.07:rm=0.05:bm=-0.05,eq=saturation=1.08",
     "cool": "colorbalance=rs=-0.06:bs=0.08:rm=-0.04:bm=0.06,eq=saturation=0.95",
@@ -358,9 +372,8 @@ def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool
     exact = f"aformat=sample_fmts=s16:channel_layouts=stereo,apad,atrim=end_sample={frames * SAMPLES_PER_FRAME}"
     cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{seg.start:.3f}", "-t", f"{dur * speed + 0.25:.3f}", "-i", str(src)]
     if seg.keep_audio and clip["has_audio"]:
-        vol = seg.volume if seg.volume is not None else 1.0
         # async + first_pts: the sound starts at the in-point even when the file's audio track starts late
-        af = f"aresample=48000:async=1:first_pts=0,{_atempo(speed)}volume={vol:.3f},{exact}"
+        af = f"aresample=48000:async=1:first_pts=0,{_level_filter(seg)}{_atempo(speed)}{exact}"
         cmd += ["-vf", vf, "-af", af]
     else:
         cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-vf", vf, "-af", exact, "-map", "0:v:0", "-map", "1:a:0"]
@@ -410,6 +423,34 @@ def _join(plan: EditPlan, parts: list, tds: List[int], tmp: Path, preview: bool)
             "-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "pcm_s16le", "-ar", "48000", str(body)]
     media.run(cmd)
     return body
+
+
+LOUDNESS = -14.0  # LUFS: how loud the finished reel is, the level Instagram plays at
+CEILING = -1.5    # dBFS: no peak goes above this
+
+
+def _loudness_gain(inputs: List[str], mix: str, total: float, cwd: Path) -> float:
+    """dB to add to the mixed sound so the reel lands on LOUDNESS. It is one steady gain for the
+    whole reel, so what was made quiet on purpose (a fade, a lowered piece, music under speech)
+    stays quiet. ffmpeg's one-pass loudnorm rides the level instead, which undoes such changes."""
+    err = media.run(["ffmpeg", "-hide_banner", "-nostats", "-v", "info", *inputs, "-filter_complex",
+                     f"{mix},loudnorm=I={LOUDNESS}:TP={CEILING}:LRA=11:print_format=json[a]",
+                     "-map", "[a]", "-t", f"{total:.3f}", "-f", "null", "-"], capture=True, cwd=cwd)
+    found = re.findall(r'"input_i"\s*:\s*"([^"]+)"', err)
+    try:
+        measured = float(found[-1])
+    except (IndexError, ValueError):
+        return 0.0
+    if not math.isfinite(measured) or measured < -65:  # silence: nothing to bring up
+        return 0.0
+    return min(20.0, max(-20.0, LOUDNESS - measured))
+
+
+def _limiter() -> str:
+    """Catches the peaks the gain pushed over the ceiling, without touching anything below it."""
+    f = f"alimiter=limit={10 ** (CEILING / 20):.4f}:attack=5:release=60:level=0"
+    # `latency`: the limiter looks 5 ms ahead; with it the sound stays in place instead of arriving 5 ms late
+    return f + (":latency=1" if media.filter_has_option("alimiter", "latency") else "")
 
 
 def render(
@@ -476,18 +517,20 @@ def render(
         achain += f",afade=t=out:st={max(0, total - 0.8):.3f}:d=0.8"
 
     log("final mix: subtitles, loudness, music")
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(body)]
+    inputs = ["-i", str(body)]
     if music:
-        cmd += ["-stream_loop", "-1", "-i", str(music)]
-        fc = (
-            f"[0:v]{vchain}[v];"
+        inputs += ["-stream_loop", "-1", "-i", str(music)]
+        mix = (
             "[0:a]asplit=2[voice][key];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,volume={music_volume:.3f},afade=t=out:st={max(0, total - 1.5):.2f}:d=1.5[m];"
             "[m][key]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400[duck];"
-            f"[voice][duck]amix=inputs=2:duration=first:normalize=0{achain},loudnorm=I=-14:TP=-1.5:LRA=11[a]"
+            f"[voice][duck]amix=inputs=2:duration=first:normalize=0{achain}"
         )
     else:
-        fc = f"[0:v]{vchain}[v];[0:a]anull{achain},loudnorm=I=-14:TP=-1.5:LRA=11[a]"
+        mix = f"[0:a]anull{achain}"
+    gain = _loudness_gain(inputs, mix, total, tmp)
+    cmd = ["ffmpeg", "-y", "-v", "error", *inputs]
+    fc = f"[0:v]{vchain}[v];{mix},volume={gain:.2f}dB,{_limiter()}[a]"
     cmd += [
         "-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
         "-c:v", "libx264", "-preset", "ultrafast" if preview else "medium", "-crf", "26" if preview else "18",

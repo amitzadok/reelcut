@@ -29,6 +29,39 @@
     return l.start + l.dur;
   }
 
+  // ------------------------------------------------------------------ level points (mirrors plan.py)
+  const LEVEL_GAP = 0.02, MAX_LEVEL_POINTS = 60;
+  const r3 = (t) => Math.round(t * 1000) / 1000;
+  function onLine(pts, t) {
+    if (t <= pts[0].t) return pts[0].v;
+    for (let k = 1; k < pts.length; k++) {
+      const a = pts[k - 1], b = pts[k];
+      if (t <= b.t) return b.t - a.t > 1e-9 ? a.v + (b.v - a.v) * (t - a.t) / (b.t - a.t) : b.v;
+    }
+    return pts[pts.length - 1].v;
+  }
+  /* Level of a shot's own sound at second t of its source clip: `volume`, or the line through
+     its level points (flat before the first one and after the last). */
+  const levelAt = (s, t) => (s.levels && s.levels.length ? onLine(s.levels, t) : s.volume ?? 1);
+  /* The level points of a shot in order, in range and inside the shot, as a new list. Points that
+     fell outside (the shot was trimmed or cut in two) become one point on the edge, so the line
+     that is heard inside the shot does not change. */
+  function tidyLevels(s) {
+    const pts = (s.levels || []).filter((p) => isFinite(p.t) && isFinite(p.v)).map((p) => ({ t: p.t, v: clamp(p.v, 0, 2) })).sort((a, b) => a.t - b.t);
+    if (!pts.length) return [];
+    const lo = s.start, hi = s.end;
+    const out = pts.filter((p) => p.t >= lo && p.t <= hi);
+    if (pts[0].t < lo && !(out.length && out[0].t - lo < LEVEL_GAP)) out.unshift({ t: lo, v: onLine(pts, lo) });
+    if (pts[pts.length - 1].t > hi && !(out.length && hi - out[out.length - 1].t < LEVEL_GAP)) out.push({ t: hi, v: onLine(pts, hi) });
+    const kept = [];
+    for (const p of out) {
+      p.t = r3(p.t); p.v = r3(p.v);
+      if (kept.length && p.t - kept[kept.length - 1].t < LEVEL_GAP) continue;
+      kept.push(p);
+    }
+    return kept.slice(0, MAX_LEVEL_POINTS);
+  }
+
   // ------------------------------------------------------------------ mirrors captions.output_words
   function outputWords(pl, clips) {
     const tl = timeline(pl), out = [];
@@ -85,15 +118,43 @@
       return { start: c[0].start, end: Math.max(end, c[0].start + 0.05), words: c };
     });
   }
-  /* What the subtitles show, moment by moment: [{start, end, words, hi}]. `st` = the project's
-     subtitle style (size, max_words, lead, punct). */
+  // Where things sit in the 1080x1920 frame (captions.py has the same numbers and explains them).
+  const FRAME_H = 1920, TEXT_Y = { top: 330, center: 960, bottom: 1520 }, TEXT_SIZE = { hook: 86, label: 64, cta: 70 },
+    TEXT_PAD = { hook: 18, label: 5, cta: 18 }, CAPTION_MARGIN = { bottom: 560, top: 420 }, CLEAR = 12;
+  const pyRound = (x) => { const r = Math.round(x); return Math.abs(x % 1) === 0.5 && r % 2 ? r - 1 : r; };  // halves go to the even number, as in Python
+  function textBox(o) {
+    const size = TEXT_SIZE[o.style], pad = TEXT_PAD[o.style];
+    const perRow = Math.max(6, Math.floor((1080 - 180) / (0.55 * size)));
+    const rows = o.text.split("\n").reduce((n, row) => n + Math.max(1, Math.ceil(chars(row) / perRow)), 0);
+    const hgt = rows * size + 2 * pad, y = TEXT_Y[o.position];
+    if (o.position === "top") return [y - pad, y - pad + hgt];
+    if (o.position === "bottom") return [y + pad - hgt, y + pad];
+    return [y - hgt / 2, y + hgt / 2];
+  }
+  /* How far (px) a subtitle line shown from start to end moves out of its usual place, to stay
+     clear of on-screen texts that are up at the same time in the same part of the frame. */
+  function captionShift(pl, st, start, end) {
+    const pos = st.position, pad = st.box ? 14 : 6;
+    let shift = 0;
+    for (const o of pl.overlays) {
+      if (o.position !== pos || !o.text.trim() || o.end <= start + 0.05 || o.start >= end - 0.05) continue;
+      const [top, bottom] = textBox(o);
+      if (pos === "bottom") shift = Math.max(shift, (FRAME_H - CAPTION_MARGIN.bottom + pad + CLEAR) - top);
+      else if (pos === "top") shift = Math.max(shift, bottom - (CAPTION_MARGIN.top - pad - CLEAR));
+      else shift = Math.max(shift, bottom + CLEAR + pad + st.size / 2 - FRAME_H / 2);
+    }
+    return pyRound(shift);
+  }
+  /* What the subtitles show, moment by moment: [{start, end, words, hi, shift}]. `st` = the
+     project's subtitle style (size, max_words, lead, punct, position, box). */
   function captionEvents(pl, clips, st) {
     const out = [], early = (t) => Math.max(0, t - st.lead);
     for (const line of captionLines(pl, clips, st.max_words, maxCharsFor(st.size), 0.4)) {
       const c = line.words, shown = c.map((w) => (st.punct ? w.word : w.word.replace(SOFT_PUNCT, "") || w.word));
+      const shift = captionShift(pl, st, early(line.start), early(line.end));
       c.forEach((w, i) => {
         const start = early(w.start), end = early(i + 1 < c.length ? c[i + 1].start : line.end);
-        if (end > start) out.push({ start, end, words: shown, hi: i });
+        if (end > start) out.push({ start, end, words: shown, hi: i, shift });
       });
     }
     return out;
@@ -259,6 +320,7 @@
     return { moved, skipped };
   }
 
-  return { r2, clamp, outDur, transAt, timeline, totalDur, outputWords, captionEvents, anchors, reattach,
+  return { r2, clamp, outDur, transAt, timeline, totalDur, levelAt, tidyLevels, LEVEL_GAP, outputWords, captionEvents, captionShift, textBox,
+    TEXT_Y, CAPTION_MARGIN, anchors, reattach,
     isFiller, cleanSilences, loopBeats, nearest, hurtsSpeech, snapToBeats };
 });

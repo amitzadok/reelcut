@@ -49,6 +49,9 @@ Editing tools (use with taste; restraint looks professional):
   "out" for an ending. Most shots: "none".
 - `look`: one consistent look for the whole reel (or "none"); do not mix looks without a reason.
 - `volume`: lower (e.g. 0.3) for ambient sound under speech or music; 1.0 otherwise.
+- `levels`: points the creator drew on a shot's sound in the editor. Return them exactly as they are on
+  every shot you keep, and leave the list empty on shots you add. Change them only when the creator asks
+  for a change in that shot's sound.
 - Overlay `animation`: "pop" for punchy hooks, "fade" for calm text, "slide" for labels.
 - `fade_in` / `fade_out`: gentle start/end; use fade_out for calm endings.
 
@@ -290,6 +293,18 @@ def _words(clip: dict) -> List[dict]:
     return [w for s in clip.get("transcript", []) for w in s["words"]]
 
 
+def _carry_levels(plan: EditPlan, keep: EditPlan) -> None:
+    """A revision that says nothing about a shot's level points keeps the ones the creator drew
+    on that footage. (A revision that returns an empty list for the shot has removed them.)"""
+    for seg in plan.segments:
+        if "levels" in seg.model_fields_set:
+            continue
+        drawn = [p.model_copy() for old in keep.segments
+                 if old.clip_id == seg.clip_id and old.start < seg.end and seg.start < old.end for p in old.levels]
+        if drawn:
+            seg.levels = drawn
+
+
 def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[EditPlan] = None) -> EditPlan:
     """Fix what can be slightly wrong: unknown clips, out-of-range values, and (snap=True, for
     Claude's plans) cuts that fall in the middle of a word. Manual edits use snap=False.
@@ -297,6 +312,8 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
     `keep`: the plan this one was derived from. In- and out-points that already exist there are
     left exactly as they are, so a revision never moves a cut the creator placed by hand."""
     clips = index["clips"]
+    if keep:
+        _carry_levels(plan, keep)
     kept_in = {(s.clip_id, round(s.start, 2)) for s in keep.segments} if keep else set()
     kept_out = {(s.clip_id, round(s.end, 2)) for s in keep.segments} if keep else set()
     good = []
@@ -309,6 +326,7 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
         seg.end = max(seg.start + 0.1, min(seg.end, c["duration"]))
         seg.transition_duration = min(1.5, max(0.1, seg.transition_duration or 0.4))
         seg.volume = min(2.0, max(0.0, seg.volume if seg.volume is not None else 1.0))
+        seg.tidy_levels()
         if snap and seg.keep_audio:
             snap_in = (seg.clip_id, round(seg.start, 2)) not in kept_in
             snap_out = (seg.clip_id, round(seg.end, 2)) not in kept_out

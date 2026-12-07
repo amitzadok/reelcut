@@ -15,6 +15,14 @@ HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 RTL_CHARS = re.compile(r"[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]")  # Hebrew, Arabic and their presentation forms
 RLM = "\u200f"  # right-to-left mark: invisible, tells the text engine which way the line runs
 
+# Where things sit in the 1080x1920 frame. Instagram covers roughly the lowest 400 px with the
+# account name, the post's caption and its buttons, so "bottom" means just above that.
+TEXT_Y = {"top": 330, "center": 960, "bottom": 1520}  # a text's top edge, its middle, its bottom edge
+TEXT_SIZE = {"hook": 86, "label": 64, "cta": 70}
+TEXT_PAD = {"hook": 18, "label": 5, "cta": 18}        # the box or outline around the letters
+CAPTION_MARGIN = {"bottom": 560, "top": 420}          # subtitles: distance from that edge of the frame
+CLEAR = 12                                            # the least space between a subtitle and a text
+
 # What the creator can change about the subtitles. Stored per project, and as a "brand kit" default.
 DEFAULT_STYLE = {
     "font": "",            # "" = the project's font
@@ -81,7 +89,7 @@ def _esc(text: str) -> str:
 
 def _header(st: dict) -> str:
     font, accent = st["font"], _ass_color(st["highlight"])
-    align, margin = {"bottom": (2, 560), "center": (5, 0), "top": (8, 420)}[st["position"]]
+    align, margin = {"bottom": (2, CAPTION_MARGIN["bottom"]), "center": (5, 0), "top": (8, CAPTION_MARGIN["top"])}[st["position"]]
     if st["box"]:
         cap = f"{_ass_color(st['color'])},{_ass_color(st['color'])},&H78000000,&H78000000,1,0,0,0,100,100,0,0,3,14,0"
     else:
@@ -99,9 +107,9 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Caption,{font},{st['size']},{cap},{align},90,90,{margin},-1
-Style: Hook,{font},86,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,3,18,0,8,90,90,330,-1
-Style: Label,{font},64,&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,1,0,0,0,100,100,0,0,1,5,2,8,90,90,330,-1
-Style: CTA,{font},70,&H00000000,&H00000000,{accent},{accent},1,0,0,0,100,100,0,0,3,18,0,2,90,90,780,-1
+Style: Hook,{font},{TEXT_SIZE['hook']},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,3,{TEXT_PAD['hook']},0,8,90,90,{TEXT_Y['top']},-1
+Style: Label,{font},{TEXT_SIZE['label']},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,1,0,0,0,100,100,0,0,1,{TEXT_PAD['label']},2,8,90,90,{TEXT_Y['top']},-1
+Style: CTA,{font},{TEXT_SIZE['cta']},&H00000000,&H00000000,{accent},{accent},1,0,0,0,100,100,0,0,3,{TEXT_PAD['cta']},0,2,90,90,{H - TEXT_Y['bottom']},-1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -200,21 +208,57 @@ def _shown(word: str, punct: bool) -> str:
     return word if punct else (SOFT_PUNCT.sub("", word) or word)
 
 
+def text_box(o) -> tuple:
+    """About where an on-screen text sits in the frame: (top, bottom), in pixels. An estimate:
+    where a long text wraps depends on the font, so the count of rows leans to the high side."""
+    size, pad = TEXT_SIZE[o.style], TEXT_PAD[o.style]
+    per_row = max(6, int((W - 180) / (0.55 * size)))
+    rows = sum(max(1, math.ceil(len(row) / per_row)) for row in o.text.split("\n"))
+    hgt = rows * size + 2 * pad
+    y = TEXT_Y[o.position]
+    if o.position == "top":
+        return y - pad, y - pad + hgt
+    if o.position == "bottom":
+        return y + pad - hgt, y + pad
+    return y - hgt / 2, y + hgt / 2
+
+
+def caption_shift(plan: EditPlan, st: dict, start: float, end: float) -> int:
+    """How far (pixels) a subtitle line shown from `start` to `end` moves out of its usual place,
+    so it stays clear of the on-screen texts that are up at the same time in the same part of the
+    frame: up for subtitles at the bottom, down for subtitles at the top or in the middle."""
+    pos, shift = st["position"], 0.0
+    pad = 14 if st["box"] else 6
+    for o in plan.overlays:
+        if o.position != pos or not o.text.strip() or o.end <= start + 0.05 or o.start >= end - 0.05:
+            continue
+        top, bottom = text_box(o)
+        if pos == "bottom":
+            shift = max(shift, (H - CAPTION_MARGIN["bottom"] + pad + CLEAR) - top)
+        elif pos == "top":
+            shift = max(shift, bottom - (CAPTION_MARGIN["top"] - pad - CLEAR))
+        else:
+            shift = max(shift, bottom + CLEAR + pad + st["size"] / 2 - H / 2)
+    return int(round(shift))
+
+
 def caption_events(plan: EditPlan, index: dict, st: dict) -> List[dict]:
-    """What the subtitles show, moment by moment: [{start, end, words, hi}], one entry for every
-    spoken word: the words of its line as they appear on screen, and which of them (`hi`) is
-    highlighted from `start` to `end`. `st` is a cleaned style. The editor's live preview
-    computes the same list in the browser (timing.js)."""
+    """What the subtitles show, moment by moment: [{start, end, words, hi, shift}], one entry for
+    every spoken word: the words of its line as they appear on screen, which of them (`hi`) is
+    highlighted from `start` to `end`, and how far the line is moved to stay clear of an on-screen
+    text (`shift`, the same for the whole line, so it never jumps in the middle). `st` is a
+    cleaned style. The editor's live preview computes the same list in the browser (timing.js)."""
     out = []
     early = lambda t: max(0.0, t - st["lead"])  # noqa: E731
     for line in caption_lines(plan, index, st["max_words"], max_chars_for(st["size"])):
         chunk = line["words"]
         shown = [_shown(x["word"], st["punct"]) for x in chunk]
+        shift = caption_shift(plan, st, early(line["start"]), early(line["end"]))
         for i, w in enumerate(chunk):
             start = early(w["start"])
             end = early(chunk[i + 1]["start"] if i + 1 < len(chunk) else line["end"])
             if end > start:
-                out.append({"start": start, "end": end, "words": shown, "hi": i})
+                out.append({"start": start, "end": end, "words": shown, "hi": i, "shift": shift})
     return out
 
 
@@ -230,9 +274,15 @@ def build_ass(plan: EditPlan, index: dict, path: Path, font: str = "Arial", styl
             # the highlight moves through it.
             m = _mark(" ".join(shown))
             parts = [(f"{{\\c{hi}&}}{m}{x}{{\\c{base}&}}{m}" if j == ev["hi"] else x) for j, x in enumerate(shown)]
-            lines.append(f"Dialogue: 0,{_ts(ev['start'])},{_ts(ev['end'])},Caption,,0,0,0,,{m}{' '.join(parts)}")
+            # a line that has to stay clear of an on-screen text gets its own distance from the edge
+            margin, place = 0, ""
+            if ev["shift"] and st["position"] in CAPTION_MARGIN:
+                margin = CAPTION_MARGIN[st["position"]] + ev["shift"]
+            elif ev["shift"]:
+                place = f"{{\\an5\\pos({W // 2},{H // 2 + ev['shift']})}}"
+            lines.append(f"Dialogue: 0,{_ts(ev['start'])},{_ts(ev['end'])},Caption,,0,0,{margin},,{place}{m}{' '.join(parts)}")
     style_for = {"hook": "Hook", "label": "Label", "cta": "CTA"}
-    anchor = {"top": (8, 330), "center": (5, 960), "bottom": (2, 1140)}
+    anchor = {"top": (8, TEXT_Y["top"]), "center": (5, TEXT_Y["center"]), "bottom": (2, TEXT_Y["bottom"])}
     for o in plan.overlays:
         if not o.text.strip():
             continue

@@ -36,6 +36,24 @@ Animation = Literal["fade", "pop", "slide", "none"]
 MUSIC_VOLUME = 0.35  # default level of the music track (1.0 = as loud as the file); it ducks under speech
 
 
+class LevelPoint(BaseModel):
+    t: float = Field(description="Second in the source clip")
+    v: float = Field(description="Level of the shot's own sound at that moment, 1.0 = unchanged (0-2)")
+
+
+MAX_LEVEL_POINTS = 60
+LEVEL_GAP = 0.02  # two points are never closer than this, seconds
+
+
+def _on_line(pts: List[LevelPoint], t: float) -> float:
+    if t <= pts[0].t:
+        return pts[0].v
+    for a, b in zip(pts, pts[1:]):
+        if t <= b.t:
+            return a.v + (b.v - a.v) * (t - a.t) / (b.t - a.t) if b.t - a.t > 1e-9 else b.v
+    return pts[-1].v
+
+
 class Segment(BaseModel):
     clip_id: str = Field(description="Id of the source clip, e.g. 'c1'")
     start: float = Field(description="In-point in the source clip, seconds")
@@ -53,9 +71,40 @@ class Segment(BaseModel):
     zoom: Zoom = Field(default="none", description="none | punch (static 15% punch-in) | in (slow push-in) | out (slow pull-out)")
     look: Look = Field(default="none", description="Colour look applied to this shot")
     volume: float = Field(default=1.0, description="Volume of the shot's own sound, 1.0 = unchanged (0-2)")
+    levels: List[LevelPoint] = Field(default_factory=list, description=(
+        "Level points the creator placed on this shot's sound in the editor (a fade, a dip): the level runs in "
+        "straight lines between them and replaces `volume`. Copy them unchanged; leave empty for shots you add"))
 
     def out_duration(self) -> float:
         return max(0.0, self.end - self.start) / (self.speed or 1.0)
+
+    def level_at(self, t: float) -> float:
+        """Level of the shot's own sound at second `t` of the source clip: `volume`, or the line
+        through the level points (flat before the first one and after the last)."""
+        return _on_line(self.levels, t) if self.levels else self.volume
+
+    def tidy_levels(self) -> None:
+        """Keep the level points in order, in range and inside the shot. Points that fell outside it
+        (the shot was trimmed or cut in two) become one point on the edge, so the line that is
+        heard inside the shot does not change. timing.js (tidyLevels) does the same in the editor."""
+        pts = sorted((LevelPoint(t=p.t, v=min(2.0, max(0.0, p.v))) for p in self.levels if p.t == p.t and p.v == p.v),
+                     key=lambda p: p.t)
+        if not pts:
+            self.levels = []
+            return
+        lo, hi = self.start, self.end
+        out = [p for p in pts if lo <= p.t <= hi]
+        if pts[0].t < lo and not (out and out[0].t - lo < LEVEL_GAP):
+            out.insert(0, LevelPoint(t=lo, v=_on_line(pts, lo)))
+        if pts[-1].t > hi and not (out and hi - out[-1].t < LEVEL_GAP):
+            out.append(LevelPoint(t=hi, v=_on_line(pts, hi)))
+        kept: List[LevelPoint] = []
+        for p in out:
+            p.t, p.v = round(p.t, 3), round(p.v, 3)
+            if kept and p.t - kept[-1].t < LEVEL_GAP:
+                continue
+            kept.append(p)
+        self.levels = kept[:MAX_LEVEL_POINTS]
 
 
 class TextOverlay(BaseModel):

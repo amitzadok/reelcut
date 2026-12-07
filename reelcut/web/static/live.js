@@ -398,6 +398,7 @@ void main() {
       const font = style.font || "Arial";
       events = pl.captions ? RC.captionEvents(pl, clips, style) : [];
       capEl.className = `lv-cap at-${style.position}${style.box ? " boxed" : ""}`;
+      capEl.style.top = capEl.style.bottom = "";
       setText(capEl, { font, size: style.size });
       capEl.style.color = style.color;
       capEl.style.setProperty("--hi", style.highlight);
@@ -428,7 +429,10 @@ void main() {
         evShown = n;
         capEl.textContent = "";
         if (n >= 0) {
-          const ev = events[n], line = doc.createElement("span");
+          const ev = events[n], line = doc.createElement("span"), at = style.position, sh = ev.shift || 0;
+          // a line that stays clear of an on-screen text sits further from its edge of the frame
+          if (at === "center") capEl.style.top = `${RC.TEXT_Y.center + sh}px`;
+          else capEl.style[at] = `${RC.CAPTION_MARGIN[at] + sh}px`;
           capEl.dir = RTL.test(ev.words.join(" ")) ? "rtl" : "ltr";
           ev.words.forEach((w, j) => { const s = doc.createElement("span"); s.textContent = w; if (j === ev.hi) s.className = "hi"; if (j) line.append(" "); line.append(s); });
           capEl.append(line);
@@ -547,7 +551,7 @@ void main() {
         }
         e.pre = i;
         const on = !m.paused && m.currentTime >= s.start - 0.005;
-        live.set(e, on && s.keep_audio ? s.volume ?? 1 : 0);
+        live.set(e, on && s.keep_audio ? RC.levelAt(s, m.currentTime) : 0);
       }
       // the piece that is leaving, during a transition: it follows the clock
       let p = 0;
@@ -557,7 +561,7 @@ void main() {
         if (eo && eo !== e && !eo.failed) {
           eo.live = true; eo.aim = null;
           steer(eo, srcTime(i - 1, T), o.speed || 1);
-          live.set(eo, o.keep_audio ? (o.volume ?? 1) * (1 - p) : 0);
+          live.set(eo, o.keep_audio ? RC.levelAt(o, eo.el.currentTime) * (1 - p) : 0);
           if (live.has(e)) live.set(e, live.get(e) * p);
         }
       }
@@ -714,7 +718,7 @@ void main() {
         elements: [...pool.values()].map((e) => ({ key: e.key, t: e.el.currentTime, paused: e.el.paused, ready: e.el.readyState, level: e.level ?? 0, rate: e.el.playbackRate, failed: e.failed })),
         music: mus ? { t: mus.el.currentTime, paused: mus.el.paused, level: mus.level ?? 0, duck: duckNow } : null,
         audio: ac ? ac.state : "none",
-        caption: evShown >= 0 ? { words: events[evShown].words, hi: events[evShown].hi, dir: capEl.dir } : null,
+        caption: evShown >= 0 ? { words: events[evShown].words, hi: events[evShown].hi, dir: capEl.dir, shift: events[evShown].shift || 0 } : null,
         texts: ovEls.filter((o) => !o.el.hidden).map((o) => o.o.text),
         window: lay ? windowOf(lay.a, srcTime(lay.a, T)) : null,
         // how far the picture on screen is from the moment it should show, in seconds, per piece on screen

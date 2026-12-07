@@ -27,6 +27,48 @@ def test_a_transition_never_swallows_a_short_shot():
     assert make_plan([], []).duration() == 0
 
 
+def points(s):
+    return [x for p in s.levels for x in (p.t, p.v)]
+
+
+def test_level_points_draw_the_sound_of_a_shot(index):
+    flat = make_plan([seg(start=1, end=4, volume=0.6)], []).segments[0]
+    assert flat.levels == [] and flat.level_at(0) == flat.level_at(2.5) == 0.6     # no points: one level, `volume`
+    dip = make_plan([seg(start=1, end=4, levels=[{"t": 1.5, "v": 1}, {"t": 2, "v": 0.2}, {"t": 3, "v": 0.2}, {"t": 3.5, "v": 1}])], [])
+    s = dip.segments[0]
+    assert [s.level_at(t) for t in (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0)] == pytest.approx([1, 1, 0.2, 0.2, 0.2, 1, 1])
+    assert s.level_at(1.75) == pytest.approx(0.6) and s.level_at(3.25) == pytest.approx(0.6)   # straight lines between points
+
+    # the shot is trimmed into the dip: a point on each new edge keeps what is heard inside it the same
+    s.start, s.end = 1.75, 3.25
+    before = [s.level_at(t) for t in (1.75, 2.0, 2.6, 3.25)]
+    s.tidy_levels()
+    assert points(s) == pytest.approx([1.75, 0.6, 2, 0.2, 3, 0.2, 3.25, 0.6])
+    assert [s.level_at(t) for t in (1.75, 2.0, 2.6, 3.25)] == pytest.approx(before)
+
+    # what a plan can bring: points out of order, on top of each other, out of range, far too many
+    messy = make_plan([seg(start=1, end=4, levels=[{"t": 3, "v": 5}, {"t": 2, "v": -1}, {"t": 2.005, "v": 1}, {"t": 9, "v": 0.5}]),
+                       seg(start=0, end=6, levels=[{"t": k * 0.05, "v": 1} for k in range(100)])], [])
+    clean = sanitize(messy, index, snap=False)
+    assert points(clean.segments[0]) == pytest.approx([2, 0, 3, 2, 4, 1.75])
+    assert len(clean.segments[1].levels) == 60
+    assert sanitize(make_plan([seg(start=1, end=4)], []), index, snap=False).segments[0].levels == []
+
+
+def test_a_revision_keeps_the_level_points_it_does_not_mention(index):
+    fade = [{"t": 4.7, "v": 0.0}, {"t": 5.2, "v": 1.0}]
+    mine = make_plan([seg(start=0.4, end=2.05), seg(start=4.7, end=6.4, levels=fade)], [])
+    # Claude returns the second shot a little shorter and says nothing about its levels: they stay
+    silent = sanitize(make_plan([seg(start=0.4, end=2.05), seg(start=4.7, end=6.0)], []), index, keep=mine)
+    assert points(silent.segments[1]) == pytest.approx([4.7, 0, 5.2, 1]) and silent.segments[0].levels == []
+    # an empty list is an answer: the fade was removed on request
+    cleared = sanitize(make_plan([seg(start=0.4, end=2.05), seg(start=4.7, end=6.4, levels=[])], []), index, keep=mine)
+    assert cleared.segments[1].levels == []
+    # and new points replace the old ones
+    redrawn = sanitize(make_plan([seg(start=4.7, end=6.4, levels=[{"t": 5.0, "v": 0.5}])], []), index, keep=mine)
+    assert points(redrawn.segments[0]) == pytest.approx([5.0, 0.5])
+
+
 def test_sanitize_moves_cuts_out_of_words(index):
     p = sanitize(make_plan([seg(start=0.7, end=1.3)], []), index)  # both cuts are inside a word
     assert p.segments[0].start == pytest.approx(0.45)   # before "שלום" (0.5)

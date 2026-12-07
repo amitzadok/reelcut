@@ -144,6 +144,47 @@ def test_the_music_is_as_loud_as_the_creator_set_it(footage, index, tmp_path):
     assert ratio[0.0] < ratio[0.1] / 20         # at zero the music is not in the video at all
 
 
+def loudness_over_time(path, win=0.1):
+    """RMS of a finished video's sound in windows of `win` seconds, and its loudness in LUFS."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "s16le", "-ac", "1", "-ar", "48000", "-"],
+                         check=True, capture_output=True).stdout
+    x = np.frombuffer(raw, dtype=np.int16).astype(float) / 32768
+    n = int(48000 * win)
+    rms = np.sqrt((x[: len(x) // n * n].reshape(-1, n) ** 2).mean(axis=1))
+    err = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-af", "ebur128", "-f", "null", "-"],
+                         capture_output=True, text=True).stderr
+    lufs = float(err.rsplit("I:", 1)[1].split("LUFS")[0])
+    return (lambda t: float(rms[int(round(t / win))])), lufs, float(np.abs(x).max())
+
+
+def test_level_points_shape_the_sound_and_the_export_keeps_them(footage, index, tmp_path):
+    """A dip drawn on a shot's sound is in the finished video as drawn: the export brings the whole
+    reel to one loudness with a single steady gain, it does not ride the level back up."""
+    dip = [{"t": 1.2, "v": 1.0}, {"t": 1.7, "v": 0.2}, {"t": 3.0, "v": 0.2}, {"t": 3.5, "v": 1.0}]
+    plan = make_plan([seg("c1", 0.2, 4.8, levels=dip)], [], captions=False)
+    out = render(plan, index, tmp_path / "p", tmp_path / "dip.mp4", log=lambda m: None, preview=True)
+    at, lufs, peak = loudness_over_time(out)
+    full = at(0.5)                                      # reel time = source time - 0.2
+    assert at(2.0) / full == pytest.approx(0.2, abs=0.03) and at(2.6) / full == pytest.approx(0.2, abs=0.03)
+    assert at(1.25) / full == pytest.approx(0.6, abs=0.08)          # half way down the slope
+    assert at(4.0) / full == pytest.approx(1.0, abs=0.05)           # and back up to where it was
+    assert lufs == pytest.approx(-14, abs=1.5) and peak <= 10 ** (-1.4 / 20)
+
+    # at double speed the same moments of the footage are lowered; a lowered shot stays lower than its neighbour
+    plan = make_plan([seg("c1", 0.2, 4.8, levels=dip, speed=2.0), seg("c1", 0.5, 2.5, volume=0.5)], [], captions=False)
+    out = render(plan, index, tmp_path / "p", tmp_path / "fast.mp4", log=lambda m: None, preview=True)
+    at, lufs, _ = loudness_over_time(out)
+    full = at(0.2)
+    assert at(1.0) / full == pytest.approx(0.2, abs=0.04) and at(2.0) / full == pytest.approx(1.0, abs=0.06)
+    assert at(3.3) / full == pytest.approx(0.5, abs=0.05)
+    assert lufs == pytest.approx(-14, abs=1.5)
+
+    # a reel without sound stays silent instead of being "brought up"
+    plan = make_plan([seg("c2", 0.2, 1.4, keep_audio=False)], [], captions=False)
+    out = render(plan, index, tmp_path / "p", tmp_path / "quiet.mp4", log=lambda m: None, preview=True)
+    assert loudness_over_time(out)[2] < 0.001
+
+
 def test_sound_picture_and_plan_stay_together_through_many_cuts(tmp_path):
     """A clip that beeps and flashes at known moments, cut into many shots. In the finished video
     every beep and every flash must be where the plan says, at the end as much as at the start:

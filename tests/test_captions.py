@@ -1,5 +1,6 @@
 """Subtitles: which words show, when, and in which style."""
-from reelcut.captions import RLM, _chunks, build_ass, build_srt, caption_lines, clean_style, max_chars_for, output_words
+from reelcut.captions import (RLM, _chunks, build_ass, build_srt, caption_events, caption_lines, clean_style, max_chars_for,
+                              output_words, text_box)
 
 from conftest import make_plan, seg
 
@@ -87,6 +88,49 @@ def test_hebrew_lines_are_marked_right_to_left_and_english_ones_are_not(index, t
     assert hebrew and all(ln.count(RLM) == 3 for ln in hebrew)       # line start + after each colour change
     assert any(ln.endswith(f"}}{RLM}3 טיפים!\\N{RLM}בלי מאמץ") for ln in events)   # each row of a text on its own
     assert any(ln.endswith("}Follow me!") for ln in events)
+
+
+def spoken_lines(path):
+    return [ln for ln in path.read_text(encoding="utf-8").splitlines() if ",Caption," in ln and ln.startswith("Dialogue")]
+
+
+def test_bottom_means_low_in_the_frame_and_subtitles_keep_clear_of_texts(index, tmp_path):
+    """A text at the bottom sits just above the part Instagram covers (it used to sit near the
+    middle, to stay off the subtitles). The subtitles are the ones that give way now."""
+    f = tmp_path / "a.ass"
+    speech = [seg(start=0.4, end=6.4)]                         # words from 0.1 to 5.9 on the reel
+    one_row = {"text": "עקבו", "start": 0.0, "end": 6.0, "position": "bottom", "style": "cta"}
+    p = make_plan(speech, [one_row])
+    build_ass(p, index, f)
+    text = f.read_text(encoding="utf-8")
+    assert "{\\an2\\pos(540,1520)" in text                     # the text's bottom edge, 400 px above the frame's
+    top, bottom = text_box(p.overlays[0])
+    assert bottom == 1538 and top > 1360 + 6                   # under the subtitles, which stay where they were
+    assert all(ev["shift"] == 0 for ev in caption_events(p, index, clean_style(None)))
+    assert all(ln.split(",")[7] == "0" for ln in spoken_lines(f))
+
+    # a text of two rows reaches into the subtitles' place: the lines shown with it move up, the others do not
+    p = make_plan(speech, [{**one_row, "text": "עקבו לעוד\nטיפים כאלה", "end": 2.0}])
+    events = caption_events(p, index, clean_style(None))
+    with_text, after = [e for e in events if e["start"] < 1.9], [e for e in events if e["start"] > 2.6]
+    shift = with_text[0]["shift"]
+    assert shift > 10 and all(e["shift"] == shift for e in with_text) and after and all(e["shift"] == 0 for e in after)
+    assert 1360 + 6 - shift < text_box(p.overlays[0])[0]       # the line's lower edge is now above the text
+    line = {}                                                  # one line never jumps while it is on screen
+    for e in events:
+        assert line.setdefault(tuple(e["words"]), e["shift"]) == e["shift"]
+    build_ass(p, index, f)
+    assert spoken_lines(f)[0].split(",")[7] == str(560 + shift) and spoken_lines(f)[-1].split(",")[7] == "0"
+
+    # subtitles at the top move down from under a title; in the middle they are placed under the text
+    top_text = [{"text": "פתיחה", "start": 0.0, "end": 6.0, "position": "top", "style": "hook"}]
+    build_ass(make_plan(speech, top_text), index, f, style={"position": "top"})
+    assert int(spoken_lines(f)[0].split(",")[7]) > 420 + 20
+    build_ass(make_plan(speech, [{**top_text[0], "position": "center"}]), index, f, style={"position": "center"})
+    first = spoken_lines(f)[0]
+    assert "{\\an5\\pos(540," in first and int(first.split("pos(540,")[1].split(")")[0]) > 960 + 86 / 2 + 84 / 2
+    build_ass(make_plan(speech, top_text), index, f)           # a text somewhere else in the frame moves nothing
+    assert all(ln.split(",")[7] == "0" and "\\pos" not in ln for ln in spoken_lines(f))
 
 
 def test_punctuation_and_timing_follow_the_style(plan, index, tmp_path):
