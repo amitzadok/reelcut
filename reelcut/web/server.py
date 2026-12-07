@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .. import media
+from .. import profile as style_profile
 from ..plan import EditPlan
 from ..project import Project, valid_name
 
@@ -200,8 +201,11 @@ def project_detail(name: str):
         "clip_info": {cid: {k: c[k] for k in ("duration", "display_w", "display_h", "has_audio")} | {"file": Path(c["path"]).name}
                       for cid, c in m["clips"].items()},
         "plan": plan.model_dump() if plan else None,
+        "plan_mtime": p.plan_path.stat().st_mtime if p.plan_path.exists() else None,
         "duration": plan.duration() if plan else 0,
         "versions": versions,
+        "chat": p.chat(),
+        "performance": m.get("performance") or {},
     }
 
 
@@ -245,15 +249,18 @@ def project_index(name: str):
 
 
 @app.put("/api/projects/{name}/plan")
-def save_plan(name: str, plan: EditPlan):
+def save_plan(name: str, plan: EditPlan, snapshot: bool = False):
+    """Autosave (snapshot=False) only updates plan.json; snapshot=True also stores a version."""
     from ..director import sanitize
 
     p = get_project(name)
     if not p.analyzed:
         raise HTTPException(400, "החומר עוד לא נותח")
-    plan = sanitize(plan, p.index())
-    vid = p.store_plan(plan, "עריכה ידנית")
-    return {"version": vid, "plan": plan.model_dump(), "duration": plan.duration()}
+    plan = sanitize(plan, p.index(), snap=False)
+    vid = p.store_plan(plan, "עריכה ידנית") if snapshot else None
+    if not snapshot:
+        p.save_current(plan)
+    return {"version": vid, "duration": plan.duration(), "plan_mtime": p.plan_path.stat().st_mtime}
 
 
 @app.post("/api/projects/{name}/restore/{vid}")
@@ -323,8 +330,13 @@ def run_plan(name: str):
 
     def work(job: Job):
         job.log("Claude צופה בחומר ומתכנן את העריכה…")
-        plan = make_plan(p.index(), m["brief"], m.get("target_len"))
-        vid = p.store_plan(plan, "עריכה ראשונה של Claude")
+        try:
+            rev = make_plan(p.index(), m["brief"], m.get("target_len"), style_profile.prompt_text())
+        except Exception as e:
+            p.add_chat("assistant", "לא הצלחתי לבנות עריכה: " + friendly_error(e), error=True)
+            raise
+        vid = p.store_plan(rev.plan, "עריכה ראשונה של Claude")
+        p.add_chat("assistant", rev.reply, version=vid)
         job.log(f"התוכנית מוכנה ({vid})")
 
     return start_job(name, "plan", work).as_dict()
@@ -346,12 +358,20 @@ def run_revise(name: str, body: ReviseIn):
     if not instruction:
         raise HTTPException(400, "ההוראה ריקה")
     m = p.meta()
+    history = p.chat()
+    p.add_chat("user", instruction)
 
     def work(job: Job):
-        job.log("Claude מעדכן את העריכה…")
-        plan = revise_plan(p.index(), m["brief"], current, instruction, m.get("target_len"))
-        vid = p.store_plan(plan, instruction)
-        job.log(f"העריכה עודכנה ({vid})")
+        job.log("Claude קורא ועורך…")
+        try:
+            rev = revise_plan(p.index(), m["brief"], current, instruction, m.get("target_len"),
+                              chat=history, profile_text=style_profile.prompt_text())
+        except Exception as e:
+            p.add_chat("assistant", "נתקלתי בבעיה ולא שיניתי כלום: " + friendly_error(e), error=True)
+            raise
+        vid = p.store_plan(rev.plan, instruction) if rev.changed else None
+        p.add_chat("assistant", rev.reply, version=vid, changed=rev.changed)
+        job.log(f"העריכה עודכנה ({vid})" if vid else "לא היה צורך בשינוי")
 
     return start_job(name, "revise", work).as_dict()
 
@@ -375,13 +395,83 @@ def run_render(name: str, body: RenderIn):
 
     def work(job: Job):
         idx = p.index()
-        pl = sanitize(plan, idx)
+        pl = sanitize(plan, idx, snap=False)  # keep manual trims exactly where the user put them
         job.log("מרנדר תצוגה מקדימה…" if body.preview else "מרנדר גרסה סופית…")
         render(pl, idx, p.dir, p.output(body.preview), music=music, font=m.get("font", "Arial"),
                log=job.log, preview=body.preview)
         job.log("הסרטון מוכן")
+        if not body.preview and style_profile.load().get("enabled", True):
+            job.log("לומד מהעריכה הזו לפרופיל הסגנון שלך…")
+            try:
+                style_profile.learn(p, Project.all())
+                job.log("פרופיל הסגנון עודכן")
+            except Exception as e:  # learning is a bonus: never fail the render for it
+                job.log("לא הצלחתי לעדכן את פרופיל הסגנון: " + friendly_error(e))
 
     return start_job(name, "preview" if body.preview else "render", work).as_dict()
+
+
+# --------------------------------------------------------------------------- performance & style profile
+class PerformanceIn(BaseModel):
+    views: Optional[int] = None
+    reach: Optional[int] = None
+    likes: Optional[int] = None
+    comments: Optional[int] = None
+    saves: Optional[int] = None
+    shares: Optional[int] = None
+    follows: Optional[int] = None
+    avg_watch_s: Optional[float] = None
+    url: Optional[str] = None
+
+
+@app.put("/api/projects/{name}/performance")
+def save_performance(name: str, body: PerformanceIn):
+    p = get_project(name)
+    m = p.meta()
+    m["performance"] = {k: v for k, v in body.model_dump().items() if v not in (None, "")}
+    m["performance"]["updated"] = time.time()
+    p.save_meta(m)
+    return m["performance"]
+
+
+@app.get("/api/profile")
+def get_profile():
+    return style_profile.load()
+
+
+class RuleIn(BaseModel):
+    text: str
+    category: str = "other"
+    confidence: int = 3
+    source: str = "user"
+
+
+class ProfileIn(BaseModel):
+    enabled: bool = True
+    summary: str = ""
+    rules: List[RuleIn] = []
+
+
+@app.put("/api/profile")
+def put_profile(body: ProfileIn):
+    prof = style_profile.load()
+    prof["enabled"] = body.enabled
+    prof["summary"] = body.summary
+    prof["rules"] = [r.model_dump() for r in body.rules if r.text.strip()]
+    style_profile.save(prof)
+    return prof
+
+
+@app.post("/api/projects/{name}/learn")
+def run_learn(name: str):
+    p = get_project(name)
+
+    def work(job: Job):
+        job.log("לומד מהפרויקט ומהביצועים…")
+        style_profile.learn(p, Project.all())
+        job.log("פרופיל הסגנון עודכן")
+
+    return start_job(name, "learn", work).as_dict()
 
 
 # --------------------------------------------------------------------------- files

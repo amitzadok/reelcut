@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import List, Optional
 
@@ -119,6 +120,22 @@ class Project:
         vs[-1].rename(vs[-1].with_suffix(".undone"))
         EditPlan.load(vs[-2]).save(self.plan_path)
         return vs[-2].stem
+
+    def save_current(self, plan: EditPlan) -> None:
+        """Autosave: update plan.json without creating a version."""
+        plan.save(self.plan_path)
+
+    # --- chat --------------------------------------------------------------
+    def chat(self) -> List[dict]:
+        f = self.dir / "chat.json"
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+
+    def add_chat(self, role: str, text: str, **extra) -> dict:
+        msgs = self.chat()
+        msg = {"role": role, "text": text, "ts": time.time(), **extra}
+        msgs.append(msg)
+        (self.dir / "chat.json").write_text(json.dumps(msgs, ensure_ascii=False, indent=1), encoding="utf-8")
+        return msg
 
     # --- outputs ---------------------------------------------------------
     def output(self, preview: bool = False) -> Path:

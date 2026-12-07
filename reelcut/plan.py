@@ -3,29 +3,46 @@
 Claude writes it, the user can edit it (by hand or by chat), and the renderer
 turns it into a video. Times in `Segment` are in the *source* clip; times in
 `TextOverlay` are on the *output* timeline (seconds from the start of the reel).
+
+A segment's `transition` joins it to the NEXT segment; the two overlap by the
+transition's duration, so the reel gets shorter by that much.
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field
+
+Transition = Literal[
+    "cut", "fade", "dissolve", "fadeblack", "fadewhite", "slideleft", "slideright",
+    "slideup", "slidedown", "wipeleft", "wiperight", "zoomin", "circleopen", "pixelize", "hblur",
+]
+Zoom = Literal["none", "punch", "in", "out"]
+Look = Literal["none", "warm", "cool", "bw", "vivid", "cinematic", "vintage"]
+Animation = Literal["fade", "pop", "slide", "none"]
 
 
 class Segment(BaseModel):
     clip_id: str = Field(description="Id of the source clip, e.g. 'c1'")
     start: float = Field(description="In-point in the source clip, seconds")
     end: float = Field(description="Out-point in the source clip, seconds")
-    role: Literal["hook", "beat", "payoff", "cta", "broll"] = Field(
-        description="What this shot does in the story"
-    )
+    role: Literal["hook", "beat", "payoff", "cta", "broll"] = Field(description="What this shot does in the story")
     reframe: Literal["auto", "center", "left", "right"] = Field(
-        description="How to crop a horizontal shot to 9:16. 'auto' follows faces"
-    )
+        description="How to crop a horizontal shot to 9:16. 'auto' follows faces")
     keep_audio: bool = Field(description="Keep the clip's own sound (speech etc.)")
     speed: float = Field(description="Playback speed, 1.0 = normal (0.5-2.0)")
     reason: str = Field(description="One short line: why this shot, here")
+    transition: Transition = Field(
+        default="cut", description="How this shot joins the NEXT one. 'cut' = hard cut (the default, use most of the time)")
+    transition_duration: float = Field(default=0.4, description="Transition length in seconds (0.2-1.0)")
+    zoom: Zoom = Field(default="none", description="none | punch (static 15% punch-in) | in (slow push-in) | out (slow pull-out)")
+    look: Look = Field(default="none", description="Colour look applied to this shot")
+    volume: float = Field(default=1.0, description="Volume of the shot's own sound, 1.0 = unchanged (0-2)")
+
+    def out_duration(self) -> float:
+        return max(0.0, self.end - self.start) / (self.speed or 1.0)
 
 
 class TextOverlay(BaseModel):
@@ -34,6 +51,7 @@ class TextOverlay(BaseModel):
     end: float = Field(description="Output timeline end, seconds")
     position: Literal["top", "center", "bottom"]
     style: Literal["hook", "label", "cta"]
+    animation: Animation = Field(default="fade", description="How the text appears")
 
 
 class EditPlan(BaseModel):
@@ -43,20 +61,53 @@ class EditPlan(BaseModel):
     overlays: List[TextOverlay]
     captions: bool = Field(description="Burn word-by-word subtitles of the speech")
     music_mood: Optional[str] = Field(
-        description="Suggested music mood, or null if the reel should rely on its own sound"
-    )
+        description="Suggested music mood, or null if the reel should rely on its own sound")
     ig_caption: str = Field(description="Post caption for Instagram, in the reel's language")
     hashtags: List[str]
     cover_time: float = Field(description="Output-timeline second that makes the best cover frame")
     notes: str = Field(description="Anything the creator should know: missing shots, weak spots")
+    fade_in: bool = Field(default=False, description="Fade in from black at the very start")
+    fade_out: bool = Field(default=False, description="Fade out to black at the very end")
 
-    # --- helpers -------------------------------------------------------
+    # --- timing ---------------------------------------------------------
+    def transition_at(self, i: int) -> float:
+        """Overlap (seconds) between segment i and i+1; 0 for a cut or for the last segment."""
+        if i >= len(self.segments) - 1:
+            return 0.0
+        a, b = self.segments[i], self.segments[i + 1]
+        if a.transition == "cut":
+            return 0.0
+        td = min(max(a.transition_duration, 0.1), 1.5, 0.45 * a.out_duration(), 0.45 * b.out_duration())
+        return td if td >= 0.05 else 0.0
+
+    def timeline(self) -> List[Tuple[float, float]]:
+        """(output start, output duration) of every segment."""
+        out, t = [], 0.0
+        for i, s in enumerate(self.segments):
+            d = s.out_duration()
+            out.append((t, d))
+            t += d - self.transition_at(i)
+        return out
+
     def duration(self) -> float:
-        return sum(max(0.0, s.end - s.start) / (s.speed or 1.0) for s in self.segments)
+        if not self.segments:
+            return 0.0
+        start, d = self.timeline()[-1]
+        return start + d
 
+    # --- io ---------------------------------------------------------------
     def save(self, path: Path) -> None:
         path.write_text(json.dumps(self.model_dump(), ensure_ascii=False, indent=2), encoding="utf-8")
 
     @classmethod
     def load(cls, path: Path) -> "EditPlan":
         return cls.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+class Revision(BaseModel):
+    """What Claude returns: a short reply to the creator plus the (possibly unchanged) plan."""
+    reply: str = Field(description=(
+        "Your message to the creator, in their language, 1-4 short sentences: what you did and why. "
+        "If you could not do part of the request, say so plainly and why. If they asked a question, answer it."))
+    changed: bool = Field(description="False when the plan is returned unchanged (e.g. the creator only asked a question)")
+    plan: EditPlan

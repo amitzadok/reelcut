@@ -131,8 +131,14 @@ def plan(name: str):
     p = _proj(name)
     d = _load(p)
     console.print("Claude is watching the footage and planning the edit…")
-    result = _api_guard(make_plan, _index(p), d["brief"], d.get("target_len"))
+    from . import profile as style_profile
+    from .project import Project
+
+    rev = _api_guard(make_plan, _index(p), d["brief"], d.get("target_len"), style_profile.prompt_text())
+    result = rev.plan
     v = _store_plan(p, result, "עריכה ראשונה של Claude")
+    Project(name).add_chat("assistant", rev.reply, version=v.stem)
+    console.print(f"\n[bold]Claude:[/bold] {rev.reply}")
     console.print(f"[green]Plan saved[/green] ({v.name}).")
     _print_plan(result)
 
@@ -151,7 +157,7 @@ def render(
     pl = EditPlan.load(p / "plan.json")
     from .director import sanitize
 
-    pl = sanitize(pl, _index(p))
+    pl = sanitize(pl, _index(p), snap=False)
     target = out or (p / f"{name}.mp4")
     do_render(pl, _index(p), p, target, music=music, font=font, log=_log)
     console.print(f"[green]Done:[/green] {target}  ({pl.duration():.1f}s)")
@@ -174,8 +180,21 @@ def revise(
     d = _load(p)
     current = EditPlan.load(p / "plan.json")
     console.print("Claude is revising the edit…")
-    result = _api_guard(revise_plan, _index(p), d["brief"], current, instruction, d.get("target_len"))
+    from . import profile as style_profile
+    from .project import Project
+
+    proj = Project(name)
+    history = proj.chat()
+    proj.add_chat("user", instruction)
+    rev = _api_guard(revise_plan, _index(p), d["brief"], current, instruction, d.get("target_len"),
+                     history, style_profile.prompt_text())
+    console.print(f"\n[bold]Claude:[/bold] {rev.reply}")
+    if not rev.changed:
+        proj.add_chat("assistant", rev.reply, changed=False)
+        return
+    result = rev.plan
     v = _store_plan(p, result, instruction)
+    proj.add_chat("assistant", rev.reply, version=v.stem, changed=True)
     console.print(f"[green]Plan updated[/green] ({v.name}).")
     _print_plan(result)
     if not no_render:
@@ -245,11 +264,16 @@ def _print_plan(pl: EditPlan) -> None:
     console.print(f"\n[bold]{pl.title}[/bold]  —  {pl.duration():.1f}s")
     console.print(pl.concept)
     t = Table(show_lines=False)
-    for col in ("#", "clip", "in", "out", "role", "frame", "audio", "why"):
+    for col in ("#", "clip", "in", "out", "role", "frame", "audio", "fx", "why"):
         t.add_column(col)
     for i, s in enumerate(pl.segments, 1):
+        fx = [x for x in (
+            f"{s.speed:g}x" if s.speed != 1 else "", f"zoom {s.zoom}" if s.zoom != "none" else "",
+            s.look if s.look != "none" else "",
+            f"→ {s.transition}" if s.transition != "cut" and i < len(pl.segments) else "",
+        ) if x]
         t.add_row(str(i), s.clip_id, f"{s.start:.2f}", f"{s.end:.2f}", s.role, s.reframe,
-                  "✓" if s.keep_audio else "", s.reason)
+                  "✓" if s.keep_audio else "", ", ".join(fx), s.reason)
     console.print(t)
     for o in pl.overlays:
         console.print(f"  text {o.start:.1f}-{o.end:.1f}s ({o.style}, {o.position}): {o.text}")

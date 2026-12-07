@@ -46,21 +46,28 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def output_words(plan: EditPlan, index: dict) -> List[dict]:
-    """Words of the kept speech, re-timed onto the output timeline."""
-    words, offset = [], 0.0
-    for seg in plan.segments:
+    """Words of the kept speech, re-timed onto the output timeline.
+
+    Where two shots overlap in a transition, words are split at the middle of the overlap
+    so captions never show two shots' words at once.
+    """
+    words = []
+    tl = plan.timeline()
+    for i, seg in enumerate(plan.segments):
+        if not seg.keep_audio:
+            continue
         speed = seg.speed or 1.0
-        if seg.keep_audio:
-            clip = index["clips"][seg.clip_id]
-            for s in clip.get("transcript", []):
-                for w in s["words"]:
-                    if w["start"] >= seg.start - 0.02 and w["end"] <= seg.end + 0.05:
-                        words.append({
-                            "word": w["word"],
-                            "start": offset + (w["start"] - seg.start) / speed,
-                            "end": offset + (min(w["end"], seg.end) - seg.start) / speed,
-                        })
-        offset += (seg.end - seg.start) / speed
+        offset, dur = tl[i]
+        lo = offset + (plan.transition_at(i - 1) / 2 if i > 0 else 0.0)
+        hi = offset + dur - plan.transition_at(i) / 2
+        clip = index["clips"][seg.clip_id]
+        for s in clip.get("transcript", []):
+            for w in s["words"]:
+                if w["start"] >= seg.start - 0.02 and w["end"] <= seg.end + 0.05:
+                    ws = offset + (w["start"] - seg.start) / speed
+                    we = offset + (min(w["end"], seg.end) - seg.start) / speed
+                    if ws >= lo - 0.01 and ws < hi:
+                        words.append({"word": w["word"], "start": ws, "end": min(we, hi)})
     return words
 
 
@@ -91,9 +98,18 @@ def build_ass(plan: EditPlan, index: dict, path: Path, font: str = "Arial", high
                 ]
                 lines.append(f"Dialogue: 0,{_ts(start)},{_ts(end)},Caption,,0,0,0,,{' '.join(parts)}")
     style_for = {"hook": "Hook", "label": "Label", "cta": "CTA"}
+    anchor = {"top": (8, 330), "center": (5, 960), "bottom": (2, 1140)}
     for o in plan.overlays:
         style = style_for[o.style]
-        pos = {"top": "\\an8", "center": "\\an5", "bottom": "\\an2"}[o.position]
-        fade = "\\fad(120,120)"
-        lines.append(f"Dialogue: 1,{_ts(o.start)},{_ts(o.end)},{style},,0,0,0,,{{{pos}{fade}}}{_esc(o.text)}")
+        an, y = anchor[o.position]
+        anim = getattr(o, "animation", "fade")
+        if anim == "pop":
+            tags = f"\\an{an}\\pos({W // 2},{y})\\fad(60,120)\\fscx70\\fscy70\\t(0,180,\\fscx100\\fscy100)"
+        elif anim == "slide":
+            tags = f"\\an{an}\\move({W // 2},{y + 70},{W // 2},{y},0,220)\\fad(120,120)"
+        elif anim == "none":
+            tags = f"\\an{an}\\pos({W // 2},{y})"
+        else:
+            tags = f"\\an{an}\\pos({W // 2},{y})\\fad(150,150)"
+        lines.append(f"Dialogue: 1,{_ts(o.start)},{_ts(o.end)},{style},,0,0,0,,{{{tags}}}{_esc(o.text)}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
