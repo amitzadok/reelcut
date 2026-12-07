@@ -7,7 +7,8 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Tuple
+from functools import lru_cache
+from typing import List, Optional, Tuple
 
 
 class FFmpegError(RuntimeError):
@@ -20,12 +21,18 @@ def require_ffmpeg() -> None:
             raise FFmpegError(f"{tool} not found on PATH. Install ffmpeg first (e.g. `brew install ffmpeg`).")
 
 
-def run(cmd: List[str], capture: bool = False) -> str:
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def run(cmd: List[str], capture: bool = False, cwd: Optional[Path] = None) -> str:
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd)
     if proc.returncode != 0:
         tail = "\n".join(proc.stderr.strip().splitlines()[-15:])
         raise FFmpegError(f"Command failed: {' '.join(cmd[:6])} ...\n{tail}")
     return proc.stderr if capture else proc.stdout
+
+
+@lru_cache(maxsize=None)
+def has_filter(name: str) -> bool:
+    out = run(["ffmpeg", "-hide_banner", "-filters"])
+    return any(line.split()[1:2] == [name] for line in out.splitlines() if line.strip())
 
 
 @dataclass

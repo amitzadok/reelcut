@@ -107,6 +107,15 @@ def render(
     preview: bool = False,
 ) -> Path:
     """preview=True: half resolution, fastest encoder settings, no cover/post files."""
+    if not media.has_filter("ass"):
+        raise media.FFmpegError(
+            "This ffmpeg was built without subtitle support (libass). "
+            "On a Mac: `brew install ffmpeg-full`, then put it first on PATH "
+            "(brew prints how), or reinstall ffmpeg with libass."
+        )
+    proj = proj.resolve()
+    out_path = out_path.resolve()
+    music = music.resolve() if music else None
     tmp = proj / "work" / ("render_preview" if preview else "render")
     tmp.mkdir(parents=True, exist_ok=True)
     if not plan.segments:
@@ -124,9 +133,11 @@ def render(
     body = tmp / "body.mp4"
     media.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(body)])
 
+    # The subtitle file is passed by a plain relative name, with ffmpeg run inside `tmp`:
+    # no path quoting/escaping, which differs between ffmpeg versions and platforms.
     ass = tmp / "captions.ass"
     build_ass(plan, index, ass, font=font)
-    ass_arg = str(ass.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    sub = "ass=filename=captions.ass"
 
     log("final mix: subtitles, loudness, music")
     total = plan.duration()
@@ -134,21 +145,21 @@ def render(
     if music:
         cmd += ["-stream_loop", "-1", "-i", str(music)]
         fc = (
-            f"[0:v]ass='{ass_arg}'[v];"
+            f"[0:v]{sub}[v];"
             "[0:a]asplit=2[voice][key];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.35,afade=t=out:st={max(0, total - 1.5):.2f}:d=1.5[m];"
             "[m][key]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400[duck];"
             "[voice][duck]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[a]"
         )
     else:
-        fc = f"[0:v]ass='{ass_arg}'[v];[0:a]loudnorm=I=-14:TP=-1.5:LRA=11[a]"
+        fc = f"[0:v]{sub}[v];[0:a]loudnorm=I=-14:TP=-1.5:LRA=11[a]"
     cmd += [
         "-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
         "-c:v", "libx264", "-preset", "ultrafast" if preview else "medium", "-crf", "26" if preview else "18",
         "-profile:v", "high", "-pix_fmt", "yuv420p",
         "-r", str(FPS), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_path),
     ]
-    media.run(cmd)
+    media.run(cmd, cwd=tmp)
     if preview:
         return out_path
 
