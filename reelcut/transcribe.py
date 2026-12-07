@@ -5,8 +5,11 @@ than stock Whisper. The model is downloaded from Hugging Face on first use.
 """
 from __future__ import annotations
 
+import wave
 from pathlib import Path
 from typing import Dict, List, Optional
+
+import numpy as np
 
 DEFAULT_MODELS = {
     "he": "ivrit-ai/whisper-large-v3-turbo-ct2",
@@ -31,12 +34,25 @@ def _model(name: str):
     return _cache[name]
 
 
+def load_wav(path: Path) -> np.ndarray:
+    """Read the 16 kHz mono 16-bit WAV that media.extract_audio writes, as float32 in [-1, 1].
+
+    We decode it ourselves instead of letting faster-whisper use PyAV, whose newer
+    releases broke faster-whisper's decode_audio (unexpected 'metadata_errors').
+    """
+    with wave.open(str(path), "rb") as w:
+        if w.getsampwidth() != 2 or w.getnchannels() != 1 or w.getframerate() != 16000:
+            raise ValueError(f"{path}: expected 16 kHz mono 16-bit WAV")
+        frames = w.readframes(w.getnframes())
+    return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+
+
 def transcribe(audio: Path, language: str = "he", model_name: Optional[str] = None) -> List[dict]:
     """Return segments: [{start, end, text, words: [{start, end, word}]}]."""
     name = model_name or DEFAULT_MODELS.get(language, FALLBACK_MODEL)
     model = _model(name)
     segments, _info = model.transcribe(
-        str(audio),
+        load_wav(audio),
         language=language,
         word_timestamps=True,
         vad_filter=True,

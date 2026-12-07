@@ -67,7 +67,7 @@ def probe(path: Path) -> ProbeInfo:
 
 
 def extract_audio(src: Path, dst: Path) -> None:
-    run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", str(dst)])
+    run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dst)])
 
 
 def extract_frame(src: Path, t: float, dst: Path, box: int = 384) -> None:
