@@ -2,7 +2,7 @@
 name = "reelcut"
 version = "0.1.0"
 description = "AI editor that turns raw footage + a creative brief into an Instagram Reel"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.15"
 dependencies = [
   "anthropic>=2.17",
   "faster-whisper>=1.1",

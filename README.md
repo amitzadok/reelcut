@@ -28,9 +28,19 @@
 brew install ffmpeg
 ```
 
+<div dir="rtl">
+
+צריך Python בגרסה 3.10 עד 3.14. ‏onnxruntime, שמודל התמלול נשען עליו, עוד לא תומך ב־3.15.
+
+</div>
+
+```bash
+brew install python@3.13
+```
+
 ```bash
 cd reelcut
-python3 -m venv .venv && source .venv/bin/activate
+python3.13 -m venv .venv && source .venv/bin/activate
 pip install -e .
 ```
 
