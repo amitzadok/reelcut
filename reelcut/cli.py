@@ -1,0 +1,244 @@
+"""reelcut command line.
+
+  reelcut make my-reel clip1.mp4 clip2.mov --brief "..."   # everything in one go
+  reelcut revise my-reel "make the opening faster"         # change by chat, re-render
+  reelcut show my-reel                                     # see the plan
+  reelcut render my-reel                                   # re-render after editing plan.json by hand
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import List, Optional
+
+import anthropic
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from . import media
+from .plan import EditPlan
+
+app = typer.Typer(add_completion=False, help="AI editor: raw footage + your idea -> Instagram Reel.")
+console = Console()
+
+
+def _home() -> Path:
+    return Path(os.environ.get("REELCUT_HOME", "projects"))
+
+
+def _proj(name: str) -> Path:
+    p = _home() / name
+    if not (p / "project.json").exists():
+        console.print(f"[red]No project '{name}' in {_home().resolve()}[/red]")
+        raise typer.Exit(1)
+    return p
+
+
+def _load(p: Path) -> dict:
+    return json.loads((p / "project.json").read_text(encoding="utf-8"))
+
+
+def _save(p: Path, data: dict) -> None:
+    (p / "project.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _index(p: Path) -> dict:
+    f = p / "index.json"
+    if not f.exists():
+        console.print("[red]Footage not analyzed yet. Run `reelcut analyze` first.[/red]")
+        raise typer.Exit(1)
+    return json.loads(f.read_text(encoding="utf-8"))
+
+
+def _store_plan(p: Path, plan: EditPlan) -> Path:
+    versions = p / "plans"
+    versions.mkdir(exist_ok=True)
+    n = len(list(versions.glob("v*.json"))) + 1
+    plan.save(versions / f"v{n:03d}.json")
+    plan.save(p / "plan.json")
+    return versions / f"v{n:03d}.json"
+
+
+def _log(msg: str) -> None:
+    console.print(f"[dim]• {msg}[/dim]")
+
+
+def _api_guard(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except anthropic.AuthenticationError:
+        console.print("[red]Claude API: not signed in. Run `ant auth login` or set ANTHROPIC_API_KEY.[/red]")
+    except anthropic.RateLimitError:
+        console.print("[red]Claude API: rate limited. Try again in a minute.[/red]")
+    except anthropic.APIStatusError as e:
+        console.print(f"[red]Claude API error {e.status_code}: {e.message}[/red]")
+    except anthropic.APIConnectionError:
+        console.print("[red]Could not reach the Claude API. Check your internet connection.[/red]")
+    except RuntimeError as e:
+        console.print(f"[red]{e}[/red]")
+    raise typer.Exit(1)
+
+
+@app.command()
+def new(
+    name: str,
+    clips: List[Path] = typer.Argument(..., exists=True, dir_okay=False, help="Raw footage files"),
+    brief: Optional[str] = typer.Option(None, "--brief", "-b", help="The idea behind the video"),
+    brief_file: Optional[Path] = typer.Option(None, "--brief-file", exists=True, help="Read the brief from a text file"),
+    length: Optional[float] = typer.Option(None, "--length", "-l", help="Target length in seconds"),
+    lang: str = typer.Option("he", "--lang", help="Spoken language (he, en, ...)"),
+):
+    """Create a project from raw clips and a brief."""
+    media.require_ffmpeg()
+    text = brief_file.read_text(encoding="utf-8") if brief_file else brief
+    if not text:
+        console.print("[red]Give a brief with --brief or --brief-file.[/red]")
+        raise typer.Exit(1)
+    p = _home() / name
+    p.mkdir(parents=True, exist_ok=True)
+    info = {}
+    for i, c in enumerate(clips, 1):
+        pi = media.probe(c)
+        dw, dh = pi.display_size
+        info[f"c{i}"] = {
+            "path": str(c.resolve()), "duration": round(pi.duration, 3), "display_w": dw, "display_h": dh,
+            "fps": round(pi.fps, 3), "has_audio": pi.has_audio,
+        }
+        console.print(f"  c{i}: {c.name}  {pi.duration:.1f}s  {dw}x{dh}{'' if pi.has_audio else '  (no audio)'}")
+    _save(p, {"name": name, "brief": text, "language": lang, "target_len": length, "clips": info})
+    console.print(f"[green]Project ready:[/green] {p}")
+
+
+@app.command()
+def analyze(
+    name: str,
+    whisper_model: Optional[str] = typer.Option(None, help="faster-whisper model name or path (default: ivrit.ai for Hebrew)"),
+):
+    """Transcribe and index the footage (runs locally)."""
+    from .analyze import analyze_project
+
+    p = _proj(name)
+    d = _load(p)
+    analyze_project(p, d["clips"], d["language"], whisper_model, log=_log)
+    console.print("[green]Footage indexed.[/green]")
+
+
+@app.command()
+def plan(name: str):
+    """Ask Claude for an edit plan."""
+    from .director import make_plan
+
+    p = _proj(name)
+    d = _load(p)
+    console.print("Claude is watching the footage and planning the edit…")
+    result = _api_guard(make_plan, _index(p), d["brief"], d.get("target_len"))
+    v = _store_plan(p, result)
+    console.print(f"[green]Plan saved[/green] ({v.name}).")
+    _print_plan(result)
+
+
+@app.command()
+def render(
+    name: str,
+    music: Optional[Path] = typer.Option(None, "--music", "-m", exists=True, help="Background music file"),
+    font: str = typer.Option("Arial", help="Font for subtitles and text (must support Hebrew)"),
+    out: Optional[Path] = typer.Option(None, "--out", "-o"),
+):
+    """Render plan.json to an Instagram-ready MP4."""
+    from .render import render as do_render
+
+    p = _proj(name)
+    pl = EditPlan.load(p / "plan.json")
+    from .director import sanitize
+
+    pl = sanitize(pl, _index(p))
+    target = out or (p / f"{name}.mp4")
+    do_render(pl, _index(p), p, target, music=music, font=font, log=_log)
+    console.print(f"[green]Done:[/green] {target}  ({pl.duration():.1f}s)")
+    console.print(f"  cover: {target.with_name(target.stem + '_cover.jpg')}")
+    console.print(f"  post text: {target.with_name(target.stem + '_post.txt')}")
+
+
+@app.command()
+def revise(
+    name: str,
+    instruction: str = typer.Argument(..., help='What to change, e.g. "תקצר את הפתיחה"'),
+    no_render: bool = typer.Option(False, "--no-render", help="Only update the plan"),
+    music: Optional[Path] = typer.Option(None, "--music", "-m", exists=True),
+    font: str = typer.Option("Arial"),
+):
+    """Change the edit in plain words, then re-render."""
+    from .director import revise_plan
+
+    p = _proj(name)
+    d = _load(p)
+    current = EditPlan.load(p / "plan.json")
+    console.print("Claude is revising the edit…")
+    result = _api_guard(revise_plan, _index(p), d["brief"], current, instruction, d.get("target_len"))
+    v = _store_plan(p, result)
+    console.print(f"[green]Plan updated[/green] ({v.name}).")
+    _print_plan(result)
+    if not no_render:
+        render(name, music=music, font=font, out=None)
+
+
+@app.command()
+def undo(name: str):
+    """Go back to the previous plan version."""
+    p = _proj(name)
+    versions = sorted((p / "plans").glob("v*.json"))
+    if len(versions) < 2:
+        console.print("Nothing to undo.")
+        raise typer.Exit(1)
+    versions[-1].rename(versions[-1].with_suffix(".undone"))
+    EditPlan.load(versions[-2]).save(p / "plan.json")
+    console.print(f"Back to {versions[-2].name}. Run `reelcut render {name}` to re-render.")
+
+
+@app.command()
+def show(name: str):
+    """Print the current edit plan."""
+    _print_plan(EditPlan.load(_proj(name) / "plan.json"))
+
+
+@app.command()
+def make(
+    name: str,
+    clips: List[Path] = typer.Argument(..., exists=True, dir_okay=False),
+    brief: Optional[str] = typer.Option(None, "--brief", "-b"),
+    brief_file: Optional[Path] = typer.Option(None, "--brief-file", exists=True),
+    length: Optional[float] = typer.Option(None, "--length", "-l"),
+    lang: str = typer.Option("he", "--lang"),
+    music: Optional[Path] = typer.Option(None, "--music", "-m", exists=True),
+    font: str = typer.Option("Arial"),
+    whisper_model: Optional[str] = typer.Option(None),
+):
+    """All in one: new + analyze + plan + render."""
+    new(name, clips, brief, brief_file, length, lang)
+    analyze(name, whisper_model)
+    plan(name)
+    render(name, music=music, font=font, out=None)
+
+
+def _print_plan(pl: EditPlan) -> None:
+    console.print(f"\n[bold]{pl.title}[/bold]  —  {pl.duration():.1f}s")
+    console.print(pl.concept)
+    t = Table(show_lines=False)
+    for col in ("#", "clip", "in", "out", "role", "frame", "audio", "why"):
+        t.add_column(col)
+    for i, s in enumerate(pl.segments, 1):
+        t.add_row(str(i), s.clip_id, f"{s.start:.2f}", f"{s.end:.2f}", s.role, s.reframe,
+                  "✓" if s.keep_audio else "", s.reason)
+    console.print(t)
+    for o in pl.overlays:
+        console.print(f"  text {o.start:.1f}-{o.end:.1f}s ({o.style}, {o.position}): {o.text}")
+    if pl.music_mood:
+        console.print(f"  music: {pl.music_mood}")
+    if pl.notes:
+        console.print(f"[yellow]notes:[/yellow] {pl.notes}")
+
+
+if __name__ == "__main__":
+    app()

@@ -1,0 +1,98 @@
+"""Thin wrappers around ffmpeg/ffprobe."""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Tuple
+
+
+class FFmpegError(RuntimeError):
+    pass
+
+
+def require_ffmpeg() -> None:
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            raise FFmpegError(f"{tool} not found on PATH. Install ffmpeg first (e.g. `brew install ffmpeg`).")
+
+
+def run(cmd: List[str], capture: bool = False) -> str:
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0:
+        tail = "\n".join(proc.stderr.strip().splitlines()[-15:])
+        raise FFmpegError(f"Command failed: {' '.join(cmd[:6])} ...\n{tail}")
+    return proc.stderr if capture else proc.stdout
+
+
+@dataclass
+class ProbeInfo:
+    duration: float
+    width: int
+    height: int
+    fps: float
+    rotation: int
+    has_audio: bool
+
+    @property
+    def display_size(self) -> Tuple[int, int]:
+        """Width/height as the viewer sees them (phone footage is often rotated)."""
+        if self.rotation % 180 == 90:
+            return self.height, self.width
+        return self.width, self.height
+
+
+def probe(path: Path) -> ProbeInfo:
+    out = run([
+        "ffprobe", "-v", "error", "-print_format", "json",
+        "-show_streams", "-show_format", str(path),
+    ])
+    data = json.loads(out)
+    v = next((s for s in data["streams"] if s.get("codec_type") == "video"), None)
+    if v is None:
+        raise FFmpegError(f"{path} has no video stream")
+    has_audio = any(s.get("codec_type") == "audio" for s in data["streams"])
+    num, _, den = (v.get("avg_frame_rate") or "30/1").partition("/")
+    fps = float(num) / float(den or 1) if float(den or 1) else 30.0
+    rotation = 0
+    for sd in v.get("side_data_list", []) or []:
+        if "rotation" in sd:
+            rotation = int(sd["rotation"])
+    rotation = rotation or int(v.get("tags", {}).get("rotate", 0))
+    duration = float(data["format"].get("duration") or v.get("duration") or 0)
+    return ProbeInfo(duration, int(v["width"]), int(v["height"]), fps or 30.0, abs(rotation), has_audio)
+
+
+def extract_audio(src: Path, dst: Path) -> None:
+    run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", str(dst)])
+
+
+def extract_frame(src: Path, t: float, dst: Path, box: int = 384) -> None:
+    """Grab one frame, scaled to fit inside a box x box square."""
+    vf = f"scale='if(gt(iw,ih),{box},-2)':'if(gt(iw,ih),-2,{box})'"
+    run([
+        "ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}", "-i", str(src),
+        "-frames:v", "1", "-vf", vf, "-q:v", "4", str(dst),
+    ])
+
+
+def detect_scenes(src: Path, threshold: float = 0.3) -> List[float]:
+    """Times (s) where the picture changes sharply. Uses ffmpeg's scene score on a small proxy."""
+    err = run([
+        "ffmpeg", "-v", "info", "-i", str(src), "-an",
+        "-vf", f"scale=320:-2,select='gt(scene,{threshold})',showinfo", "-f", "null", "-",
+    ], capture=True)
+    return [float(m) for m in re.findall(r"pts_time:([\d.]+)", err)]
+
+
+def detect_silences(src: Path, noise_db: int = -35, min_len: float = 0.6) -> List[Tuple[float, float]]:
+    err = run([
+        "ffmpeg", "-v", "info", "-i", str(src), "-vn",
+        "-af", f"silencedetect=noise={noise_db}dB:d={min_len}", "-f", "null", "-",
+    ], capture=True)
+    starts = [float(x) for x in re.findall(r"silence_start: ([\d.]+)", err)]
+    ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", err)]
+    return list(zip(starts, ends + [float("inf")] * (len(starts) - len(ends))))

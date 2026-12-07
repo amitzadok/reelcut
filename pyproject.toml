@@ -1,0 +1,23 @@
+[project]
+name = "reelcut"
+version = "0.1.0"
+description = "AI editor that turns raw footage + a creative brief into an Instagram Reel"
+requires-python = ">=3.10"
+dependencies = [
+  "anthropic>=2.17",
+  "faster-whisper>=1.1",
+  "opencv-python-headless>=4.9,<5",
+  "pydantic>=2.6",
+  "typer>=0.12",
+  "rich>=13",
+]
+
+[project.scripts]
+reelcut = "reelcut.cli:app"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["reelcut*"]
