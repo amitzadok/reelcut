@@ -1,7 +1,7 @@
 """Local web app for reelcut. Runs on 127.0.0.1 only.
 
-Long steps (analyze / plan / revise / render) run as background jobs, one per project;
-the browser polls /api/projects/{name}/job for progress.
+Long steps (analyze / plan / revise / review / render / export) run as background jobs, one per
+project; the browser polls /api/projects/{name}/job for progress.
 """
 from __future__ import annotations
 
@@ -13,23 +13,48 @@ import traceback
 import uuid
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import anthropic
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .. import media
+from .. import audio, media, perfcsv
 from .. import profile as style_profile
-from ..plan import EditPlan
-from ..project import Project, valid_name
+from ..captions import clean_style
+from ..plan import EditPlan, HookOption
+from ..project import LABEL_FIRST, LABEL_REVIEW, Project, valid_name
+from ..track import Tracks, clean_target
 
 STATIC = Path(__file__).parent / "static"
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mts"}
 AUDIO_EXT = {".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac"}
+CLAUDE_EDITS = ("plan", "revise", "review")  # jobs that replace the plan when they finish
 
 app = FastAPI(title="reelcut")
+
+
+# --------------------------------------------------------------------------- this computer only
+def _local(value: str) -> bool:
+    try:
+        host = urlsplit(value if "//" in value else "//" + value).hostname or ""
+    except ValueError:
+        return False
+    extra = {h.strip() for h in os.environ.get("REELCUT_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    return host in {"127.0.0.1", "localhost", "::1"} | extra
+
+
+@app.middleware("http")
+async def this_computer_only(request: Request, call_next):
+    """The app has no login: it trusts whoever can reach it, which should be this computer only.
+    A page on another website can still make the browser send requests here, so anything whose
+    Host or Origin is not this machine is refused (cross-site requests and DNS rebinding)."""
+    origin = request.headers.get("origin")
+    if not _local(request.headers.get("host", "")) or (origin is not None and not _local(origin)):
+        return JSONResponse({"detail": "reelcut accepts requests only from this computer."}, status_code=403)
+    return await call_next(request)
 
 
 # --------------------------------------------------------------------------- jobs
@@ -56,6 +81,7 @@ class Job:
 
 JOBS: Dict[str, Job] = {}
 _jobs_lock = threading.Lock()
+_learn_lock = threading.Lock()
 
 
 def friendly_error(e: Exception) -> str:
@@ -72,11 +98,17 @@ def friendly_error(e: Exception) -> str:
     return str(e) or e.__class__.__name__
 
 
-def start_job(project: str, kind: str, fn: Callable[[Job], None]) -> Job:
+def start_job(project: str, kind: str, fn: Callable[[Job], None],
+              prepare: Optional[Callable[[], None]] = None, after: Optional[Callable[[], None]] = None) -> Job:
+    """Run `fn` in the background. `prepare` runs first, only once the job is certain to start
+    (nothing is written when another job is already running). `after` runs when the job has
+    finished successfully and no longer counts as running."""
     with _jobs_lock:
         cur = JOBS.get(project)
         if cur and cur.status == "running":
             raise HTTPException(409, f"כבר רץ תהליך בפרויקט הזה ({cur.kind}).")
+        if prepare:
+            prepare()
         job = Job(project, kind)
         JOBS[project] = job
 
@@ -90,9 +122,24 @@ def start_job(project: str, kind: str, fn: Callable[[Job], None]) -> Job:
             job.status = "error"
         finally:
             job.finished = time.time()
+        if after and job.status == "done":
+            try:
+                after()
+            except Exception:
+                traceback.print_exc()
 
     threading.Thread(target=runner, daemon=True).start()
     return job
+
+
+def _claude_progress(job: Job) -> Callable[[str], None]:
+    return lambda stage: job.log("Claude כותב את התשובה…")
+
+
+def _no_claude_edit_running(name: str) -> None:
+    job = JOBS.get(name)
+    if job and job.status == "running" and job.kind in CLAUDE_EDITS:
+        raise HTTPException(409, "Claude עורך כרגע. נסו שוב כשיסיים.")
 
 
 # --------------------------------------------------------------------------- helpers
@@ -122,11 +169,17 @@ def _save_upload(up: UploadFile, dest: Path) -> Path:
     return target
 
 
-def _outputs(p: Project) -> dict:
+def _export_zip(p: Project) -> Path:
+    return p.dir / f"{p.name}_export.zip"
+
+
+def _outputs(p: Project, meta: Optional[dict] = None) -> dict:
+    """Files the project produced. `key` says which edit a render shows (see Project.render_key)."""
+    renders = (meta or p.meta()).get("renders") or {}
     out = {}
-    for kind, path in (("final", p.output(False)), ("preview", p.output(True))):
+    for kind, path in (("final", p.output(False)), ("preview", p.output(True)), ("export", _export_zip(p))):
         if path.exists():
-            out[kind] = {"url": _rel_url(p, str(path)), "mtime": path.stat().st_mtime}
+            out[kind] = {"url": _rel_url(p, str(path)), "mtime": path.stat().st_mtime, "key": renders.get(kind)}
     final = p.output(False)
     for key, suffix in (("cover", "_cover.jpg"), ("post", "_post.txt")):
         f = final.with_name(final.stem + suffix)
@@ -146,9 +199,13 @@ def _summary(p: Project) -> dict:
     job = JOBS.get(p.name)
     return {
         "name": p.name, "brief": m["brief"], "clips": len(m["clips"]), "analyzed": p.analyzed,
-        "has_plan": p.plan_path.exists(), "outputs": _outputs(p), "thumb": thumb,
+        "has_plan": p.plan_path.exists(), "outputs": _outputs(p, m), "thumb": thumb,
         "job": job.as_dict() if job else None,
     }
+
+
+def _music_file(meta: dict) -> Optional[Path]:
+    return Path(meta["music"]) if meta.get("music") and Path(meta["music"]).exists() else None
 
 
 # --------------------------------------------------------------------------- projects
@@ -192,39 +249,61 @@ def project_detail(name: str):
     m = p.meta()
     plan = p.plan()
     versions = [{"id": v.stem, "label": p.version_label(v.stem), "mtime": v.stat().st_mtime} for v in p.versions()]
+    style = p.style()
     return {
         **_summary(p),
         "language": m.get("language", "he"),
         "target_len": m.get("target_len"),
         "music": Path(m["music"]).name if m.get("music") else None,
-        "font": m.get("font", "Arial"),
-        "clip_info": {cid: {k: c[k] for k in ("duration", "display_w", "display_h", "has_audio")} | {"file": Path(c["path"]).name}
+        "use_music": m.get("use_music", True),
+        "review": m.get("review", True),
+        "font": style["font"],
+        "style": style,
+        "clip_info": {cid: {k: c[k] for k in ("duration", "display_w", "display_h", "has_audio")}
+                      | {"file": Path(c["path"]).name, "hdr": c.get("transfer") in media.HDR_TRANSFERS}
                       for cid, c in m["clips"].items()},
         "plan": plan.model_dump() if plan else None,
-        "plan_mtime": p.plan_path.stat().st_mtime if p.plan_path.exists() else None,
+        "render_key": p.render_key(plan),
         "duration": plan.duration() if plan else 0,
         "versions": versions,
         "chat": p.chat(),
+        "hooks": p.hooks(),
+        "targets": m.get("targets") or {},
         "performance": m.get("performance") or {},
     }
 
 
-class BriefIn(BaseModel):
-    brief: str
+class SettingsIn(BaseModel):
+    brief: Optional[str] = None
     target_len: Optional[float] = None
     font: Optional[str] = None
+    use_music: Optional[bool] = None
+    review: Optional[bool] = None
+    style: Optional[dict] = None
 
 
 @app.put("/api/projects/{name}/settings")
-def update_settings(name: str, body: BriefIn):
+def update_settings(name: str, body: SettingsIn):
+    """Only the fields that were sent change."""
     p = get_project(name)
-    m = p.meta()
-    m["brief"] = body.brief.strip() or m["brief"]
-    m["target_len"] = body.target_len or None
-    if body.font:
-        m["font"] = body.font.strip()
-    p.save_meta(m)
-    return {"ok": True}
+    sent = body.model_fields_set
+    with p.edit_meta() as m:
+        if body.brief and body.brief.strip():
+            m["brief"] = body.brief.strip()
+        if "target_len" in sent:
+            m["target_len"] = body.target_len or None
+        if body.use_music is not None:
+            m["use_music"] = body.use_music
+        if body.review is not None:
+            m["review"] = body.review
+        if body.font and body.font.strip():
+            m["font"] = body.font.strip()
+            if m.get("style"):
+                m["style"]["font"] = m["font"]
+        if body.style is not None:
+            st = clean_style(body.style, body.style.get("font") or m.get("font") or "Arial")
+            m["style"], m["font"] = st, st["font"]
+    return {"ok": True, "style": p.style(), "render_key": p.render_key()}
 
 
 @app.get("/api/projects/{name}/index")
@@ -248,6 +327,47 @@ def project_index(name: str):
     return {"clips": clips}
 
 
+class WordEdit(BaseModel):
+    start: float
+    word: str
+
+
+class WordsIn(BaseModel):
+    clip_id: str
+    edits: List[WordEdit]
+
+
+@app.put("/api/projects/{name}/words")
+def edit_words(name: str, body: WordsIn):
+    """Fix what the transcription got wrong. An empty word hides it from the subtitles.
+    The first transcription of a changed word is kept in `orig`."""
+    p = get_project(name)
+    if not p.analyzed:
+        raise HTTPException(400, "החומר עוד לא נותח")
+    idx = p.index()
+    clip = idx["clips"].get(body.clip_id)
+    if clip is None:
+        raise HTTPException(404, "קליפ לא נמצא")
+    changed = 0
+    for e in body.edits:
+        new = " ".join(e.word.split())[:60]
+        for line in clip["transcript"]:
+            hit = [w for w in line["words"] if abs(w["start"] - e.start) < 0.006]
+            for w in hit:
+                if new == w["word"]:
+                    continue
+                w.setdefault("orig", w["word"])
+                w["word"] = new
+                if w["orig"] == new:
+                    del w["orig"]
+                changed += 1
+            if hit:  # Claude reads the line text, so corrections reach it too
+                line["text"] = " ".join(w["word"] for w in line["words"] if w["word"])
+    if changed:
+        p.save_index(idx)
+    return {"changed": changed, "render_key": p.render_key()}
+
+
 @app.put("/api/projects/{name}/plan")
 def save_plan(name: str, plan: EditPlan, snapshot: bool = False):
     """Autosave (snapshot=False) only updates plan.json; snapshot=True also stores a version."""
@@ -256,16 +376,18 @@ def save_plan(name: str, plan: EditPlan, snapshot: bool = False):
     p = get_project(name)
     if not p.analyzed:
         raise HTTPException(400, "החומר עוד לא נותח")
+    _no_claude_edit_running(name)  # its result would silently replace this save
     plan = sanitize(plan, p.index(), snap=False)
     vid = p.store_plan(plan, "עריכה ידנית") if snapshot else None
     if not snapshot:
         p.save_current(plan)
-    return {"version": vid, "duration": plan.duration(), "plan_mtime": p.plan_path.stat().st_mtime}
+    return {"version": vid, "duration": plan.duration(), "render_key": p.render_key(plan)}
 
 
 @app.post("/api/projects/{name}/restore/{vid}")
 def restore(name: str, vid: str):
     p = get_project(name)
+    _no_claude_edit_running(name)
     try:
         plan = p.restore(vid)
     except FileNotFoundError:
@@ -280,19 +402,96 @@ def upload_music(name: str, file: UploadFile = File(...)):
     if Path(file.filename or "").suffix.lower() not in AUDIO_EXT:
         raise HTTPException(400, "קובץ מוזיקה לא נתמך")
     f = _save_upload(file, p.dir / "media" / "music")
-    m = p.meta()
-    m["music"] = str(f.resolve())
-    p.save_meta(m)
-    return {"music": f.name}
+    with p.edit_meta() as m:
+        m["music"] = str(f.resolve())
+        m["use_music"] = True
+    return {"music": f.name, "render_key": p.render_key()}
 
 
 @app.delete("/api/projects/{name}/music")
 def remove_music(name: str):
     p = get_project(name)
-    m = p.meta()
-    m.pop("music", None)
-    p.save_meta(m)
-    return {"ok": True}
+    with p.edit_meta() as m:
+        m.pop("music", None)
+    return {"ok": True, "render_key": p.render_key()}
+
+
+@app.get("/api/projects/{name}/music-analysis")
+def music_info(name: str):
+    """Waveform and beats of the music track (computed once, then cached)."""
+    p = get_project(name)
+    music = _music_file(p.meta())
+    if music is None:
+        raise HTTPException(404, "אין מוזיקה בפרויקט")
+    data = audio.music_analysis(music, p.dir / "work")
+    return {k: data[k] for k in ("duration", "per_sec", "peaks", "bpm", "beats")}
+
+
+@app.get("/api/projects/{name}/peaks/{cid}")
+def clip_waveform(name: str, cid: str):
+    p = get_project(name)
+    c = p.meta()["clips"].get(cid)
+    if not c:
+        raise HTTPException(404)
+    if not c["has_audio"] or not Path(c["path"]).is_file():
+        return {"per_sec": audio.PEAKS_PER_SEC, "peaks": []}
+    return audio.clip_peaks(p.dir / "work", cid, Path(c["path"]))
+
+
+# --------------------------------------------------------------------------- item tracking
+class TargetIn(BaseModel):
+    t: float
+    x: float
+    y: float
+    w: float
+    h: float
+
+
+def _clip_meta(p: Project, cid: str) -> dict:
+    c = p.meta()["clips"].get(cid)
+    if not c or not Path(c["path"]).is_file():
+        raise HTTPException(404, "קליפ לא נמצא")
+    return c
+
+
+@app.put("/api/projects/{name}/targets/{cid}")
+def set_target(name: str, cid: str, body: TargetIn):
+    """The item to follow in this clip: a box the creator drew on the frame at second `t`."""
+    p = get_project(name)
+    c = _clip_meta(p, cid)
+    target = clean_target({**body.model_dump(), "t": min(body.t, max(0.0, c["duration"] - 0.05))})
+    with p.edit_meta() as m:
+        m.setdefault("targets", {})[cid] = target
+    return {"target": target, "render_key": p.render_key()}
+
+
+@app.delete("/api/projects/{name}/targets/{cid}")
+def remove_target(name: str, cid: str):
+    p = get_project(name)
+    with p.edit_meta() as m:
+        (m.get("targets") or {}).pop(cid, None)
+    return {"ok": True, "render_key": p.render_key()}
+
+
+@app.get("/api/projects/{name}/track/{cid}")
+def item_track(name: str, cid: str, start: float, end: float):
+    """Where the marked item is between `start` and `end` of the clip, so the editor can show
+    the crop following it before anything is rendered. x is the item's centre, 0..1; null = lost."""
+    from ..render import _smooth_track
+
+    p = get_project(name)
+    c = _clip_meta(p, cid)
+    targets = p.meta().get("targets") or {}
+    if cid not in targets:
+        raise HTTPException(404, "לא סומן פריט בקליפ הזה")
+    start, end = max(0.0, start), min(c["duration"], max(end, start + 0.2))
+    try:
+        samples = Tracks(p.dir / "work", targets).samples(cid, Path(c["path"]), start, end)
+    except media.FFmpegError as e:
+        raise HTTPException(500, f"שגיאת ffmpeg: {e}")
+    known = sum(1 for _, x in samples if x is not None)
+    smooth = _smooth_track(samples) or []
+    return {"found": round(known / max(1, len(samples)), 3), "points": [[round(t, 3), round(x, 4)] for t, x in smooth]}
 
 
 # --------------------------------------------------------------------------- jobs API
@@ -319,6 +518,44 @@ def run_analyze(name: str):
     return start_job(name, "analyze", work).as_dict()
 
 
+def _render(p: Project, job: Job, plan: EditPlan, preview: bool) -> None:
+    from ..director import sanitize
+    from ..render import render
+
+    m = p.meta()
+    idx = p.index()
+    pl = sanitize(plan.model_copy(deep=True), idx, snap=False)  # manual trims stay exactly where they are
+    key = p.render_key(pl)
+    music = _music_file(m) if m.get("use_music", True) else None
+    render(pl, idx, p.dir, p.output(preview), music=music, font=m.get("font") or "Arial",
+           log=job.log, preview=preview, style=p.style(), targets=m.get("targets"))
+    p.mark_rendered("preview" if preview else "final", key)
+
+
+def _review(p: Project, job: Job, auto: bool) -> None:
+    """Claude checks its edit the way a viewer sees it: frames of the rendered preview."""
+    from ..analyze import preview_sheets
+    from ..director import review_plan
+
+    m = p.meta()
+    plan = p.plan()
+    if not p.output(True).exists() or (m.get("renders") or {}).get("preview") != p.render_key(plan):
+        job.log("מרנדר תצוגה מקדימה לביקורת…")
+        _render(p, job, plan, True)
+    job.log("Claude צופה בתצוגה המקדימה ובודק את העריכה…")
+    sheets = preview_sheets(p.output(True), plan, p.dir / "work" / "review")
+    rev = review_plan(p.index(), m["brief"], plan, sheets, m.get("target_len"),
+                      style_profile.prompt_text(), progress=_claude_progress(job))
+    if not rev.changed:
+        p.add_chat("assistant", rev.reply, changed=False, review=True)
+        job.log("הביקורת לא מצאה מה לתקן")
+        return
+    vid = p.store_plan(rev.plan, LABEL_REVIEW if auto else "ביקורת של Claude")
+    p.add_chat("assistant", rev.reply, version=vid, changed=True, review=True)
+    job.log(f"תיקונים אחרי ביקורת ({vid}), מרנדר שוב…")
+    _render(p, job, rev.plan, True)
+
+
 @app.post("/api/projects/{name}/plan")
 def run_plan(name: str):
     from ..director import make_plan
@@ -331,13 +568,21 @@ def run_plan(name: str):
     def work(job: Job):
         job.log("Claude צופה בחומר ומתכנן את העריכה…")
         try:
-            rev = make_plan(p.index(), m["brief"], m.get("target_len"), style_profile.prompt_text())
+            rev = make_plan(p.index(), m["brief"], m.get("target_len"), style_profile.prompt_text(),
+                            progress=_claude_progress(job))
         except Exception as e:
             p.add_chat("assistant", "לא הצלחתי לבנות עריכה: " + friendly_error(e), error=True)
             raise
-        vid = p.store_plan(rev.plan, "עריכה ראשונה של Claude")
+        vid = p.store_plan(rev.plan, LABEL_FIRST)
+        p.save_hooks(None)  # opening options belonged to the previous edit
         p.add_chat("assistant", rev.reply, version=vid)
         job.log(f"התוכנית מוכנה ({vid})")
+        if m.get("review", True):
+            try:
+                _review(p, job, auto=True)
+            except Exception as e:  # the edit itself is ready; the second look is a bonus
+                traceback.print_exc()
+                job.log("הביקורת האוטומטית לא הושלמה: " + friendly_error(e))
 
     return start_job(name, "plan", work).as_dict()
 
@@ -359,13 +604,12 @@ def run_revise(name: str, body: ReviseIn):
         raise HTTPException(400, "ההוראה ריקה")
     m = p.meta()
     history = p.chat()
-    p.add_chat("user", instruction)
 
     def work(job: Job):
         job.log("Claude קורא ועורך…")
         try:
             rev = revise_plan(p.index(), m["brief"], current, instruction, m.get("target_len"),
-                              chat=history, profile_text=style_profile.prompt_text())
+                              chat=history, profile_text=style_profile.prompt_text(), progress=_claude_progress(job))
         except Exception as e:
             p.add_chat("assistant", "נתקלתי בבעיה ולא שיניתי כלום: " + friendly_error(e), error=True)
             raise
@@ -373,42 +617,124 @@ def run_revise(name: str, body: ReviseIn):
         p.add_chat("assistant", rev.reply, version=vid, changed=rev.changed)
         job.log(f"העריכה עודכנה ({vid})" if vid else "לא היה צורך בשינוי")
 
-    return start_job(name, "revise", work).as_dict()
+    # the creator's message is stored only once the job is certain to start
+    return start_job(name, "revise", work, prepare=lambda: p.add_chat("user", instruction)).as_dict()
 
 
-class RenderIn(BaseModel):
-    preview: bool = True
-    use_music: bool = True
+@app.post("/api/projects/{name}/review")
+def run_review(name: str):
+    p = get_project(name)
+    if p.plan() is None:
+        raise HTTPException(400, "אין עדיין תוכנית עריכה")
+
+    def work(job: Job):
+        try:
+            _review(p, job, auto=False)
+        except Exception as e:
+            p.add_chat("assistant", "הביקורת לא הושלמה: " + friendly_error(e), error=True)
+            raise
+
+    return start_job(name, "review", work).as_dict()
 
 
-@app.post("/api/projects/{name}/render")
-def run_render(name: str, body: RenderIn):
-    from ..director import sanitize
-    from ..render import render
+@app.post("/api/projects/{name}/hooks")
+def run_hooks(name: str):
+    from ..director import hook_options
 
     p = get_project(name)
     plan = p.plan()
     if plan is None:
         raise HTTPException(400, "אין עדיין תוכנית עריכה")
     m = p.meta()
-    music = Path(m["music"]) if body.use_music and m.get("music") and Path(m["music"]).exists() else None
+
+    def work(job: Job):
+        job.log("Claude מחפש בחומר שלוש פתיחות אחרות…")
+        try:
+            res = hook_options(p.index(), m["brief"], plan, m.get("target_len"), style_profile.prompt_text(),
+                               progress=_claude_progress(job))
+            if not res.options:
+                raise RuntimeError("לא מצאתי בחומר פתיחות חלופיות טובות.")
+        except Exception as e:
+            p.add_chat("assistant", "לא הצלחתי להציע פתיחות: " + friendly_error(e), error=True)
+            raise
+        ts = time.time()
+        p.save_hooks({"ts": ts, "reply": res.reply, "options": [o.model_dump() for o in res.options]})
+        p.add_chat("assistant", res.reply, changed=False, hooks=ts)
+        job.log(f"{len(res.options)} פתיחות מוכנות לבחירה")
+
+    return start_job(name, "hooks", work).as_dict()
+
+
+class HookPick(BaseModel):
+    option: int
+
+
+@app.post("/api/projects/{name}/hooks/apply")
+def apply_hook_option(name: str, body: HookPick):
+    from ..director import apply_hook
+
+    p = get_project(name)
+    _no_claude_edit_running(name)
+    data = p.hooks()
+    plan = p.plan()
+    if not data or plan is None or not 0 <= body.option < len(data["options"]):
+        raise HTTPException(404, "הפתיחה לא נמצאה")
+    opt = HookOption.model_validate(data["options"][body.option])
+    new = apply_hook(plan, opt, p.index())
+    vid = p.store_plan(new, f"פתיחה: {opt.title}")
+    data["applied"] = body.option
+    p.save_hooks(data)
+    return {"version": vid}
+
+
+class RenderIn(BaseModel):
+    preview: bool = True
+    use_music: Optional[bool] = None
+
+
+@app.post("/api/projects/{name}/render")
+def run_render(name: str, body: RenderIn):
+    p = get_project(name)
+    plan = p.plan()
+    if plan is None:
+        raise HTTPException(400, "אין עדיין תוכנית עריכה")
+    if body.use_music is not None:
+        with p.edit_meta() as m:
+            m["use_music"] = body.use_music
+
+    def work(job: Job):
+        job.log("מרנדר תצוגה מקדימה…" if body.preview else "מרנדר גרסה סופית…")
+        _render(p, job, plan, body.preview)
+        job.log("הסרטון מוכן")
+
+    def learn_quietly():  # after the video is ready, so nobody waits for it
+        if style_profile.load().get("enabled", True) and not style_profile.up_to_date(p):
+            with _learn_lock:
+                style_profile.learn(p, Project.all())
+
+    return start_job(name, "preview" if body.preview else "render", work,
+                     after=None if body.preview else learn_quietly).as_dict()
+
+
+@app.post("/api/projects/{name}/export")
+def run_export(name: str):
+    from ..director import sanitize
+    from ..export import export_bundle
+
+    p = get_project(name)
+    plan = p.plan()
+    if plan is None:
+        raise HTTPException(400, "אין עדיין תוכנית עריכה")
 
     def work(job: Job):
         idx = p.index()
-        pl = sanitize(plan, idx, snap=False)  # keep manual trims exactly where the user put them
-        job.log("מרנדר תצוגה מקדימה…" if body.preview else "מרנדר גרסה סופית…")
-        render(pl, idx, p.dir, p.output(body.preview), music=music, font=m.get("font", "Arial"),
-               log=job.log, preview=body.preview)
-        job.log("הסרטון מוכן")
-        if not body.preview and style_profile.load().get("enabled", True):
-            job.log("לומד מהעריכה הזו לפרופיל הסגנון שלך…")
-            try:
-                style_profile.learn(p, Project.all())
-                job.log("פרופיל הסגנון עודכן")
-            except Exception as e:  # learning is a bonus: never fail the render for it
-                job.log("לא הצלחתי לעדכן את פרופיל הסגנון: " + friendly_error(e))
+        pl = sanitize(plan.model_copy(deep=True), idx, snap=False)
+        job.log("מכין חבילת ייצוא: ציר זמן, שוטים וכתוביות…")
+        export_bundle(pl, idx, p.dir, _export_zip(p), p.name, job.log, p.style(), p.meta().get("targets"))
+        p.mark_rendered("export", p.render_key(pl))
+        job.log("חבילת הייצוא מוכנה")
 
-    return start_job(name, "preview" if body.preview else "render", work).as_dict()
+    return start_job(name, "export", work).as_dict()
 
 
 # --------------------------------------------------------------------------- performance & style profile
@@ -427,11 +753,28 @@ class PerformanceIn(BaseModel):
 @app.put("/api/projects/{name}/performance")
 def save_performance(name: str, body: PerformanceIn):
     p = get_project(name)
-    m = p.meta()
-    m["performance"] = {k: v for k, v in body.model_dump().items() if v not in (None, "")}
-    m["performance"]["updated"] = time.time()
-    p.save_meta(m)
-    return m["performance"]
+    perf = {k: v for k, v in body.model_dump().items() if v not in (None, "")}
+    if perf:  # an empty form is "no data", not data from now
+        perf["updated"] = time.time()
+    with p.edit_meta() as m:
+        m["performance"] = perf
+    return perf
+
+
+@app.post("/api/projects/{name}/performance/import")
+def import_performance(name: str, file: UploadFile = File(...)):
+    """Read a spreadsheet export and return its rows; the creator picks the row of this reel."""
+    get_project(name)
+    if Path(file.filename or "").suffix.lower() in (".xlsx", ".xls", ".numbers"):
+        raise HTTPException(400, "זה קובץ גיליון. שמרו אותו כ-CSV (קובץ ‹ ייצוא ‹ CSV) והעלו שוב.")
+    raw = file.file.read(8 * 1024 * 1024 + 1)
+    if len(raw) > 8 * 1024 * 1024:
+        raise HTTPException(400, "הקובץ גדול מדי")
+    res = perfcsv.parse(raw)
+    if not res["rows"]:
+        raise HTTPException(400, "לא מצאתי בקובץ עמודות של צפיות, לייקים, שמירות וכדומה.")
+    res["rows"] = res["rows"][:300]
+    return res
 
 
 @app.get("/api/profile")
@@ -454,21 +797,42 @@ class ProfileIn(BaseModel):
 
 @app.put("/api/profile")
 def put_profile(body: ProfileIn):
-    prof = style_profile.load()
-    prof["enabled"] = body.enabled
-    prof["summary"] = body.summary
-    prof["rules"] = [r.model_dump() for r in body.rules if r.text.strip()]
-    style_profile.save(prof)
+    with _learn_lock:
+        prof = style_profile.load()
+        prof["enabled"] = body.enabled
+        prof["summary"] = body.summary
+        prof["rules"] = [r.model_dump() for r in body.rules if r.text.strip()]
+        style_profile.save(prof)
+    return prof
+
+
+class BrandIn(BaseModel):
+    style: Optional[dict] = None
+
+
+@app.put("/api/profile/brand")
+def put_brand(body: BrandIn):
+    """The creator's saved subtitle look; new projects start from it. null removes it."""
+    with _learn_lock:
+        prof = style_profile.load()
+        prof["brand"] = clean_style(body.style, body.style.get("font") or "Arial") if body.style else None
+        style_profile.save(prof)
     return prof
 
 
 @app.post("/api/projects/{name}/learn")
 def run_learn(name: str):
     p = get_project(name)
+    if p.plan() is None:
+        raise HTTPException(400, "אין עדיין עריכה ללמוד ממנה")
 
     def work(job: Job):
+        if style_profile.up_to_date(p):
+            job.log("כבר למדתי מהעריכה הזו ומהמספרים האלה, אין מה לעדכן")
+            return
         job.log("לומד מהפרויקט ומהביצועים…")
-        style_profile.learn(p, Project.all())
+        with _learn_lock:
+            style_profile.learn(p, Project.all())
         job.log("פרופיל הסגנון עודכן")
 
     return start_job(name, "learn", work).as_dict()
@@ -495,7 +859,10 @@ def source_clip(name: str, cid: str):
 
 @app.get("/")
 def index_page():
-    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+    # the scripts carry a version, so the browser never mixes an old app.js with a new server
+    version = str(int(max(f.stat().st_mtime for f in STATIC.iterdir())))
+    html = (STATIC / "index.html").read_text(encoding="utf-8").replace("__V__", version)
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")

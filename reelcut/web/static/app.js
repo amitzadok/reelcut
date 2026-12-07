@@ -53,6 +53,11 @@ const IC = {
   video: '<path d="m23 7-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/>',
   cc: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M7 15h4M13 15h4M7 11h10"/>',
   back: '<path d="M9 18l6-6-6-6"/>',
+  eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
+  target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 1v4M12 19v4M1 12h4M19 12h4"/>',
+  wand: '<path d="M15 4V2M15 16v-2M8 9h2M20 9h2M17.8 11.8 19 13M17.8 6.2 19 5M12.2 6.2 11 5M3 21l9-9"/>',
+  beat: '<path d="M2 12h4l3-8 4 16 3-8h6"/>',
+  up: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>',
   x: '<path d="M18 6 6 18M6 6l12 12"/>',
 };
 function icon(n, size) { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("class", "i"); if (size) { s.style.width = s.style.height = size + "px"; } s.innerHTML = IC[n] || ""; return s; }
@@ -73,8 +78,27 @@ async function api(method, url, body) {
   if (!r.ok) { let d = data && data.detail; if (Array.isArray(d)) d = d.map((x) => x.msg).join(", "); throw new Error(d || `שגיאה ${r.status}`); }
   return data;
 }
+// opts: {value: label} or [[value, label], ...] (a list keeps its order; an object sorts numeric keys first)
 function segc(opts, value, onChange) {
-  return h("div", { class: "segc" }, Object.entries(opts).map(([v, l]) => h("button", { class: v === String(value) ? "on" : "", onclick: () => onChange(v) }, l)));
+  const pairs = Array.isArray(opts) ? opts : Object.entries(opts);
+  return h("div", { class: "segc" }, pairs.map(([v, l]) => h("button", { class: String(v) === String(value) ? "on" : "", onclick: () => onChange(v) }, l)));
+}
+// Redraw part of the page without throwing the user out of the field they are typing in.
+// Fields that should survive a redraw carry a data-k name.
+function keepFocus(el, draw) {
+  const a = document.activeElement, key = a && el.contains(a) ? a.getAttribute("data-k") : null;
+  const pos = key && typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd] : null;
+  draw();
+  const n = key ? el.querySelector(`[data-k="${key}"]`) : null;
+  if (!n) return;
+  n.focus();
+  if (pos) { try { n.setSelectionRange(pos[0], pos[1]); } catch {} }
+}
+function interp(points, t) {
+  if (!points.length) return 0.5;
+  if (t <= points[0][0]) return points[0][1];
+  for (let k = 1; k < points.length; k++) if (t <= points[k][0]) { const [t0, x0] = points[k - 1], [t1, x1] = points[k]; return x0 + (x1 - x0) * (t - t0) / Math.max(1e-6, t1 - t0); }
+  return points[points.length - 1][1];
 }
 function sw(label, checked, onChange) {
   return h("label", { class: "switch" }, h("input", { type: "checkbox", checked, onchange: (e) => onChange(e.target.checked) }), h("span", { class: "knob" }), h("span", {}, label));
@@ -82,7 +106,7 @@ function sw(label, checked, onChange) {
 
 // ================================================================== vocab
 const ROLES = { hook: "הוק", beat: "ביט", payoff: "שיא", cta: "קריאה לפעולה", broll: "B-roll" };
-const REFRAME = { auto: "אוטו", left: "שמאל", center: "מרכז", right: "ימין" };
+const REFRAME = { auto: "פנים (אוטו)", left: "שמאל", center: "מרכז", right: "ימין", track: "מעקב פריט" };
 const ZOOMS = { none: "ללא", punch: "פאנץ'", in: "זום פנימה", out: "זום החוצה" };
 const LOOKS = {
   none: ["ללא", "none"], warm: ["חם", "sepia(.22) saturate(1.15) hue-rotate(-6deg)"], cool: ["קר", "saturate(.9) hue-rotate(12deg) brightness(1.03)"],
@@ -97,21 +121,20 @@ const TRANS = {
 const POS = { top: "למעלה", center: "מרכז", bottom: "למטה" };
 const OSTYLE = { hook: "כותרת", label: "תווית", cta: "קריאה לפעולה" };
 const ANIMS = { fade: "עמעום", pop: "קפיצה", slide: "החלקה", none: "ללא" };
-const JOBNAME = { analyze: "מנתח חומר", plan: "Claude עורך", revise: "Claude עורך", preview: "מרנדר תצוגה", render: "מרנדר סופי", learn: "לומד את הסגנון" };
+const JOBNAME = { analyze: "מנתח חומר", plan: "Claude עורך", revise: "Claude עורך", review: "Claude בודק את העריכה", hooks: "Claude מחפש פתיחות",
+  preview: "מרנדר תצוגה", render: "מרנדר סופי", learn: "לומד את הסגנון", export: "מכין ייצוא" };
+const CLAUDE_EDITS = ["plan", "revise", "review"];  // jobs that replace the plan when they finish
+const CAP_PRESETS = [
+  ["קלאסי", { size: 84, color: "#FFFFFF", highlight: "#FFE500", position: "bottom", box: false, max_words: 3 }],
+  ["מילה-מילה", { size: 112, color: "#FFFFFF", highlight: "#FFE500", position: "center", box: false, max_words: 1 }],
+  ["נקי", { size: 68, color: "#FFFFFF", highlight: "#FFFFFF", position: "bottom", box: true, max_words: 4 }],
+  ["ניאון", { size: 92, color: "#FFFFFF", highlight: "#00E5FF", position: "bottom", box: false, max_words: 2 }],
+];
 const CATS = { pacing: "קצב", structure: "מבנה", hook: "הוק", text: "טקסט", captions: "כתוביות", look: "מראה", transitions: "מעברים", audio: "סאונד", length: "אורך", other: "כללי" };
 const PERF = { views: "צפיות", reach: "חשיפה", likes: "לייקים", comments: "תגובות", saves: "שמירות", shares: "שיתופים", follows: "עוקבים חדשים", avg_watch_s: "צפייה ממוצעת (ש')" };
 
-// ================================================================== timing (mirrors plan.py)
-const outDur = (s) => Math.max(0, s.end - s.start) / (s.speed || 1);
-function transAt(pl, i) {
-  if (i >= pl.segments.length - 1) return 0;
-  const a = pl.segments[i], b = pl.segments[i + 1];
-  if (!a.transition || a.transition === "cut") return 0;
-  const td = Math.min(Math.max(a.transition_duration || 0.4, 0.1), 1.5, 0.45 * outDur(a), 0.45 * outDur(b));
-  return td >= 0.05 ? td : 0;
-}
-function timeline(pl) { let t = 0; return pl.segments.map((s, i) => { const d = outDur(s); const r = { start: t, dur: d }; t += d - transAt(pl, i); return r; }); }
-function totalDur(pl) { if (!pl || !pl.segments.length) return 0; const tl = timeline(pl); const l = tl[tl.length - 1]; return l.start + l.dur; }
+// ================================================================== timing (timing.js mirrors plan.py)
+const { outDur, transAt, timeline, totalDur } = RC;
 function normalize(pl) {
   for (const s of pl.segments) { s.transition ??= "cut"; s.transition_duration ??= 0.4; s.zoom ??= "none"; s.look ??= "none"; s.volume ??= 1; }
   for (const o of pl.overlays) o.animation ??= "fade";
@@ -123,7 +146,10 @@ function normalize(pl) {
 const S = {
   project: null, index: null, plan: null, sel: null, inspTab: "clip", panel: "chat",
   hist: [], fut: [], manual: false, saveT: null, saving: false,
-  pps: null, playhead: 0, job: null, pollTimer: null, playerTab: null, useMusic: true, showLog: false,
+  pps: null, playhead: 0, job: null, pollTimer: null, playerTab: null, showLog: false,
+  renderKey: null,                                   // fingerprint of the saved edit; a render is fresh when it carries the same one
+  draft: { chat: "", settings: null, perf: null },   // what the user typed and did not send/save yet
+  music: null, peaks: {}, brand: null, csv: null, trk: null, preRevise: null, styleT: null,
 };
 
 window.addEventListener("hashchange", route);
@@ -240,6 +266,11 @@ async function renderStyle() {
           h("p", { class: "muted" }, "עוד אין כללים."),
         h("div", { class: "row", style: { marginTop: "10px" } }, h("div", { class: "grow" }, newRule),
           h("button", { class: "btn sm", onclick: () => { if (!newRule.value.trim()) return; (prof.rules ||= []).push({ text: newRule.value.trim(), category: "other", confidence: 5, source: "user" }); draw(); } }, icon("plus"), "הוסף"))),
+      h("div", { class: "card stack" }, h("h2", {}, "ערכת המותג"),
+        prof.brand ? h("div", { class: "row" }, capPreview(prof.brand),
+          h("span", { class: "small muted grow" }, `${prof.brand.font} · גודל ${prof.brand.size} · ${prof.brand.max_words} מילים בשורה. כל פרויקט חדש מתחיל מהסגנון הזה.`),
+          h("button", { class: "btn sm ghost danger", onclick: async () => { try { prof = await api("PUT", "/api/profile/brand", { style: null }); draw(); } catch (e) { toast(e.message, true); } } }, "הסר")) :
+          h("p", { class: "muted", style: { margin: 0 } }, "עוד לא נשמרה. מעצבים את הכתוביות בתוך פרויקט (לחיצה על רקע ציר הזמן ‹ סגנון הכתוביות) ולוחצים \"שמור כערכת המותג שלי\".")),
       h("div", { class: "card stack" }, h("h2", {}, "תובנות מהביצועים"),
         (prof.insights || []).length ? prof.insights.map((t) => h("div", { class: "insight" }, t)) :
           h("p", { class: "muted", style: { margin: 0 } }, "מכניסים מספרים (צפיות, שמירות…) בלשונית \"פוסט\" של כל פרויקט, ואחרי כמה רילז יופיעו כאן תובנות.")),
@@ -258,12 +289,18 @@ async function openProject(name) {
     const p = await api("GET", `/api/projects/${encodeURIComponent(name)}`);
     const switching = !S.project || S.project.name !== name;
     S.project = p;
+    S.renderKey = p.render_key;
     S.index = p.analyzed ? await api("GET", `/api/projects/${encodeURIComponent(name)}/index`) : null;
     S.plan = p.plan ? normalize(clone(p.plan)) : null;
-    if (switching) { S.hist = []; S.fut = []; S.sel = null; S.pps = null; S.playhead = 0; S.manual = false; S.panel = "chat"; }
+    if (switching) {  // nothing of the previous project may leak into this one
+      Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, panel: "chat", inspTab: "clip",
+        playerTab: null, preRevise: null, draft: { chat: "", settings: null, perf: null }, music: null, peaks: {}, csv: null, trk: null });
+      api("GET", "/api/profile").then((prof) => { S.brand = prof.brand || null; }).catch(() => {});
+    }
     fixSel();
     S.job = p.job;
     renderProject();
+    loadMusic();
     if (running()) poll();
   } catch (e) {
     toast(e.message, true);
@@ -275,11 +312,35 @@ async function openProject(name) {
 async function refreshMeta() {
   const p = await api("GET", `/api/projects/${enc()}`);
   S.project = p;
+  S.renderKey = p.render_key;
   renderTop(); renderViewer(); renderPanel();
+  loadMusic();
 }
 
-const running = () => S.job && S.job.status === "running";
-const claudeBusy = () => running() && ["plan", "revise"].includes(S.job.kind);
+// waveform and beats of the music track (computed once on the server, then cached)
+async function loadMusic() {
+  const p = S.project;
+  if (!p || !p.music) { S.music = null; return; }
+  if (S.music && S.music.file === p.music) return;
+  S.music = { file: p.music, beats: [], peaks: [], duration: 0, loading: true };
+  try {
+    const d = await api("GET", `/api/projects/${encodeURIComponent(p.name)}/music-analysis`);
+    if (S.project && S.project.name === p.name && S.project.music === p.music) { S.music = { file: p.music, ...d }; renderTimeline(); }
+  } catch { /* the track still plays in the render; only the drawing is missing */ }
+}
+function loadPeaks(cid) {
+  if (S.peaks[cid]) return;
+  const name = S.project.name;
+  S.peaks[cid] = { loading: true };
+  api("GET", `/api/projects/${enc()}/peaks/${cid}`).then((d) => { if (S.project && S.project.name === name) { S.peaks[cid] = d; drawTracks(); } }).catch(() => {});
+}
+const useMusic = () => !!S.project.music && S.project.use_music !== false;
+const beatsNow = () => (useMusic() && S.music && S.music.beats.length > 1 ? RC.loopBeats(S.music, totalDur(S.plan)) : []);
+
+// S.starting covers the moment between a click and the server's answer, so two jobs are never started at once
+const running = () => !!S.starting || (!!S.job && S.job.status === "running");
+const jobIs = (...kinds) => !!S.job && S.job.status === "running" && kinds.includes(S.job.kind);
+const claudeBusy = () => jobIs(...CLAUDE_EDITS);
 function fixSel() {
   if (!S.plan || !S.sel) return;
   if (S.sel.kind === "seg" && S.sel.i >= S.plan.segments.length) S.sel = S.plan.segments.length ? { kind: "seg", i: S.plan.segments.length - 1 } : null;
@@ -329,6 +390,7 @@ function renderTop() {
     pill = h("div", { class: "jobpill" + (r ? "" : " err"), onclick: (e) => { if (e.target.closest(".joblog")) return; S.showLog = !S.showLog; renderTop(); } },
       r ? h("span", { class: "spinner" }) : icon("x"),
       r ? (JOBNAME[S.job.kind] || S.job.kind) + "…" : "נכשל: " + (JOBNAME[S.job.kind] || ""),
+      r ? h("span", { class: "jobline", id: "jobline" }, S.job.logs[S.job.logs.length - 1] || "") : null,
       S.showLog ? h("div", { class: "joblog", id: "joblog" }, S.job.error ? h("div", { style: { color: "var(--err)" } }, S.job.error, "\n\n") : null, S.job.logs.join("\n")) : null);
   }
   top.replaceWith(h("div", { id: "top" }, topbar(
@@ -350,10 +412,12 @@ function setSaveState(state) {
 
 // ================================================================== viewer
 function isStale() {
-  const o = S.project.outputs, k = S.playerTab;
-  if (!k || !o[k] || !S.project.plan_mtime) return false;
-  return o[k].mtime < S.project.plan_mtime - 0.5;
+  const out = S.project.outputs[S.playerTab];
+  return !!out && !!S.renderKey && out.key !== S.renderKey;
 }
+// the badge is toggled in place: redrawing the viewer would restart the video
+function updateStale() { const el = $("#stale"); if (el) el.hidden = !isStale(); }
+function setRenderKey(k) { if (k) { S.renderKey = k; updateStale(); } }
 function renderViewer() {
   const v = $("#viewer");
   if (!v) return;
@@ -368,9 +432,9 @@ function renderViewer() {
     video.addEventListener("play", () => { const tick = () => { if (video.paused) return; setPlayhead(video.currentTime, false); requestAnimationFrame(tick); }; tick(); updatePlayBtn(); });
     video.addEventListener("pause", updatePlayBtn);
   }
-  fill(v, 
+  fill(v,
     h("div", { class: "phone" },
-      isStale() ? h("div", { class: "stale" }, h("button", { disabled: running(), onclick: () => doRender(true) }, "העריכה השתנתה · רענן תצוגה")) : null,
+      h("div", { class: "stale", id: "stale", hidden: !isStale() }, h("button", { disabled: running(), onclick: () => doRender(true) }, "העריכה השתנתה · רענן תצוגה")),
       video || h("div", { class: "empty" }, "עוד אין תצוגה", h("button", { class: "btn sm", disabled: running(), onclick: () => doRender(true) }, icon("play"), "צור תצוגה מקדימה"))),
     avail.length > 1 ? segc({ preview: "תצוגה", final: "סופי" }, S.playerTab, (k) => { S.playerTab = k; renderViewer(); }) : null);
 }
@@ -381,43 +445,87 @@ const PANELS = { chat: ["chat", "שיחה"], media: ["film", "חומר"], post: 
 function renderPanel() {
   const el = $("#panel");
   if (!el) return;
-  const body = S.panel === "chat" ? chatPanel() : S.panel === "media" ? mediaPanel() : S.panel === "post" ? postPanel() : S.panel === "settings" ? settingsPanel() : versionsPanel();
-  fill(el, 
-    h("div", { class: "ptabs" }, Object.entries(PANELS).map(([k, [ic, l]]) => h("button", { class: S.panel === k ? "on" : "", onclick: () => { S.panel = k; renderPanel(); } }, icon(ic), l))),
-    S.panel === "chat" ? body : h("div", { class: "pbody" }, body));
-  if (S.panel === "chat") { const m = $(".msgs", el); if (m) m.scrollTop = m.scrollHeight; }
+  const m0 = $(".msgs", el), atEnd = !m0 || m0.scrollTop + m0.clientHeight >= m0.scrollHeight - 40, top0 = m0 ? m0.scrollTop : 0;
+  keepFocus(el, () => {
+    const body = S.panel === "chat" ? chatPanel() : S.panel === "media" ? mediaPanel() : S.panel === "post" ? postPanel() : S.panel === "settings" ? settingsPanel() : versionsPanel();
+    fill(el,
+      h("div", { class: "ptabs" }, Object.entries(PANELS).map(([k, [ic, l]]) => h("button", { class: S.panel === k ? "on" : "", onclick: () => { S.panel = k; renderPanel(); } }, icon(ic), l))),
+      S.panel === "chat" ? body : h("div", { class: "pbody" }, body));
+  });
+  const m = S.panel === "chat" ? $(".msgs", el) : null;
+  if (m) m.scrollTop = atEnd ? m.scrollHeight : top0;
 }
 
 function chatPanel() {
   const msgs = S.project.chat || [];
-  const input = h("textarea", { rows: 1, placeholder: "מה לשנות? או לשאול משהו…" });
+  const input = h("textarea", { rows: 1, "data-k": "chat", placeholder: "מה לשנות? או לשאול משהו…", value: S.draft.chat });
   const grow = () => { input.style.height = "auto"; input.style.height = Math.min(140, input.scrollHeight) + "px"; };
-  input.addEventListener("input", grow);
+  input.addEventListener("input", () => { S.draft.chat = input.value; grow(); });
+  requestAnimationFrame(grow);
   const send = async () => {
     const t = input.value.trim();
-    if (!t || running()) return;
-    input.value = ""; grow();
-    S.project.chat = [...msgs, { role: "user", text: t }];
-    await startJob("revise", { instruction: t });
+    if (!t) return;
+    if (running()) return toast(`${(S.job && S.job.status === "running" && JOBNAME[S.job.kind]) || "תהליך אחר"} עדיין רץ. ההודעה מחכה בתיבה, שלחו כשיסתיים.`);
+    S.draft.chat = "";
+    const ok = await startJob("revise", { instruction: t }, () => { S.project.chat = [...(S.project.chat || []), { role: "user", text: t }]; });
+    if (!ok) { S.draft.chat = t; renderPanel(); }
   };
   input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
   const sugg = ["תקצר את הפתיחה", "קצב מהיר יותר", "תוסיף הוק חזק", "מה אפשר לשפר?"];
+  const lastHooks = S.project.hooks ? S.project.hooks.ts : null;
   return h("div", { class: "chatwrap" },
     h("div", { class: "msgs" },
       msgs.length ? msgs.map((m) => h("div", { class: "msg " + (m.role === "user" ? "user" : "ai") + (m.error ? " err" : "") },
         m.role !== "user" ? h("div", { class: "who" }, "Claude",
-          m.version ? h("span", { class: "chip ok ltr" }, m.version) : m.changed === false ? h("span", { class: "chip" }, "בלי שינוי") : null) : null,
-        m.text)) : h("div", { class: "muted small", style: { textAlign: "center", marginTop: "20px" } }, "כתבו ל-Claude מה לשנות"),
-      claudeBusy() ? h("div", { class: "typing" }, h("i"), h("i"), h("i")) : null),
+          m.review ? h("span", { class: "chip" }, "ביקורת") : null,
+          m.version ? h("span", { class: "chip ok ltr" }, m.version) : m.hooks ? null : m.changed === false ? h("span", { class: "chip" }, "בלי שינוי") : null) : null,
+        m.text,
+        m.hooks && m.hooks === lastHooks ? hookCards() : null)) : h("div", { class: "muted small", style: { textAlign: "center", marginTop: "20px" } }, "כתבו ל-Claude מה לשנות"),
+      claudeBusy() || jobIs("hooks") ? h("div", { class: "typing" }, h("i"), h("i"), h("i")) : null),
     h("div", { class: "composer" },
-      msgs.length < 3 ? h("div", { class: "sugg" }, sugg.map((s) => h("button", { onclick: () => { input.value = s; input.focus(); grow(); } }, s))) : null,
-      h("div", { class: "box" }, input, h("button", { class: "btn icon primary", disabled: running(), onclick: send, title: "שלח (Enter)" }, icon("send")))));
+      h("div", { class: "sugg" },
+        h("button", { class: "act", disabled: running(), title: "Claude יציע שלוש פתיחות שונות מהחומר, לבחירה", onclick: () => startJob("hooks") }, icon("spark", 12), "3 פתיחות"),
+        h("button", { class: "act", disabled: running(), title: "Claude יצפה בתצוגה המקדימה ויתקן מה שלא עובד על המסך", onclick: () => startJob("review") }, icon("eye", 12), "ביקורת"),
+        msgs.length < 3 ? sugg.map((t) => h("button", { onclick: () => { input.value = S.draft.chat = t; input.focus(); grow(); } }, t)) : null),
+      h("div", { class: "box" }, input, h("button", { class: "btn icon primary", onclick: send, title: "שלח (Enter)" }, icon("send")))));
+}
+
+// the openings Claude proposed: pick one and it replaces the start of the reel
+function hookCards() {
+  const hk = S.project.hooks;
+  return h("div", { class: "hooks" }, hk.options.map((o, k) => {
+    const s0 = o.segments[0], img = s0 ? frameNear(s0.clip_id, s0.start + 0.2) : null;
+    const len = o.segments.reduce((a, x) => a + outDur(x), 0);
+    return h("div", { class: "hook" + (hk.applied === k ? " on" : "") },
+      img ? h("img", { src: img }) : null,
+      h("div", { class: "hb" },
+        h("strong", {}, o.title),
+        h("div", { class: "small muted" }, `${fmt(len)} ש'`, o.overlay && o.overlay.text ? ` · "${o.overlay.text}"` : ""),
+        h("div", { class: "small" }, o.why),
+        hk.applied === k ? h("span", { class: "chip ok" }, "נבחרה") : h("button", { class: "btn sm", disabled: running(), onclick: () => applyHook(k) }, "החל")));
+  }));
+}
+async function applyHook(k) {
+  try {
+    const manual = S.manual;
+    await flushSave(manual);
+    if (manual) S.manual = false;
+    const pre = JSON.stringify(S.plan);
+    const r = await api("POST", `/api/projects/${enc()}/hooks/apply`, { option: k });
+    await openProject(S.project.name);
+    S.hist.push(pre); S.fut = [];  // Ctrl+Z brings the previous opening back
+    S.sel = null;
+    renderTimeline(); renderInspector();
+    toast(`הפתיחה הוחלפה (${r.version}). רעננו את התצוגה כדי לראות.`);
+  } catch (e) { toast(e.message, true); }
 }
 
 function mediaPanel() {
   if (!S.index) return h("p", { class: "muted" }, "החומר עוד לא נותח");
   return Object.entries(S.index.clips).map(([cid, c]) => h("div", { class: "mclip" },
-    h("div", { class: "row" }, h("strong", {}, cid), h("span", { class: "small muted grow" }, `${c.file} · ${fmt(c.duration)}s`)),
+    h("div", { class: "row" }, h("strong", {}, cid), h("span", { class: "small muted grow" }, `${c.file} · ${fmt(c.duration)}s`),
+      (S.project.clip_info[cid] || {}).hdr ? h("span", { class: "chip", title: "צולם ב-HDR (אייפון). הצבעים מומרים אוטומטית כדי שלא ייצאו דהויים." }, "HDR") : null,
+      (S.project.targets || {})[cid] ? h("span", { class: "chip", title: "סומן בקליפ הזה פריט למעקב" }, icon("target", 11), "מעקב") : null),
     h("div", { class: "mframes" }, c.frames.map((f) => h("div", { class: "mframe" + (f.weak ? " weak" : ""), title: "הוסף אחרי הסמן", onclick: () => insertAtPlayhead(cid, f.t, f.t + 2) },
       h("img", { src: f.url, loading: "lazy" }), h("span", { class: "t" }, fmt(f.t))))),
     c.lines && c.lines.length ? h("details", {}, h("summary", { class: "small muted", style: { marginTop: "6px", cursor: "pointer" } }, "תמלול"),
@@ -427,52 +535,80 @@ function mediaPanel() {
 
 function postPanel() {
   const pl = S.plan, o = S.project.outputs;
-  const perf = { ...(S.project.performance || {}) };
+  const perf = S.draft.perf || (S.draft.perf = { ...(S.project.performance || {}) });
+  const savePerf = () => api("PUT", `/api/projects/${enc()}/performance`, perf).then((r) => { S.project.performance = r; S.draft.perf = null; });
+  const csvIn = h("input", { type: "file", accept: ".csv,.tsv,.txt,text/csv", class: "hidden", onchange: async () => {
+    const fd = new FormData(); fd.append("file", csvIn.files[0]);
+    try {
+      const r = await api("POST", `/api/projects/${enc()}/performance/import`, fd);
+      if (r.rows.length === 1) pickCsv(r.rows[0]); else { S.csv = r.rows; renderPanel(); }
+    } catch (e) { toast(e.message, true); }
+  } });
+  const stale = o.export && S.renderKey && o.export.key !== S.renderKey;
   return h("div", { class: "stack" },
-    h("div", { class: "field" }, "טקסט לפוסט", h("textarea", { rows: 4, value: pl.ig_caption, onchange: (e) => edit((p) => (p.ig_caption = e.target.value), { tl: false, insp: false }) })),
-    h("div", { class: "field" }, "האשטגים", h("input", { value: pl.hashtags.join(" "), onchange: (e) => edit((p) => (p.hashtags = e.target.value.split(/[\s,]+/).filter(Boolean)), { tl: false, insp: false }) })),
+    h("div", { class: "field" }, "טקסט לפוסט", h("textarea", { rows: 4, "data-k": "igcap", value: pl.ig_caption, onchange: (e) => edit((p) => (p.ig_caption = e.target.value), { tl: false, insp: false }) })),
+    h("div", { class: "field" }, "האשטגים", h("input", { "data-k": "tags", value: pl.hashtags.join(" "), onchange: (e) => edit((p) => (p.hashtags = e.target.value.split(/[\s,]+/).filter(Boolean)), { tl: false, insp: false }) })),
     h("div", { class: "row" }, h("div", { class: "field grow" }, "קאבר (שנייה)", h("input", { type: "number", step: 0.1, value: fmt(pl.cover_time), onchange: (e) => edit((p) => (p.cover_time = +e.target.value || 0), { tl: false, insp: false }) })),
       h("button", { class: "btn sm", style: { alignSelf: "end" }, onclick: () => { edit((p) => (p.cover_time = r2(S.playhead)), { tl: false, insp: false }); renderPanel(); } }, "מהסמן")),
     o.final ? h("div", { class: "row" },
       h("a", { class: "btn sm", href: o.final.url, download: `${S.project.name}.mp4` }, icon("down"), "רילז"),
       o.cover ? h("a", { class: "btn sm", href: o.cover.url, download: "" }, icon("down"), "קאבר") : null,
       o.post ? h("a", { class: "btn sm", href: o.post.url, target: "_blank" }, "טקסט") : null) : null,
-    h("h3", {}, "ביצועים אחרי פרסום"),
-    h("div", { class: "grid2" }, Object.entries(PERF).map(([k, l]) => h("div", { class: "field" }, l,
-      h("input", { type: "number", min: 0, step: k === "avg_watch_s" ? 0.1 : 1, value: perf[k] ?? "", oninput: (e) => (perf[k] = e.target.value === "" ? null : +e.target.value) })))),
+
+    h("h3", {}, "המשך עריכה בתוכנה אחרת"),
     h("div", { class: "row" },
-      h("button", { class: "btn sm", onclick: async () => {
-        try { const r = await api("PUT", `/api/projects/${enc()}/performance`, perf); S.project.performance = r; toast("נשמר"); } catch (e) { toast(e.message, true); }
-      } }, "שמור מספרים"),
-      h("button", { class: "btn sm", disabled: running(), onclick: async () => {
-        await api("PUT", `/api/projects/${enc()}/performance`, perf).catch(() => {});
-        startJob("learn");
-      } }, icon("spark"), "למד מהתוצאות")));
+      h("button", { class: "btn sm", disabled: running(), onclick: () => startJob("export") }, icon("up"), o.export ? "ייצא מחדש" : "ייצא"),
+      o.export ? h("a", { class: "btn sm", href: o.export.url, download: `${S.project.name}_export.zip` }, icon("down"), "הורד ZIP") : null,
+      stale ? h("span", { class: "chip warn" }, "העריכה השתנתה מאז") : null),
+    h("p", { class: "small muted", style: { margin: 0 } }, "בחבילה: ציר זמן ל-Premiere ול-DaVinci (חיתוכים בלבד), כל שוט כקובץ אנכי מוכן לגרירה ל-CapCut, וכתוביות SRT."),
+
+    h("h3", {}, "ביצועים אחרי פרסום"),
+    S.csv ? h("div", { class: "csvlist" },
+      h("div", { class: "row small muted" }, h("span", { class: "grow" }, "איזו שורה היא הרילז הזה?"), h("a", { href: "#", onclick: (e) => { e.preventDefault(); S.csv = null; renderPanel(); } }, "ביטול")),
+      S.csv.map((row) => h("div", { class: "line", onclick: () => pickCsv(row) },
+        h("span", { class: "ts" }, (row.date || "").slice(0, 10)), h("span", { class: "grow" }, row.label || "(בלי תיאור)"),
+        h("span", { class: "small muted" }, row.numbers.views != null ? `${row.numbers.views.toLocaleString()} צפיות` : "")))) : null,
+    h("div", { class: "grid2" }, Object.entries(PERF).map(([k, l]) => h("div", { class: "field" }, l,
+      h("input", { type: "number", min: 0, step: k === "avg_watch_s" ? 0.1 : 1, "data-k": "perf-" + k, value: perf[k] ?? "", oninput: (e) => (perf[k] = e.target.value === "" ? null : +e.target.value) })))),
+    h("div", { class: "row" },
+      h("button", { class: "btn sm", onclick: () => savePerf().then(() => toast("נשמר")).catch((e) => toast(e.message, true)) }, "שמור מספרים"),
+      h("button", { class: "btn sm", title: "קובץ CSV מ-Meta Business Suite או מכל טבלה עם עמודות צפיות, לייקים, שמירות…", onclick: () => csvIn.click() }, icon("up"), "ייבוא מ-CSV"), csvIn,
+      h("button", { class: "btn sm", disabled: running(), onclick: async () => { try { await savePerf(); } catch (e) { return toast(e.message, true); } startJob("learn"); } }, icon("spark"), "למד מהתוצאות")));
+}
+function pickCsv(row) {
+  S.draft.perf = { ...(S.draft.perf || {}), ...row.numbers };
+  if (row.permalink) S.draft.perf.url = row.permalink;
+  S.csv = null;
+  renderPanel();
+  toast("המספרים מולאו. בדקו אותם ולחצו \"שמור מספרים\".");
 }
 
 function settingsPanel() {
   const p = S.project;
-  const brief = h("textarea", { rows: 5, value: p.brief });
-  const len = h("input", { type: "number", min: 5, max: 90, value: p.target_len || "", placeholder: "אוטומטי" });
-  const font = h("input", { value: p.font || "Arial", class: "ltr", dir: "ltr" });
+  const d = S.draft.settings || (S.draft.settings = { brief: p.brief, len: p.target_len || "" });
+  const put = async (body, msg) => {
+    try { const r = await api("PUT", `/api/projects/${enc()}/settings`, body); setRenderKey(r.render_key); if (msg) toast(msg); return true; } catch (e) { toast(e.message, true); return false; }
+  };
   const musicIn = h("input", { type: "file", accept: "audio/*", class: "hidden", onchange: async () => {
     const fd = new FormData(); fd.append("file", musicIn.files[0]);
     try { await api("POST", `/api/projects/${enc()}/music`, fd); toast("המוזיקה נשמרה"); await refreshMeta(); renderTimeline(); } catch (e) { toast(e.message, true); }
   } });
   return h("div", { class: "stack" },
-    h("div", { class: "field" }, "הרעיון", brief),
-    h("div", { class: "grid2" }, h("div", { class: "field" }, "אורך יעד", len), h("div", { class: "field" }, "פונט", font)),
+    h("div", { class: "field" }, "הרעיון", h("textarea", { rows: 5, "data-k": "brief", value: d.brief, oninput: (e) => (d.brief = e.target.value) })),
+    h("div", { class: "field" }, "אורך יעד (שניות)", h("input", { type: "number", min: 5, max: 90, "data-k": "len", value: d.len, placeholder: "אוטומטי", oninput: (e) => (d.len = e.target.value) })),
     h("div", { class: "row" },
       h("button", { class: "btn sm", onclick: async () => {
-        try { await api("PUT", `/api/projects/${enc()}/settings`, { brief: brief.value, target_len: len.value ? +len.value : null, font: font.value }); toast("נשמר"); await refreshMeta(); } catch (e) { toast(e.message, true); }
+        if (await put({ brief: d.brief, target_len: d.len ? +d.len : null }, "נשמר")) { S.draft.settings = null; await refreshMeta(); }
       } }, "שמור"),
       h("button", { class: "btn sm ghost", disabled: running(), onclick: () => { if (confirm("לבנות עריכה חדשה מאפס? הנוכחית תישמר בגרסאות.")) startJob("plan"); } }, "עריכה מאפס")),
+    sw("ביקורת אוטומטית: Claude בודק את התצוגה של העריכה הראשונה ומתקן", p.review !== false, async (v) => { if (await put({ review: v })) p.review = v; }),
     h("h3", {}, "מוזיקה"),
     h("div", { class: "row" },
       p.music ? h("span", { class: "chip" }, icon("music", 12), p.music) : h("span", { class: "muted small" }, "ללא"),
+      S.music && S.music.bpm ? h("span", { class: "chip" }, `${Math.round(S.music.bpm)} BPM`) : null,
       h("button", { class: "btn sm", onclick: () => musicIn.click() }, p.music ? "החלף" : "העלה"),
-      p.music ? h("button", { class: "btn sm ghost danger", onclick: async () => { await api("DELETE", `/api/projects/${enc()}/music`); await refreshMeta(); renderTimeline(); } }, "הסר") : null, musicIn),
-    p.music ? sw("להשתמש ברינדור", S.useMusic, (v) => (S.useMusic = v)) : null);
+      p.music ? h("button", { class: "btn sm ghost danger", onclick: async () => { try { await api("DELETE", `/api/projects/${enc()}/music`); await refreshMeta(); renderTimeline(); } catch (e) { toast(e.message, true); } } }, "הסר") : null, musicIn),
+    p.music ? sw("להשתמש במוזיקה ברינדור", p.use_music !== false, async (v) => { if (await put({ use_music: v })) { p.use_music = v; renderTimeline(); } }) : null);
 }
 
 function versionsPanel() {
@@ -481,16 +617,31 @@ function versionsPanel() {
     h("span", { class: "id" }, v.id), h("span", { class: "grow" }, v.label || "—"),
     h("span", { class: "small muted" }, new Date(v.mtime * 1000).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" })),
     k === 0 ? null : h("button", { class: "btn sm", onclick: async () => {
-      try { await flushSave(false); await api("POST", `/api/projects/${enc()}/restore/${v.id}`); toast(`שוחזרה ${v.id}`); S.hist = []; S.fut = []; await openProject(S.project.name); } catch (e) { toast(e.message, true); }
+      try {
+        // manual edits that were only autosaved become a version first, so restoring never loses them
+        const manual = S.manual;
+        await flushSave(manual);
+        if (manual) S.manual = false;
+        await api("POST", `/api/projects/${enc()}/restore/${v.id}`);
+        toast(`שוחזרה ${v.id}`); S.hist = []; S.fut = [];
+        await openProject(S.project.name);
+      } catch (e) { toast(e.message, true); }
     } }, "שחזר")));
 }
 
 // ================================================================== editing core
 function snap() { S.hist.push(JSON.stringify(S.plan)); if (S.hist.length > 100) S.hist.shift(); S.fut = []; }
+const segSig = (pl) => pl.segments.map((s) => [s.clip_id, s.start, s.end, s.speed, s.transition, s.transition_duration].join(":")).join("|");
 function edit(fn, opts = {}) {
   if (claudeBusy()) return toast("Claude עורך כרגע. רגע…", true);
   if (!opts.noSnap) snap();
+  // texts and the cover frame are tied to the picture under them: when the shots change, they follow
+  const an = RC.anchors(S.plan), sig = segSig(S.plan);
   fn(S.plan);
+  if (segSig(S.plan) !== sig) {
+    const gone = RC.reattach(S.plan, an, { dropOrphans: opts.dropOrphans });
+    if (gone) toast(gone === 1 ? "הטקסט שהיה על השוט נמחק איתו (⌘Z מחזיר)" : `${gone} טקסטים שהיו על השוט נמחקו איתו (⌘Z מחזיר)`);
+  }
   afterEdit(opts);
 }
 function afterEdit(opts = {}) {
@@ -500,8 +651,9 @@ function afterEdit(opts = {}) {
   if (opts.tl !== false) renderTimeline();
   if (opts.insp !== false) renderInspector();
 }
-function undo() { if (!S.hist.length) return; S.fut.push(JSON.stringify(S.plan)); S.plan = JSON.parse(S.hist.pop()); afterEdit(); }
-function redo() { if (!S.fut.length) return; S.hist.push(JSON.stringify(S.plan)); S.plan = JSON.parse(S.fut.pop()); afterEdit(); }
+// while Claude is editing, the plan on screen is about to be replaced: changing it now would be lost
+function undo() { if (claudeBusy()) return toast("Claude עורך כרגע. רגע…", true); if (!S.hist.length) return; S.fut.push(JSON.stringify(S.plan)); S.plan = JSON.parse(S.hist.pop()); afterEdit(); }
+function redo() { if (claudeBusy()) return toast("Claude עורך כרגע. רגע…", true); if (!S.fut.length) return; S.hist.push(JSON.stringify(S.plan)); S.plan = JSON.parse(S.fut.pop()); afterEdit(); }
 
 function scheduleSave() { clearTimeout(S.saveT); setSaveState("saving"); S.saveT = setTimeout(() => flushSave(false).catch(() => {}), 700); }
 async function flushSave(snapshot) {
@@ -510,24 +662,33 @@ async function flushSave(snapshot) {
   if (!S.manual && !snapshot && S.saving !== "saving") return;
   try {
     const r = await api("PUT", `/api/projects/${enc()}/plan?snapshot=${snapshot ? "true" : "false"}`, S.plan);
-    S.project.plan_mtime = r.plan_mtime;
     setSaveState("saved");
-    if (!isStale() !== !$(".stale")) renderViewer();
+    setRenderKey(r.render_key);
   } catch (e) { setSaveState("error"); toast(e.message, true); throw e; }
 }
 
 // ================================================================== jobs
-async function startJob(kind, body) {
+const SNAPSHOT_BEFORE = ["revise", "render", "plan", "review"];  // manual edits become a version before these
+async function startJob(kind, body, onStart) {
+  if (S.starting) return false;
+  S.starting = true;
   try {
-    if (S.plan && kind !== "analyze") { await flushSave(S.manual && ["revise", "render", "plan"].includes(kind)); S.manual = false; }
-    if (kind === "revise") S.preRevise = JSON.stringify(S.plan);
+    if (S.plan && kind !== "analyze") {
+      const manual = S.manual && SNAPSHOT_BEFORE.includes(kind);
+      await flushSave(manual);
+      if (manual) S.manual = false;
+    }
+    if (kind === "revise" || kind === "review") S.preRevise = JSON.stringify(S.plan);
     S.job = await api("POST", `/api/projects/${enc()}/${kind}`, body || {});
+    if (onStart) onStart();
     S.showLog = false;
     if (S.plan) { renderTop(); renderPanel(); renderTimeline(); renderViewer(); } else renderProject();
     poll();
-  } catch (e) { toast(e.message, true); if (kind === "revise") await refreshMeta().catch(() => {}); }
+    return true;
+  } catch (e) { toast(e.message, true); return false; }
+  finally { S.starting = false; }
 }
-function doRender(preview) { startJob("render", { preview, use_music: S.useMusic }); }
+function doRender(preview) { startJob("render", { preview }); }
 
 function poll() {
   clearInterval(S.pollTimer);
@@ -537,12 +698,17 @@ function poll() {
     try { j = await api("GET", `/api/projects/${encodeURIComponent(name)}/job`); } catch { return; }
     if (!S.project || S.project.name !== name) return clearInterval(S.pollTimer);
     S.job = j;
-    if (j && j.status === "running") { const l = $("#joblog"); if (l) { l.textContent = j.logs.join("\n"); l.scrollTop = l.scrollHeight; } return; }
+    if (j && j.status === "running") {
+      const l = $("#joblog"); if (l) { l.textContent = j.logs.join("\n"); l.scrollTop = l.scrollHeight; }
+      const line = $("#jobline"); if (line) line.textContent = j.logs[j.logs.length - 1] || "";
+      return;
+    }
     clearInterval(S.pollTimer);
     if (!j) return;
     if (j.status === "error") { toast(j.error || "נכשל", true); }
-    if (["analyze", "plan", "revise"].includes(j.kind) || !S.plan) {
-      if (j.kind === "revise" || j.kind === "plan") S.panel = "chat";
+    if (["analyze", ...CLAUDE_EDITS].includes(j.kind) || !S.plan) {
+      if (j.kind !== "analyze") S.panel = "chat";
+      if (j.kind === "plan" || j.kind === "review") S.playerTab = "preview";  // the review leaves a fresh preview behind
       const pre = S.preRevise; S.preRevise = null;
       await openProject(name);
       // after Claude changes the edit, Ctrl+Z goes back to the plan before it
@@ -552,8 +718,9 @@ function poll() {
       if (j.status === "done") {
         if (j.kind === "render") { S.playerTab = "final"; toast("הרילז מוכן"); }
         if (j.kind === "preview") S.playerTab = "preview";
-        if (j.kind === "learn") toast("פרופיל הסגנון עודכן");
-        if (j.kind === "render" && j.logs.some((l) => l.includes("פרופיל הסגנון עודכן"))) toast("הרילז מוכן · הסגנון שלך עודכן");
+        if (j.kind === "learn") toast(j.logs.some((l) => l.includes("כבר למדתי")) ? "כבר למדתי מהעריכה הזו, אין מה לעדכן" : "פרופיל הסגנון עודכן");
+        if (j.kind === "hooks") { S.panel = "chat"; toast("הפתיחות מוכנות בשיחה"); }
+        if (j.kind === "export") { S.panel = "post"; toast("חבילת הייצוא מוכנה להורדה"); }
       }
       await refreshMeta();
       renderTimeline();
@@ -565,9 +732,45 @@ function renderInspector() {
   const el = $("#insp");
   if (!el || !S.plan) return;
   const sel = S.sel;
-  if (sel && sel.kind === "seg" && S.plan.segments[sel.i]) fill(el, ...segInspector(sel.i));
-  else if (sel && sel.kind === "ov" && S.plan.overlays[sel.i]) fill(el, ...ovInspector(sel.i));
-  else fill(el, ...reelInspector());
+  keepFocus(el, () => {
+    if (sel && sel.kind === "seg" && S.plan.segments[sel.i]) fill(el, ...segInspector(sel.i));
+    else if (sel && sel.kind === "ov" && S.plan.overlays[sel.i]) fill(el, ...ovInspector(sel.i));
+    else fill(el, ...reelInspector());
+  });
+}
+
+function capPreview(st) {
+  return h("div", { class: "capprev" + (st.box ? " box" : ""), style: { fontFamily: `"${st.font}", sans-serif`, fontSize: Math.round(st.size / 4.4) + "px", color: st.color } },
+    h("span", { style: { color: st.highlight } }, "ככה"), " זה ייראה");
+}
+function saveStyle() {
+  clearTimeout(S.styleT);
+  S.styleT = setTimeout(async () => {
+    try { const r = await api("PUT", `/api/projects/${enc()}/settings`, { style: S.project.style }); S.project.style = r.style; setRenderKey(r.render_key); }
+    catch (e) { toast(e.message, true); }
+  }, 300);
+}
+function styleControls() {
+  const st = S.project.style;
+  const set = (patch) => { S.project.style = { ...S.project.style, ...patch }; saveStyle(); renderInspector(); };
+  return h("div", { class: "stack capstyle" },
+    h("h3", {}, "סגנון הכתוביות"),
+    h("div", { class: "row" }, capPreview(st), h("div", { class: "sugg grow" }, CAP_PRESETS.map(([name, p]) => h("button", { onclick: () => set(p) }, name)))),
+    h("div", { class: "grid2" },
+      h("div", { class: "field" }, `גודל ${st.size}`, h("input", { type: "range", min: 48, max: 130, step: 2, value: st.size, onchange: (e) => set({ size: +e.target.value }) })),
+      h("div", { class: "field" }, "מילים בשורה", segc([1, 2, 3, 4, 5].map((n) => [n, String(n)]), st.max_words, (v) => set({ max_words: +v })))),
+    h("div", { class: "grid2" },
+      h("div", { class: "field" }, "צבע הטקסט", h("input", { type: "color", value: st.color, onchange: (e) => set({ color: e.target.value.toUpperCase() }) })),
+      h("div", { class: "field" }, "המילה שנאמרת", h("input", { type: "color", value: st.highlight, onchange: (e) => set({ highlight: e.target.value.toUpperCase() }) }))),
+    h("div", { class: "field" }, "מיקום", segc([["top", "למעלה"], ["center", "מרכז"], ["bottom", "למטה"]], st.position, (v) => set({ position: v }))),
+    sw("רקע כהה מאחורי המילים", st.box, (v) => set({ box: v })),
+    h("div", { class: "field" }, "פונט (שם של פונט שמותקן במחשב, ותומך בעברית)", h("input", { class: "ltr", dir: "ltr", "data-k": "font", value: st.font, onchange: (e) => set({ font: e.target.value.trim() || "Arial" }) })),
+    h("div", { class: "row" },
+      h("button", { class: "btn sm", title: "פרויקטים חדשים יתחילו מהסגנון הזה", onclick: async () => {
+        try { const prof = await api("PUT", "/api/profile/brand", { style: S.project.style }); S.brand = prof.brand; toast("נשמר כערכת המותג. פרויקטים חדשים יתחילו ממנה."); renderInspector(); } catch (e) { toast(e.message, true); }
+      } }, icon("spark", 12), "שמור כערכת המותג שלי"),
+      S.brand ? h("button", { class: "btn sm ghost", onclick: () => set({ ...S.brand }) }, "החל את ערכת המותג") : null),
+    h("p", { class: "small muted", style: { margin: 0 } }, "השינוי נראה אחרי רענון התצוגה המקדימה."));
 }
 
 function reelInspector() {
@@ -575,19 +778,58 @@ function reelInspector() {
   return [
     h("div", { class: "ihead" }, h("h2", {}, pl.title || "הרילז"), h("span", { class: "chip" }, `${fmt(totalDur(pl))} ש' · ${pl.segments.length} שוטים`)),
     pl.concept ? h("p", { class: "why", style: { margin: "0 0 12px" } }, pl.concept) : null,
-    sw("כתוביות לדיבור", pl.captions, (v) => edit((p) => (p.captions = v))),
-    sw("פתיחה בעמעום", pl.fade_in, (v) => edit((p) => (p.fade_in = v))),
-    sw("סיום בעמעום", pl.fade_out, (v) => edit((p) => (p.fade_out = v))),
-    pl.notes ? h("div", { class: "insight", style: { marginTop: "12px" } }, h("strong", {}, "הערות של Claude: "), pl.notes) : null,
-    h("p", { class: "small muted", style: { marginTop: "16px" } }, "בחרו שוט, טקסט או מעבר בציר הזמן · S חיתוך · Delete מחיקה · ⌘Z ביטול"),
+    h("div", { class: "isplit" },
+      h("div", {},
+        sw("כתוביות לדיבור", pl.captions, (v) => edit((p) => (p.captions = v))),
+        sw("פתיחה בעמעום", pl.fade_in, (v) => edit((p) => (p.fade_in = v))),
+        sw("סיום בעמעום", pl.fade_out, (v) => edit((p) => (p.fade_out = v))),
+        pl.notes ? h("div", { class: "insight", style: { marginTop: "12px" } }, h("strong", {}, "הערות של Claude: "), pl.notes) : null,
+        h("p", { class: "small muted", style: { marginTop: "16px" } }, "בחרו שוט, טקסט או מעבר בציר הזמן · S חיתוך · Delete מחיקה · ⌘Z ביטול · Esc חזרה לכאן")),
+      styleControls()),
   ];
+}
+
+// ---- item tracking: the creator marks an item on the source clip, the 9:16 crop follows it
+async function setTarget(i, box) {
+  const cid = S.plan.segments[i].clip_id;
+  try {
+    const r = await api("PUT", `/api/projects/${enc()}/targets/${cid}`, box);
+    (S.project.targets ||= {})[cid] = r.target;
+    S.trk = null;
+    setRenderKey(r.render_key);
+    if (S.plan.segments[i].reframe !== "track") edit((p) => (p.segments[i].reframe = "track"));
+    else renderInspector();
+    toast("הפריט סומן. החיתוך האנכי יעקוב אחריו.");
+  } catch (e) { toast(e.message, true); }
+}
+async function clearTarget(cid) {
+  try {
+    const r = await api("DELETE", `/api/projects/${enc()}/targets/${cid}`);
+    delete S.project.targets[cid];
+    S.trk = null;
+    setRenderKey(r.render_key);
+    if (S.plan.segments.some((x) => x.clip_id === cid && x.reframe === "track")) edit((p) => p.segments.forEach((x) => { if (x.clip_id === cid && x.reframe === "track") x.reframe = "auto"; }));
+    else renderInspector();
+  } catch (e) { toast(e.message, true); }
+}
+// where the item is during shot i: null while the server is still working on it
+function trackFor(i) {
+  const s = S.plan.segments[i], t = S.project.targets[s.clip_id];
+  const key = [S.project.name, s.clip_id, s.start, s.end, t.t, t.x, t.y, t.w, t.h].join(":");
+  if (S.trk && S.trk.key === key) return S.trk.data;
+  const mine = (S.trk = { key, data: null });
+  const done = (d) => { if (S.trk !== mine) return; mine.data = d; if (S.sel && S.sel.kind === "seg" && S.sel.i === i && S.inspTab === "clip") renderInspector(); };
+  api("GET", `/api/projects/${enc()}/track/${s.clip_id}?start=${s.start}&end=${s.end}`).then(done).catch((e) => done({ found: 0, points: [], error: e.message }));
+  return null;
 }
 
 function segInspector(i) {
   const pl = S.plan, s = pl.segments[i], clip = S.index.clips[s.clip_id];
   const set = (k, v, opts) => edit((p) => (p.segments[i][k] = v), opts);
-  const tabs = { clip: "קליפ", look: "מראה", transition: "מעבר" };
+  const tabs = { clip: "קליפ", look: "מראה", transition: "מעבר", captions: "כתוביות" };
   if (!tabs[S.inspTab]) S.inspTab = "clip";
+  const ratio = (9 / 16) / (clip.display_w / clip.display_h), side = ratio < 0.99;  // side: the sides get cropped
+  const target = (S.project.targets || {})[s.clip_id];
   const head = h("div", { class: "ihead" },
     h("h2", {}, `שוט ${i + 1}`), h("span", { class: "chip" }, `${s.clip_id} · ${fmt(outDur(s))}s`),
     h("button", { class: "btn icon ghost", title: "שכפל (D)", onclick: duplicateSel }, icon("copy")),
@@ -599,44 +841,97 @@ function segInspector(i) {
     const video = h("video", { src: clip.src, preload: "metadata", controls: true });
     video.muted = !s.keep_audio;
     let stopAt = null;
+    const following = side && s.reframe === "track" && target;
+    const trk = following ? trackFor(i) : null;
+    const cropLeft = (fx) => `${clamp(fx - ratio / 2, 0, 1 - ratio) * 100}%`;
+    const crop = side ? h("div", { class: "cropbox" + (["auto", "track"].includes(s.reframe) ? " auto" : ""),
+      style: { left: cropLeft({ left: 0.3, right: 0.7 }[s.reframe] ?? 0.5), width: `${ratio * 100}%` } }) : null;
+    const tbox = target ? h("div", { class: "tbox", hidden: true, style: { left: `${target.x * 100}%`, top: `${target.y * 100}%`, width: `${target.w * 100}%`, height: `${target.h * 100}%` } }) : null;
+    const follow = () => {  // the crop frame moves with the tracked item while the source plays
+      if (tbox) tbox.hidden = Math.abs(video.currentTime - target.t) > 0.12;
+      if (crop && trk && trk.points.length) crop.style.left = cropLeft(interp(trk.points, video.currentTime));
+    };
     video.addEventListener("loadedmetadata", () => { video.currentTime = s.start; });
-    video.addEventListener("timeupdate", () => { if (stopAt != null && video.currentTime >= stopAt) { video.pause(); stopAt = null; } });
-    let crop = null;
-    const ratio = (9 / 16) / (clip.display_w / clip.display_h);
-    if (ratio < 0.99) {
-      const fx = { left: 0.3, right: 0.7, center: 0.5, auto: 0.5 }[s.reframe];
-      crop = h("div", { class: "cropbox" + (s.reframe === "auto" ? " auto" : ""), style: { left: `${clamp(fx - ratio / 2, 0, 1 - ratio) * 100}%`, width: `${ratio * 100}%` } });
-    }
+    video.addEventListener("timeupdate", () => { if (stopAt != null && video.currentTime >= stopAt) { video.pause(); stopAt = null; } follow(); });
+    video.addEventListener("seeked", follow);
+    video.addEventListener("play", () => { const tick = () => { if (video.paused || !video.isConnected) return; follow(); requestAnimationFrame(tick); }; tick(); });
+    const layer = h("div", { class: "marklayer", hidden: true });
+    const srcBox = h("div", { class: "src" }, video, crop, tbox, layer);
+    layer.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      const rc = layer.getBoundingClientRect(), x0 = e.clientX - rc.left, y0 = e.clientY - rc.top;
+      const box = h("div", { class: "tbox new" });
+      layer.append(box);
+      const upd = (ev) => {
+        const x1 = clamp(ev.clientX - rc.left, 0, rc.width), y1 = clamp(ev.clientY - rc.top, 0, rc.height);
+        const r = [Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0)];
+        Object.assign(box.style, { left: r[0] + "px", top: r[1] + "px", width: r[2] + "px", height: r[3] + "px" });
+        return r;
+      };
+      const up = (ev) => {
+        window.removeEventListener("pointermove", upd); window.removeEventListener("pointerup", up);
+        const [x, y, w, hh] = upd(ev);
+        layer.hidden = true; srcBox.classList.remove("marking"); video.controls = true; box.remove();
+        if (w < 8 || hh < 8) return toast("המלבן קטן מדי. נסו שוב.");
+        setTarget(i, { t: video.currentTime, x: x / rc.width, y: y / rc.height, w: w / rc.width, h: hh / rc.height });
+      };
+      window.addEventListener("pointermove", upd); window.addEventListener("pointerup", up);
+    });
+    const startMark = () => { video.pause(); video.controls = false; layer.hidden = false; srcBox.classList.add("marking"); toast("עצרו על פריים שבו הפריט נראה היטב, וגררו מלבן סביבו"); };
+    const pct = trk ? Math.round(trk.found * 100) : 0;
+    const trackNote = !side ? null : following ? h("div", { class: "small " + (trk && pct < 60 ? "warnt" : "muted") },
+      !trk ? "מחשב את המעקב…" : trk.error ? `המעקב נכשל: ${trk.error}` :
+        pct < 60 ? `הפריט נמצא רק ב-${pct}% מהשוט. נסו לסמן אותו שוב, מלבן הדוק, בפריים מתוך השוט הזה.` :
+          `עוקב אחרי הפריט (נמצא ב-${pct}% מהשוט). נגנו את השוט כדי לראות את המסגרת זזה איתו.`) :
+      target ? h("div", { class: "small muted" }, "יש בקליפ הזה פריט מסומן. ", h("a", { href: "#", onclick: (e) => { e.preventDefault(); set("reframe", "track"); } }, "עקוב אחריו בשוט הזה")) : null;
     const num = (k, step, min, max) => h("input", { type: "number", step, min, max, value: Number(s[k]).toFixed(2), onchange: (e) => set(k, clamp(parseFloat(e.target.value) || 0, min, max)) });
-    const words = clip.words.filter((w) => w.end > s.start - 2 && w.start < s.end + 2);
+    const words = clip.words.filter((w) => w.end > s.start - 2 && w.start < s.end + 2 && w.word);
     const inSeg = (w) => w.start >= s.start - 0.02 && w.end <= s.end + 0.05;
     body = h("div", { class: "isplit" },
-      h("div", { class: "stack" }, h("div", { class: "src" }, video, crop),
+      h("div", { class: "stack" }, h("div", { class: "srcwrap" }, srcBox),
         h("div", { class: "row" },
           h("button", { class: "btn sm", onclick: () => { video.currentTime = s.start; stopAt = s.end; video.play(); } }, icon("play", 12), "נגן"),
           h("button", { class: "btn sm", title: "נקודת התחלה במיקום הנגן", onclick: () => set("start", Math.min(r2(video.currentTime), s.end - 0.1)) }, "⇤ כאן"),
-          h("button", { class: "btn sm", title: "נקודת סוף במיקום הנגן", onclick: () => set("end", Math.max(r2(video.currentTime), s.start + 0.1)) }, "כאן ⇥"))),
+          h("button", { class: "btn sm", title: "נקודת סוף במיקום הנגן", onclick: () => set("end", Math.max(r2(video.currentTime), s.start + 0.1)) }, "כאן ⇥")),
+        side ? h("div", { class: "row" },
+          h("button", { class: "btn sm", title: "מסמנים מלבן סביב פריט (מוצר, כדור, אדם…), והחיתוך ל-9:16 עוקב אחריו", onclick: startMark }, icon("target", 12), target ? "סמן פריט מחדש" : "סמן פריט למעקב"),
+          target ? h("button", { class: "btn sm ghost", title: "קפוץ לפריים שבו סומן הפריט", onclick: () => { video.pause(); video.currentTime = target.t; } }, `מסומן ב-${fmt(target.t)}s`) : null,
+          target ? h("button", { class: "btn sm ghost danger", title: "בטל את המעקב בקליפ הזה", onclick: () => clearTarget(s.clip_id) }, "הסר") : null) : null,
+        trackNote),
       h("div", { class: "stack" },
         h("div", { class: "grid2" },
           h("div", { class: "field" }, "התחלה", num("start", 0.05, 0, clip.duration)),
           h("div", { class: "field" }, "סוף", num("end", 0.05, 0, clip.duration))),
-        h("div", { class: "field" }, "מהירות", segc({ 0.5: "0.5×", 0.75: "0.75×", 1: "1×", 1.25: "1.25×", 1.5: "1.5×", 2: "2×" }, String(s.speed), (v) => set("speed", +v))),
+        h("div", { class: "field" }, "מהירות", segc([0.5, 0.75, 1, 1.25, 1.5, 2].map((v) => [v, `${v}×`]), s.speed, (v) => set("speed", +v))),
         h("div", { class: "field" }, `עוצמת סאונד ${Math.round(s.volume * 100)}%`,
           h("div", { class: "row" }, h("input", { type: "range", min: 0, max: 2, step: 0.05, value: s.volume, class: "grow", onchange: (e) => set("volume", +e.target.value) }),
             sw("סאונד", s.keep_audio, (v) => set("keep_audio", v)))),
         h("div", { class: "field" }, "תפקיד", segc(ROLES, s.role, (v) => set("role", v))),
         words.length ? h("div", { class: "field" }, "דיבור · לחיצה = התחלה · Shift = סוף",
-          h("div", { class: "words" }, words.map((w) => h("span", { style: inSeg(w) ? {} : { opacity: 0.4 }, title: `${fmt(w.start)}-${fmt(w.end)}`,
-            onclick: (e) => e.shiftKey ? set("end", r2(w.end + 0.08)) : set("start", Math.max(0, r2(w.start - 0.05))) }, w.word)))) : null));
+          h("div", { class: "words" }, words.map((w) => h("span", { class: RC.isFiller(w.word) ? "filler" : "", style: inSeg(w) ? {} : { opacity: 0.4 }, title: `${fmt(w.start)}-${fmt(w.end)}`,
+            onclick: (e) => e.shiftKey ? set("end", r2(w.end + 0.08)) : set("start", Math.max(0, r2(w.start - 0.05))) }, w.word)))) : null,
+        s.keep_audio && words.length ? h("div", { class: "row" }, h("button", { class: "btn sm", title: "מקצר הפסקות ארוכות ומוציא \"אה\" ו\"אמ\" מהשוט הזה", onclick: cleanSilencesCmd }, icon("wand", 12), "נקה שקטים ומילוי בשוט")) : null));
   } else if (S.inspTab === "look") {
     const f = frameNear(s.clip_id, (s.start + s.end) / 2);
+    const frames = side ? REFRAME : { auto: "אוטו" };
     body = h("div", { class: "stack" },
-      h("div", { class: "field" }, "מסגור אנכי", segc(REFRAME, s.reframe, (v) => set("reframe", v))),
+      h("div", { class: "field" }, side ? "מסגור אנכי: על מה החיתוך ל-9:16 נשאר" : "מסגור אנכי (הקליפ כבר אנכי, אין מה לחתוך בצדדים)",
+        segc(frames, side ? s.reframe : "auto", (v) => {
+          if (v === "track" && !target) { S.inspTab = "clip"; renderInspector(); return toast("קודם מסמנים את הפריט: \"סמן פריט למעקב\" מתחת לסרטון"); }
+          set("reframe", v);
+        })),
       h("div", { class: "field" }, "זום", segc(ZOOMS, s.zoom, (v) => set("zoom", v))),
       h("div", { class: "field" }, h("div", { class: "row" }, h("span", { class: "grow" }, "צבע"),
         h("button", { class: "btn sm ghost", onclick: () => edit((p) => p.segments.forEach((x) => (x.look = s.look))) }, "החל על כל השוטים")),
         h("div", { class: "looks" }, Object.entries(LOOKS).map(([k, [l, css]]) => h("div", { class: "look" + (s.look === k ? " on" : ""), onclick: () => set("look", k) },
           f ? h("img", { src: f, style: { filter: css } }) : null, l)))));
+  } else if (S.inspTab === "captions") {
+    const ws = clip.words.filter((w) => w.start >= s.start - 0.02 && w.end <= s.end + 0.05);
+    body = h("div", { class: "stack" },
+      !pl.captions ? h("div", { class: "row" }, h("span", { class: "muted grow" }, "הכתוביות כבויות ברילז הזה."), h("button", { class: "btn sm", onclick: () => edit((p) => (p.captions = true)) }, "הפעל")) : null,
+      !s.keep_audio ? h("p", { class: "muted", style: { margin: 0 } }, "הסאונד של השוט כבוי, ולכן אין לו כתוביות.") :
+        ws.length ? h("div", { class: "wedit" }, ws.map((w) => wordInput(s.clip_id, w))) : h("p", { class: "muted", style: { margin: 0 } }, "אין דיבור בשוט הזה."),
+      ws.length ? h("p", { class: "small muted", style: { margin: 0 } }, "מתקנים מילה שהתמלול טעה בה, או מוחקים את הטקסט כדי להסתיר אותה. התיקון חל בכל מקום שהמילה מופיעה, וגם Claude רואה אותו.") : null);
   } else {
     const last = i === pl.segments.length - 1;
     body = last ? h("div", { class: "stack" }, h("p", { class: "muted", style: { margin: 0 } }, "זה השוט האחרון."), sw("סיום בעמעום לשחור", pl.fade_out, (v) => edit((p) => (p.fade_out = v)))) :
@@ -650,6 +945,25 @@ function segInspector(i) {
   return [head, why, tabbar, body];
 }
 
+// one transcribed word, editable in place. Empty = hidden from the subtitles.
+function wordInput(cid, w) {
+  const paint = (el) => { el.className = "wd" + (w.orig != null ? " changed" : "") + (!w.word ? " off" : ""); el.title = w.orig != null ? `במקור: ${w.orig}` : `${fmt(w.start)}s`; el.size = Math.max(2, w.word.length + 1); };
+  const el = h("input", { value: w.word, placeholder: w.orig != null ? w.orig : "", onchange: async () => {
+    const text = el.value.trim().replace(/\s+/g, " ");
+    try {
+      const r = await api("PUT", `/api/projects/${enc()}/words`, { clip_id: cid, edits: [{ start: w.start, word: text }] });
+      if (w.orig == null && text !== w.word) w.orig = w.word;
+      w.word = text;
+      if (w.orig === text) delete w.orig;
+      el.value = text; paint(el);
+      setRenderKey(r.render_key);
+      drawTracks();
+    } catch (e) { toast(e.message, true); el.value = w.word; }
+  } });
+  paint(el);
+  return el;
+}
+
 function ovInspector(i) {
   const o = S.plan.overlays[i];
   const set = (k, v, opts) => edit((p) => (p.overlays[i][k] = v), opts);
@@ -657,13 +971,14 @@ function ovInspector(i) {
     h("div", { class: "ihead" }, h("h2", {}, "טקסט על המסך"),
       h("button", { class: "btn icon ghost danger", title: "מחק", onclick: deleteSel }, icon("trash"))),
     h("div", { class: "stack" },
-      h("textarea", { rows: 2, value: o.text, onchange: (e) => set("text", e.target.value) }),
+      h("textarea", { rows: 2, "data-k": "ovtext", value: o.text, onchange: (e) => set("text", e.target.value) }),
       h("div", { class: "grid2" },
         h("div", { class: "field" }, "מ-", h("input", { type: "number", step: 0.1, value: fmt(o.start), onchange: (e) => set("start", Math.max(0, +e.target.value)) })),
         h("div", { class: "field" }, "עד", h("input", { type: "number", step: 0.1, value: fmt(o.end), onchange: (e) => set("end", Math.max(o.start + 0.2, +e.target.value)) }))),
       h("div", { class: "field" }, "מיקום", segc(POS, o.position, (v) => set("position", v))),
       h("div", { class: "field" }, "סגנון", segc(OSTYLE, o.style, (v) => set("style", v))),
-      h("div", { class: "field" }, "כניסה", segc(ANIMS, o.animation, (v) => set("animation", v)))),
+      h("div", { class: "field" }, "כניסה", segc(ANIMS, o.animation, (v) => set("animation", v))),
+      h("p", { class: "small muted", style: { margin: 0 } }, "הטקסט צמוד לתמונה שמתחתיו: כשמקצרים, מזיזים או מוחקים שוטים, הוא זז איתה.")),
   ];
 }
 
@@ -677,19 +992,71 @@ function frameNear(cid, t) {
 }
 function thumbAspect(cid) { const c = S.index.clips[cid]; return c ? Math.min(1.78, c.display_w / c.display_h) : 0.56; }
 
+// The toolbar is drawn once per render; the tracks below it are redrawn on their own (drawTracks),
+// so dragging the zoom slider or a clip edge never replaces the control under the pointer.
 function renderTimeline() {
   const el = $("#tl");
   if (!el || !S.plan) return;
+  const total = totalDur(S.plan);
+  const sc0 = $(".tlscroll", el);
+  const keepScroll = sc0 ? sc0.scrollLeft : 0;
+  if (!S.pps) S.pps = clamp(Math.max(300, (el.clientWidth || 900) - 60) / Math.max(total, 1), 12, 220);
+  const hasBeats = useMusic() && S.music && S.music.beats.length > 1;
+  const bar = h("div", { class: "tlbar" },
+    h("button", { class: "btn icon ghost", id: "playbtn", title: "נגן/עצור (רווח)", onclick: togglePlay }, icon(player() && !player().paused ? "pause" : "play")),
+    h("span", { class: "time", id: "tltime" }, `${tc(S.playhead)} / ${tc(total)}`),
+    h("span", { class: "sep" }),
+    h("button", { class: "btn icon ghost", title: "חתוך בסמן (S)", onclick: splitAtPlayhead }, icon("cut")),
+    h("button", { class: "btn icon ghost", title: "שכפל (D)", disabled: !S.sel, onclick: duplicateSel }, icon("copy")),
+    h("button", { class: "btn icon ghost", title: "מחק (Delete)", disabled: !S.sel, onclick: deleteSel }, icon("trash")),
+    h("button", { class: "btn icon ghost", title: "הוסף טקסט בסמן", onclick: addText }, icon("text")),
+    h("span", { class: "sep" }),
+    h("button", { class: "btn sm ghost", title: "מקצר הפסקות ארוכות ומוציא \"אה\" ו\"אמ\": בשוט הנבחר, או בכל הרילז כשלא נבחר שוט. בלי Claude.", onclick: cleanSilencesCmd }, icon("wand", 13), "נקה שקטים"),
+    h("button", { class: "btn sm ghost", disabled: !hasBeats, title: hasBeats ? "מזיז כל חיתוך לביט הקרוב של המוזיקה, רק היכן שזה לא חותך דיבור" : "צריך מוזיקה עם קצב ברור (הגדרות ‹ מוזיקה)", onclick: beatSnapCmd }, icon("beat", 13), "יישר לביט"),
+    h("span", { class: "sep" }),
+    h("button", { class: "btn icon ghost", title: "בטל (⌘Z)", disabled: !S.hist.length, onclick: undo }, icon("undo")),
+    h("button", { class: "btn icon ghost", title: "בצע שוב (⇧⌘Z)", disabled: !S.fut.length, onclick: redo }, icon("redo")),
+    h("div", { class: "grow" }),
+    h("button", { class: "btn icon ghost", title: "הקטן", onclick: () => zoomBy(1 / 1.3) }, icon("zout")),
+    h("input", { type: "range", id: "zoomr", min: 8, max: 260, value: S.pps, style: { width: "110px" }, oninput: (e) => { S.pps = +e.target.value; drawTracks(); } }),
+    h("button", { class: "btn icon ghost", title: "הגדל", onclick: () => zoomBy(1.3) }, icon("zin")),
+    h("button", { class: "btn sm ghost", title: "התאם לרוחב", onclick: () => { S.pps = null; renderTimeline(); } }, "התאם"));
+  const heads = h("div", { class: "tlheads" },
+    h("div", { style: { height: "30px" }, title: "טקסטים" }, icon("text", 14)), h("div", { style: { height: "70px" }, title: "וידאו" }, icon("video", 14)),
+    h("div", { style: { height: "22px" }, title: "כתוביות" }, icon("cc", 14)), h("div", { style: { height: "24px" }, title: "מוזיקה" }, icon("music", 14)));
+  fill(el, bar, h("div", { class: "tlbody" }, heads, h("div", { class: "tlscroll", id: "tlscroll" })), claudeBusy() ? h("div", { class: "tlbusy" }, "Claude עורך…") : null);
+  const sc = $("#tlscroll");
+  sc.addEventListener("wheel", (e) => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); zoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15); } }, { passive: false });
+  drawTracks();
+  sc.scrollLeft = keepScroll;
+}
+
+// a small bar graph of loudness; amp(x) = 0..1 for pixel column x
+function drawWave(cv, w, hgt, amp, color) {
+  const dpr = w > 6000 ? 1 : Math.min(2, window.devicePixelRatio || 1);
+  cv.width = Math.round(w * dpr); cv.height = Math.round(hgt * dpr);
+  cv.style.width = w + "px"; cv.style.height = hgt + "px";
+  const g = cv.getContext("2d");
+  g.scale(dpr, dpr);
+  g.fillStyle = color;
+  for (let x = 0; x < w; x++) { const bh = Math.max(1, amp(x) * hgt); g.fillRect(x, (hgt - bh) / 2, 1, bh); }
+  return g;
+}
+function peakAt(pk, t0, t1) {
+  let m = 0;
+  for (let k = Math.max(0, Math.floor(t0 * pk.per_sec)), e = Math.min(pk.peaks.length, Math.max(k + 1, Math.ceil(t1 * pk.per_sec))); k < e; k++) if (pk.peaks[k] > m) m = pk.peaks[k];
+  return m / 255;
+}
+
+function drawTracks() {
+  const sc = $("#tlscroll");
+  if (!sc || !S.plan) return;
   const pl = S.plan, tl = timeline(pl), total = totalDur(pl);
-  const scroller0 = $(".tlscroll", el);
-  const keepScroll = scroller0 ? scroller0.scrollLeft : 0;
-  const avail = Math.max(300, (el.clientWidth || 900) - 60);
-  if (!S.pps) S.pps = clamp(avail / Math.max(total, 1), 12, 220);
   const pps = S.pps, X = (t) => 12 + t * pps;
   const width = X(total) + 200;
 
   // ruler
-  const step = [0.5, 1, 2, 5, 10, 15, 30].find((s) => s * pps >= 56) || 60;
+  const step = [0.5, 1, 2, 5, 10, 15, 30].find((x) => x * pps >= 56) || 60;
   const ruler = h("div", { class: "ruler" });
   for (let t = 0; t <= total + step; t += step) ruler.append(h("i", { style: { left: X(t) + "px" } }), h("span", { style: { left: X(t) + "px" } }, t >= 60 ? tc(t).slice(0, 5) : `${+t.toFixed(1)}s`));
   ruler.addEventListener("pointerdown", (e) => scrubStart(e, ruler));
@@ -714,10 +1081,20 @@ function renderTimeline() {
     const tw = Math.max(20, 62 * thumbAspect(s.clip_id));
     const n = Math.max(1, Math.min(40, Math.ceil(w / tw)));
     for (let k = 0; k < n; k++) { const url = frameNear(s.clip_id, s.start + (s.end - s.start) * (k + 0.5) / n); if (url) strip.append(h("img", { src: url, style: { width: tw + "px", filter: LOOKS[s.look] ? LOOKS[s.look][1] : "none" }, draggable: "false" })); }
-    const fx = [s.zoom !== "none" ? "⤢" : "", s.speed !== 1 ? `${s.speed}×` : "", !s.keep_audio ? "🔇" : s.volume !== 1 ? `${Math.round(s.volume * 100)}%` : ""].filter(Boolean).join(" ");
+    const fx = [s.reframe === "track" ? "◎" : "", s.zoom !== "none" ? "⤢" : "", s.speed !== 1 ? `${s.speed}×` : "", !s.keep_audio ? "🔇" : s.volume !== 1 ? `${Math.round(s.volume * 100)}%` : ""].filter(Boolean).join(" ");
+    let wave = null;
+    const pk = S.peaks[s.clip_id];
+    if (s.keep_audio && S.index.clips[s.clip_id].has_audio) {
+      if (!pk) loadPeaks(s.clip_id);
+      else if (pk.peaks && pk.peaks.length) {
+        wave = h("canvas", { class: "cwave" });
+        const span = (s.end - s.start) / w;
+        drawWave(wave, Math.round(w), 16, (x) => peakAt(pk, s.start + x * span, s.start + (x + 1) * span), "rgba(255,255,255,.75)");
+      }
+    }
     const c = h("div", { class: "tclip" + (S.sel && S.sel.kind === "seg" && S.sel.i === i ? " sel" : ""), "data-i": i,
       style: { left: X(start) + "px", width: w + "px", zIndex: i + 1 } },
-      strip, h("div", { class: "bar", style: { background: `var(--${s.role})` } }),
+      strip, wave, h("div", { class: "bar", style: { background: `var(--${s.role})` } }),
       h("div", { class: "lbl" }, h("span", {}, i + 1), w > 60 ? h("span", {}, `${fmt(dur)}s`) : null, w > 90 && fx ? h("span", { class: "fx" }, fx) : null),
       h("div", { class: "hdl l", title: "גרור לקיצור/הארכה" }), h("div", { class: "hdl r", title: "גרור לקיצור/הארכה" }));
     c.addEventListener("pointerdown", (e) => clipPointer(e, i));
@@ -733,61 +1110,41 @@ function renderTimeline() {
   });
 
   // captions track
-  const ctrack = h("div", { class: "track h-cc" });
-  if (pl.captions) for (const w of outputWords(pl, tl)) ctrack.append(h("div", { class: "ccw", style: { left: X(w.start) + "px", width: Math.max(3, (w.end - w.start) * pps - 1) + "px" }, title: w.word }, (w.end - w.start) * pps > 22 ? w.word : ""));
+  const ctrack = h("div", { class: "track h-cc", title: "כתוביות. לתיקון מילה: בוחרים שוט ‹ לשונית כתוביות" });
+  if (pl.captions) for (const w of RC.outputWords(pl, S.index.clips)) ctrack.append(h("div", { class: "ccw", style: { left: X(w.start) + "px", width: Math.max(3, (w.end - w.start) * pps - 1) + "px" }, title: w.word }, (w.end - w.start) * pps > 22 ? w.word : ""));
 
-  // music track
-  const mtrack = h("div", { class: "track h-music" },
-    S.project.music ? h("div", { class: "mus", style: { width: (X(total) - 12) + "px", left: "12px", opacity: S.useMusic ? 1 : 0.4 } }, "♪ ", S.project.music) :
-      h("span", { class: "addhint", onclick: () => { S.panel = "settings"; renderPanel(); } }, "+ מוזיקה"));
+  // music track: waveform (the track loops, as in the render) and a tick on every beat
+  const mtrack = h("div", { class: "track h-music" });
+  if (S.project.music) {
+    const mw = Math.max(10, Math.round(X(total) - 12));
+    const cv = h("canvas", { class: "mwave" });
+    const m = S.music;
+    if (m && m.peaks && m.peaks.length && m.duration > 0) {
+      const g = drawWave(cv, mw, 16, (x) => { const t = (x / pps) % m.duration; return peakAt(m, t, t + 1 / pps); }, "rgba(60,207,145,.8)");
+      g.fillStyle = "rgba(255,255,255,.7)";
+      for (const b of RC.loopBeats(m, total)) g.fillRect(Math.round(b * pps), 0, 1, 16);
+    }
+    mtrack.append(h("div", { class: "mus", style: { width: mw + "px", left: "12px", opacity: useMusic() ? 1 : 0.4 } }, cv,
+      h("span", {}, "♪ ", S.project.music, m && m.bpm ? ` · ${Math.round(m.bpm)} BPM` : "")));
+  } else mtrack.append(h("span", { class: "addhint", onclick: () => { S.panel = "settings"; renderPanel(); } }, "+ מוזיקה"));
 
   const ph = h("div", { class: "ph", id: "ph", style: { left: X(S.playhead) + "px" } });
   const inner = h("div", { class: "tlinner", style: { width: width + "px" } }, ruler, ttrack, vtrack, ctrack, mtrack, ph);
-  const scroller = h("div", { class: "tlscroll" }, inner);
-  scroller.addEventListener("wheel", (e) => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); zoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15); } }, { passive: false });
-
-  const bar = h("div", { class: "tlbar" },
-    h("button", { class: "btn icon ghost", id: "playbtn", title: "נגן/עצור (רווח)", onclick: togglePlay }, icon(player() && !player().paused ? "pause" : "play")),
-    h("span", { class: "time", id: "tltime" }, `${tc(S.playhead)} / ${tc(total)}`),
-    h("span", { class: "sep" }),
-    h("button", { class: "btn icon ghost", title: "חתוך בסמן (S)", onclick: splitAtPlayhead }, icon("cut")),
-    h("button", { class: "btn icon ghost", title: "שכפל (D)", disabled: !S.sel, onclick: duplicateSel }, icon("copy")),
-    h("button", { class: "btn icon ghost", title: "מחק (Delete)", disabled: !S.sel, onclick: deleteSel }, icon("trash")),
-    h("button", { class: "btn icon ghost", title: "הוסף טקסט בסמן", onclick: addText }, icon("text")),
-    h("span", { class: "sep" }),
-    h("button", { class: "btn icon ghost", title: "בטל (⌘Z)", disabled: !S.hist.length, onclick: undo }, icon("undo")),
-    h("button", { class: "btn icon ghost", title: "בצע שוב (⇧⌘Z)", disabled: !S.fut.length, onclick: redo }, icon("redo")),
-    h("div", { class: "grow" }),
-    h("button", { class: "btn icon ghost", title: "הקטן", onclick: () => zoomBy(1 / 1.3) }, icon("zout")),
-    h("input", { type: "range", min: 8, max: 260, value: pps, style: { width: "110px" }, oninput: (e) => { S.pps = +e.target.value; renderTimeline(); } }),
-    h("button", { class: "btn icon ghost", title: "הגדל", onclick: () => zoomBy(1.3) }, icon("zin")),
-    h("button", { class: "btn sm ghost", title: "התאם לרוחב", onclick: () => { S.pps = null; renderTimeline(); } }, "התאם"));
-
-  const heads = h("div", { class: "tlheads" },
-    h("div", { style: { height: "30px" }, title: "טקסטים" }, icon("text", 14)), h("div", { style: { height: "70px" }, title: "וידאו" }, icon("video", 14)),
-    h("div", { style: { height: "22px" }, title: "כתוביות" }, icon("cc", 14)), h("div", { style: { height: "24px" }, title: "מוזיקה" }, icon("music", 14)));
-
-  fill(el, bar, h("div", { class: "tlbody" }, heads, scroller), claudeBusy() ? h("div", { class: "tlbusy" }, "Claude עורך…") : null);
-  scroller.scrollLeft = keepScroll;
+  // a click on empty timeline deselects, which brings back the reel's own settings
+  inner.addEventListener("pointerdown", (e) => { if (e.target.classList.contains("track") && S.sel) { S.sel = null; renderTimeline(); renderInspector(); } });
+  const keep = sc.scrollLeft;
+  fill(sc, inner);
+  sc.scrollLeft = keep;
+  const tt = $("#tltime");
+  if (tt) tt.textContent = `${tc(S.playhead)} / ${tc(total)}`;
 }
 
-function outputWords(pl, tl) {
-  const out = [];
-  pl.segments.forEach((s, i) => {
-    if (!s.keep_audio) return;
-    const c = S.index.clips[s.clip_id];
-    if (!c) return;
-    const sp = s.speed || 1, off = tl[i].start;
-    const lo = off + (i > 0 ? transAt(pl, i - 1) / 2 : 0), hi = off + tl[i].dur - transAt(pl, i) / 2;
-    for (const w of c.words) if (w.start >= s.start - 0.02 && w.end <= s.end + 0.05) {
-      const ws = off + (w.start - s.start) / sp, we = off + (Math.min(w.end, s.end) - s.start) / sp;
-      if (ws >= lo - 0.01 && ws < hi) out.push({ word: w.word, start: ws, end: Math.min(we, hi) });
-    }
-  });
-  return out;
+function zoomBy(f) {
+  S.pps = clamp((S.pps || 40) * f, 8, 260);
+  drawTracks();
+  const z = $("#zoomr"); if (z) z.value = S.pps;
+  const sc = $("#tlscroll"); if (sc) sc.scrollLeft = Math.max(0, 12 + S.playhead * S.pps - sc.clientWidth / 2);
 }
-
-function zoomBy(f) { S.pps = clamp((S.pps || 40) * f, 8, 260); renderTimeline(); const sc = $(".tlscroll"); if (sc) sc.scrollLeft = Math.max(0, 12 + S.playhead * S.pps - sc.clientWidth / 2); }
 
 function setPlayhead(t, seekPlayer = true) {
   const total = totalDur(S.plan);
@@ -799,18 +1156,17 @@ function setPlayhead(t, seekPlayer = true) {
   const v = player();
   if (seekPlayer && v && isFinite(v.duration)) v.currentTime = Math.min(S.playhead, v.duration - 0.01);
   // keep the playhead visible while playing
-  const sc = $(".tlscroll");
+  const sc = $("#tlscroll");
   if (sc && !seekPlayer) { const x = 12 + S.playhead * S.pps; if (x > sc.scrollLeft + sc.clientWidth - 40) sc.scrollLeft = x - 80; }
 }
 function togglePlay() { const v = player(); if (!v) return toast("אין עדיין תצוגה מקדימה"); v.paused ? v.play() : v.pause(); }
 function updatePlayBtn() { const b = $("#playbtn"); const v = player(); if (b) fill(b, icon(v && !v.paused ? "pause" : "play")); }
 
 function scrubStart(e, ruler) {
-  const rect = () => ruler.getBoundingClientRect();
-  const at = (ev) => (ev.clientX - rect().left - 12) / S.pps;
+  const at = (ev) => (ev.clientX - ruler.getBoundingClientRect().left - 12) / S.pps;
   S.scrubbing = true;
   setPlayhead(at(e));
-  const move = (ev) => setPlayhead(at(ev));
+  const move = (ev) => { if (ruler.isConnected) setPlayhead(at(ev)); };
   const up = () => { S.scrubbing = false; window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
   window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
 }
@@ -824,7 +1180,8 @@ function clipPointer(e, i) {
   const mode = e.target.classList.contains("hdl") ? (e.target.classList.contains("l") ? "trimL" : "trimR") : "move";
   const seg0 = clone(S.plan.segments[i]);
   const clipDur = S.index.clips[seg0.clip_id].duration;
-  let moved = false, snapped = false, ins = null, marker = null;
+  const beats = mode === "move" ? [] : beatsNow();
+  let moved = false, anchors = null, ins = null, marker = null;
   const vtrack = el.parentElement;
   const onMove = (ev) => {
     const dx = ev.clientX - x0;
@@ -842,13 +1199,21 @@ function clipPointer(e, i) {
       marker.style.left = (mx - 1) + "px";
       return;
     }
-    if (!snapped) { snap(); snapped = true; }
-    const dsrc = (dx / S.pps) * (seg0.speed || 1);
+    if (!anchors) { snap(); anchors = RC.anchors(S.plan); }  // taken once, before the first change of this drag
+    const sp = seg0.speed || 1, dsrc = (dx / S.pps) * sp;
     const s = S.plan.segments[i];
     if (mode === "trimL") s.start = r2(clamp(seg0.start + dsrc, 0, seg0.end - 0.15));
     else s.end = r2(clamp(seg0.end + dsrc, seg0.start + 0.15, clipDur));
+    if (beats.length && !ev.altKey) {  // magnet: the cut lands on a beat of the music (Alt turns it off)
+      const endT = timeline(S.plan)[i].start + outDur(s), d = RC.nearest(beats, endT) - endT;
+      if (Math.abs(d) * S.pps < 7) {
+        if (mode === "trimR") s.end = r2(clamp(s.end + d * sp, s.start + 0.15, clipDur));
+        else s.start = r2(clamp(s.start - d * sp, 0, s.end - 0.15));
+      }
+    }
+    RC.reattach(S.plan, anchors);  // texts and the cover frame move with their picture
     S.sel = { kind: "seg", i };
-    renderTimeline();
+    drawTracks();
   };
   const onUp = () => {
     window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
@@ -863,7 +1228,7 @@ function clipPointer(e, i) {
       renderTimeline(); renderInspector();
       return;
     }
-    if (snapped) afterEdit({ tl: true });
+    if (anchors) afterEdit({ tl: true });
   };
   window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
 }
@@ -885,7 +1250,7 @@ function ovPointer(e, i) {
     else if (mode === "l") o.start = r2(clamp(o0.start + dt, 0, o0.end - 0.3));
     else o.end = r2(clamp(o0.end + dt, o0.start + 0.3, total));
     S.sel = { kind: "ov", i };
-    renderTimeline();
+    drawTracks();
   };
   const onUp = () => {
     window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
@@ -921,8 +1286,10 @@ function duplicateSel() {
 }
 function deleteSel() {
   if (!S.sel) return;
-  if (S.sel.kind === "seg") { if (S.plan.segments.length <= 1) return toast("חייב להישאר שוט אחד"); edit((p) => p.segments.splice(S.sel.i, 1)); }
-  else { edit((p) => p.overlays.splice(S.sel.i, 1)); S.sel = null; renderInspector(); }
+  if (S.sel.kind === "seg") {
+    if (S.plan.segments.length <= 1) return toast("חייב להישאר שוט אחד");
+    edit((p) => p.segments.splice(S.sel.i, 1), { dropOrphans: true });
+  } else edit((p) => { p.overlays.splice(S.sel.i, 1); S.sel = null; });  // deselect before the redraw, or the next text looks selected
 }
 function addText() {
   const total = totalDur(S.plan), t = Math.min(S.playhead, Math.max(0, total - 1));
@@ -939,11 +1306,33 @@ function insertAtPlayhead(cid, start, end) {
   });
   toast(`נוסף שוט ${at + 1}`);
 }
+// dead air and "uh"s out, in the selected shot or in the whole reel. Runs here, without Claude.
+function cleanSilencesCmd() {
+  if (claudeBusy()) return toast("Claude עורך כרגע. רגע…", true);
+  const only = S.sel && S.sel.kind === "seg" ? S.sel.i : null;
+  const probe = RC.cleanSilences(clone(S.plan), S.index.clips, only);  // dry run on a copy: no undo step when there is nothing to do
+  if (!probe.cuts) return toast(only == null ? "לא מצאתי הפסקות ארוכות או מילות מילוי" : "לא מצאתי בשוט הזה הפסקות ארוכות או מילות מילוי");
+  edit((p) => { RC.cleanSilences(p, S.index.clips, only); S.sel = null; });
+  toast(`ירדו ${fmt(probe.removed)} שניות ב-${probe.cuts} חיתוכים (⌘Z מבטל)`);
+}
+function beatSnapCmd() {
+  if (claudeBusy()) return toast("Claude עורך כרגע. רגע…", true);
+  const beats = beatsNow();
+  if (beats.length < 2) return toast("לא זוהה קצב ברור במוזיקה");
+  const probe = RC.snapToBeats(clone(S.plan), S.index.clips, beats);
+  const skipped = probe.skipped ? ` · ${probe.skipped} נשארו במקום כדי לא לחתוך דיבור או כי הביט רחוק מדי` : "";
+  if (!probe.moved) return toast("אין חיתוכים שאפשר להזיז לביט" + skipped);
+  edit((p) => RC.snapToBeats(p, S.index.clips, beats));
+  toast(`${probe.moved} חיתוכים יושרו לביט` + skipped);
+}
 
 function onKey(e) {
   if (!S.plan || !$("#tl")) return;
   const tag = (e.target.tagName || "").toLowerCase();
-  if (["input", "textarea", "select"].includes(tag) || e.target.isContentEditable) return;
+  if (["input", "textarea", "select"].includes(tag) || e.target.isContentEditable) {
+    if (e.code === "Escape") e.target.blur();  // first Esc leaves the field, the next one deselects
+    return;
+  }
   const mod = e.metaKey || e.ctrlKey;
   if (mod && e.code === "KeyZ") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && e.code === "KeyY") { e.preventDefault(); redo(); return; }

@@ -10,10 +10,20 @@ transition's duration, so the reel gets shorter by that much.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field
+
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write through a temporary file, so a reader never sees a half-written file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
 
 Transition = Literal[
     "cut", "fade", "dissolve", "fadeblack", "fadewhite", "slideleft", "slideright",
@@ -29,8 +39,9 @@ class Segment(BaseModel):
     start: float = Field(description="In-point in the source clip, seconds")
     end: float = Field(description="Out-point in the source clip, seconds")
     role: Literal["hook", "beat", "payoff", "cta", "broll"] = Field(description="What this shot does in the story")
-    reframe: Literal["auto", "center", "left", "right"] = Field(
-        description="How to crop a horizontal shot to 9:16. 'auto' follows faces")
+    reframe: Literal["auto", "center", "left", "right", "track"] = Field(
+        description=("How to crop a horizontal shot to 9:16. 'auto' follows faces. 'track' follows an item the creator "
+                     "marked on that clip in the editor: keep it where it is already set, never choose it yourself"))
     keep_audio: bool = Field(description="Keep the clip's own sound (speech etc.)")
     speed: float = Field(description="Playback speed, 1.0 = normal (0.5-2.0)")
     reason: str = Field(description="One short line: why this shot, here")
@@ -97,7 +108,7 @@ class EditPlan(BaseModel):
 
     # --- io ---------------------------------------------------------------
     def save(self, path: Path) -> None:
-        path.write_text(json.dumps(self.model_dump(), ensure_ascii=False, indent=2), encoding="utf-8")
+        write_text_atomic(path, json.dumps(self.model_dump(), ensure_ascii=False, indent=2))
 
     @classmethod
     def load(cls, path: Path) -> "EditPlan":
@@ -111,3 +122,17 @@ class Revision(BaseModel):
         "If you could not do part of the request, say so plainly and why. If they asked a question, answer it."))
     changed: bool = Field(description="False when the plan is returned unchanged (e.g. the creator only asked a question)")
     plan: EditPlan
+
+
+class HookOption(BaseModel):
+    title: str = Field(description="2-4 words naming this opening, in the creator's language")
+    why: str = Field(description="One sentence: why this opening would stop the scroll")
+    segments: List[Segment] = Field(description="The 1-2 opening shots (role 'hook') that replace the current opening")
+    overlay: Optional[TextOverlay] = Field(
+        description="Hook text shown over the opening (start 0), or null if the shot speaks for itself")
+
+
+class HookOptions(BaseModel):
+    """Alternative openings for the reel, for the creator to pick from."""
+    reply: str = Field(description="One or two sentences introducing the options, in the creator's language")
+    options: List[HookOption] = Field(description="Exactly 3 clearly different openings")

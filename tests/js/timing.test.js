@@ -1,0 +1,150 @@
+/* Tests of the editing helpers in reelcut/web/static/timing.js. Run: node tests/js/timing.test.js
+   (pytest runs this file too, see tests/test_js.py). */
+"use strict";
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const RC = require(path.join(__dirname, "..", "..", "reelcut", "web", "static", "timing.js"));
+
+const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-6, `${msg || ""} expected ${b}, got ${a}`);
+const seg = (clip_id, start, end, extra) => Object.assign({ clip_id, start, end, role: "beat", reframe: "auto", keep_audio: true,
+  speed: 1, reason: "", transition: "cut", transition_duration: 0.4, zoom: "none", look: "none", volume: 1 }, extra);
+const text = (t, start, end, style) => ({ text: t, start, end, position: "top", style: style || "label", animation: "fade" });
+const W = (start, end, word) => ({ start, end, word });
+// speech of clip c1: a filler word and a 1.2s pause
+const clips = () => ({
+  c1: { duration: 10, words: [W(0.5, 0.9, "שלום"), W(1.05, 1.5, "לכולם,"), W(1.6, 2.0, "היום"), W(2.1, 2.3, "אה"), W(2.4, 2.7, "אני"),
+    W(2.8, 3.2, "מראה"), W(3.3, 3.6, "לכם"), W(4.8, 5.1, "איך"), W(5.2, 5.7, "עורכים"), W(5.8, 6.3, "רילז")] },
+  c2: { duration: 6, words: [] },
+});
+const plan = (segments, overlays, cover) => ({ segments, overlays: overlays || [], cover_time: cover || 0, captions: true });
+
+const tests = {
+  "timeline: transitions overlap, speed shortens"() {
+    const pl = plan([seg("c1", 0, 2, { transition: "fade" }), seg("c2", 0, 2, { speed: 2 }), seg("c1", 4, 5)]);
+    assert.deepEqual(RC.timeline(pl).map((x) => [RC.r2(x.start), RC.r2(x.dur)]), [[0, 2], [1.6, 1], [2.6, 1]]);
+    near(RC.totalDur(pl), 3.6);
+    near(RC.totalDur(plan([])), 0);
+  },
+
+  "texts follow their shot when an earlier shot is trimmed"() {
+    const pl = plan([seg("c1", 0, 2), seg("c2", 0, 2), seg("c1", 4, 6)], [text("open", 0, 1.5, "hook"), text("late", 4.5, 5.5)], 4.2);
+    const an = RC.anchors(pl);
+    pl.segments[0].end = 1.5;                       // the first shot got 0.5s shorter
+    assert.equal(RC.reattach(pl, an), 0);
+    assert.deepEqual(pl.overlays.map((o) => [o.start, o.end]), [[0, 1.5], [4, 5]]);
+    near(pl.cover_time, 3.7);                       // the cover frame is still the same picture
+  },
+
+  "texts follow their shot when shots change places"() {
+    const a = seg("c1", 0, 2), b = seg("c2", 0, 3);
+    const pl = plan([a, b], [text("on b", 2.5, 3.5)]);
+    const an = RC.anchors(pl);
+    pl.segments = [b, a];
+    RC.reattach(pl, an);
+    assert.deepEqual([pl.overlays[0].start, pl.overlays[0].end], [0.5, 1.5]);
+  },
+
+  "a text leaves with its deleted shot, a long text stays"() {
+    const a = seg("c1", 0, 2), b = seg("c2", 0, 2), c = seg("c1", 4, 6);
+    const pl = plan([a, b, c], [text("on b", 2.2, 3.4), text("across", 1, 5.5)]);
+    const an = RC.anchors(pl);
+    pl.segments = [a, c];
+    assert.equal(RC.reattach(pl, an, { dropOrphans: true }), 1);
+    assert.deepEqual(pl.overlays.map((o) => o.text), ["across"]);
+    assert.ok(pl.overlays[0].end <= RC.totalDur(pl) + 1e-9);
+    // without dropOrphans (e.g. Claude replaced the shots) nothing is removed, only kept inside the reel
+    const pl2 = plan([a, b, c], [text("on b", 2.2, 3.4)]);
+    const an2 = RC.anchors(pl2);
+    pl2.segments = [a, c];
+    assert.equal(RC.reattach(pl2, an2), 0);
+    assert.equal(pl2.overlays.length, 1);
+  },
+
+  "a text whose moment was trimmed away stays on its shot"() {
+    const pl = plan([seg("c1", 0, 2), seg("c2", 0, 3)], [text("end of b", 4, 4.8)]);
+    const an = RC.anchors(pl);
+    pl.segments[1].end = 1.5;                       // the part of the shot under the text is gone
+    RC.reattach(pl, an);
+    const o = pl.overlays[0];
+    assert.ok(o.start >= 2 - 1e-9 && o.end <= 3.5 + 1e-9, JSON.stringify(o));
+    near(o.end - o.start, 0.8);
+  },
+
+  "filler words"() {
+    for (const w of ["אה", "אממ", "Um,", "uh…", "hmm"]) assert.ok(RC.isFiller(w), w);
+    for (const w of ["אהבה", "אני", "under", ""]) assert.ok(!RC.isFiller(w), w);
+  },
+
+  "silence removal cuts the pause and the filler, and keeps texts on their words"() {
+    const pl = plan([seg("c1", 0.4, 6.4, { transition: "fade" }), seg("c2", 0, 2, { keep_audio: false })], [text("on איך", 4.4, 5.2)]);  // 4.4 on the reel = 4.8 in the clip
+    const before = RC.totalDur(pl), an = RC.anchors(pl), first = pl.segments[0];
+    const res = RC.cleanSilences(pl, clips(), null);
+    assert.equal(pl.segments.length, 4);            // speech in 3 pieces + the b-roll
+    assert.equal(pl.segments[0], first);            // the first piece is the same object (texts keep their anchor)
+    assert.equal(res.cuts, 2);
+    near(before - RC.totalDur(pl), res.removed, "reported seconds");
+    // the 1.2s pause minus a breath on each side (0.96s) + the filler word (0.2s)
+    assert.ok(Math.abs(res.removed - 1.16) < 0.02, String(res.removed));
+    // no word was lost or cut, the filler is gone
+    const words = RC.outputWords(pl, clips()).map((w) => w.word);
+    assert.deepEqual(words, ["שלום", "לכולם,", "היום", "אני", "מראה", "לכם", "איך", "עורכים", "רילז"]);
+    // only the last piece carries the transition of the original shot
+    assert.deepEqual(pl.segments.map((s) => s.transition), ["cut", "cut", "fade", "cut"]);
+    RC.reattach(pl, an);
+    const tl = RC.timeline(pl), ik = RC.outputWords(pl, clips()).find((w) => w.word === "איך");
+    assert.ok(Math.abs(pl.overlays[0].start - ik.start) < 0.03, "the text still appears with its word");
+    assert.ok(pl.overlays[0].start >= tl[2].start - 1e-9);
+  },
+
+  "silence removal leaves alone what has nothing to cut"() {
+    const pl = plan([seg("c1", 0.4, 2.05), seg("c2", 0, 2), seg("c1", 4.7, 6.4, { keep_audio: false })]);
+    const res = RC.cleanSilences(pl, clips(), null);
+    assert.deepEqual([res.cuts, res.removed, pl.segments.length], [0, 0, 3]);
+    // one shot only
+    const pl2 = plan([seg("c1", 0.4, 3.7), seg("c1", 2.3, 6.4)]);
+    RC.cleanSilences(pl2, clips(), 1);
+    assert.equal(pl2.segments[0].end, 3.7);
+    assert.ok(pl2.segments.length > 2);
+  },
+
+  "beats of a looped track"() {
+    const music = { duration: 2, beats: [0.25, 0.75, 1.25, 1.75] };
+    assert.deepEqual(RC.loopBeats(music, 3), [0.25, 0.75, 1.25, 1.75, 2.25, 2.75, 3.25, 3.75]);
+    assert.deepEqual(RC.loopBeats({ duration: 2, beats: [] }, 3), []);
+    assert.deepEqual(RC.loopBeats(null, 3), []);
+    assert.equal(RC.nearest([0, 1, 2], 1.4), 1);
+    assert.equal(RC.nearest([0, 1, 2], 9), 2);
+    assert.ok(Number.isNaN(RC.nearest([], 1)));
+  },
+
+  "cuts move to the beat, but never into a word"() {
+    const beats = RC.loopBeats({ duration: 8, beats: Array.from({ length: 16 }, (_, k) => 0.25 + k * 0.5) }, 8);
+    // cut 1 at 2.1 (silent b-roll): moves to 2.25. cut 2 after speech that ends at 2.0 in the clip:
+    // moving the out-point later would let "אה" (2.1) in, so it stays.
+    const pl = plan([seg("c2", 0, 2.1, { keep_audio: false }), seg("c1", 0.4, 2.05), seg("c2", 2, 4, { keep_audio: false })]);
+    const res = RC.snapToBeats(pl, clips(), beats);
+    assert.deepEqual([res.moved, res.skipped], [1, 1]);
+    assert.equal(pl.segments[0].end, 2.25);
+    assert.equal(pl.segments[1].end, 2.05);
+    // a cut that is already on a beat is neither moved nor counted
+    const pl2 = plan([seg("c2", 0, 2.25, { keep_audio: false }), seg("c2", 3, 5, { keep_audio: false })]);
+    assert.deepEqual(RC.snapToBeats(pl2, clips(), beats), { moved: 0, skipped: 0 });
+    // with a transition, the middle of the transition is what lands on the beat
+    const pl3 = plan([seg("c2", 0, 2.4, { keep_audio: false, transition: "fade" }), seg("c2", 3, 5.5, { keep_audio: false })]);
+    RC.snapToBeats(pl3, clips(), beats);
+    const tl = RC.timeline(pl3);
+    near((tl[1].start + RC.transAt(pl3, 0) / 2 - 0.25) % 0.5, 0, "middle of the fade on a beat");
+    // speed: the out-point moves by the shift times the speed
+    const pl4 = plan([seg("c2", 0, 4.2, { keep_audio: false, speed: 2 }), seg("c2", 3, 5, { keep_audio: false })]);
+    RC.snapToBeats(pl4, clips(), beats);
+    assert.equal(pl4.segments[0].end, 4.5);
+  },
+};
+
+let failed = 0;
+for (const [name, fn] of Object.entries(tests)) {
+  try { fn(); console.log("ok   " + name); }
+  catch (e) { failed++; console.log("FAIL " + name + "\n     " + String(e.message).split("\n").join("\n     ")); }
+}
+console.log(failed ? `${failed} failed` : `all ${Object.keys(tests).length} passed`);
+process.exit(failed ? 1 : 0);

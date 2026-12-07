@@ -29,8 +29,11 @@ def _home() -> Path:
 
 
 def _proj(name: str) -> Path:
+    from .project import valid_name
+
+    os.environ["REELCUT_HOME"] = str(_home().resolve())
     p = _home() / name
-    if not (p / "project.json").exists():
+    if not valid_name(name) or not (p / "project.json").exists():
         console.print(f"[red]No project '{name}' in {_home().resolve()}[/red]")
         raise typer.Exit(1)
     return p
@@ -40,16 +43,20 @@ def _load(p: Path) -> dict:
     return json.loads((p / "project.json").read_text(encoding="utf-8"))
 
 
-def _save(p: Path, data: dict) -> None:
-    (p / "project.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
 def _index(p: Path) -> dict:
     f = p / "index.json"
     if not f.exists():
         console.print("[red]Footage not analyzed yet. Run `reelcut analyze` first.[/red]")
         raise typer.Exit(1)
     return json.loads(f.read_text(encoding="utf-8"))
+
+
+def _plan(p: Path) -> EditPlan:
+    f = p / "plan.json"
+    if not f.exists():
+        console.print(f"[red]No edit plan yet. Run `reelcut plan {p.name}` first.[/red]")
+        raise typer.Exit(1)
+    return EditPlan.load(f)
 
 
 def _store_plan(p: Path, plan: EditPlan, label: str = "") -> Path:
@@ -94,18 +101,20 @@ def new(
     if not text:
         console.print("[red]Give a brief with --brief or --brief-file.[/red]")
         raise typer.Exit(1)
-    p = _home() / name
-    p.mkdir(parents=True, exist_ok=True)
-    info = {}
-    for i, c in enumerate(clips, 1):
-        pi = media.probe(c)
-        dw, dh = pi.display_size
-        info[f"c{i}"] = {
-            "path": str(c.resolve()), "duration": round(pi.duration, 3), "display_w": dw, "display_h": dh,
-            "fps": round(pi.fps, 3), "has_audio": pi.has_audio,
-        }
-        console.print(f"  c{i}: {c.name}  {pi.duration:.1f}s  {dw}x{dh}{'' if pi.has_audio else '  (no audio)'}")
-    _save(p, {"name": name, "brief": text, "language": lang, "target_len": length, "clips": info})
+    from .project import Project, valid_name
+
+    if not valid_name(name):
+        console.print("[red]Project names may use letters, digits, '-' and '_' only (no spaces or dots).[/red]")
+        raise typer.Exit(1)
+    os.environ["REELCUT_HOME"] = str(_home().resolve())
+    if Project(name).exists:
+        console.print(f"[red]A project named '{name}' already exists.[/red]")
+        raise typer.Exit(1)
+    proj = Project.create(name, [c.resolve() for c in clips], text, lang, length)
+    p = proj.dir
+    for cid, c in proj.meta()["clips"].items():
+        console.print(f"  {cid}: {Path(c['path']).name}  {c['duration']:.1f}s  {c['display_w']}x{c['display_h']}"
+                      f"{'' if c['has_audio'] else '  (no audio)'}")
     console.print(f"[green]Project ready:[/green] {p}")
 
 
@@ -132,11 +141,11 @@ def plan(name: str):
     d = _load(p)
     console.print("Claude is watching the footage and planning the edit…")
     from . import profile as style_profile
-    from .project import Project
+    from .project import LABEL_FIRST, Project
 
     rev = _api_guard(make_plan, _index(p), d["brief"], d.get("target_len"), style_profile.prompt_text())
     result = rev.plan
-    v = _store_plan(p, result, "עריכה ראשונה של Claude")
+    v = _store_plan(p, result, LABEL_FIRST)
     Project(name).add_chat("assistant", rev.reply, version=v.stem)
     console.print(f"\n[bold]Claude:[/bold] {rev.reply}")
     console.print(f"[green]Plan saved[/green] ({v.name}).")
@@ -147,19 +156,22 @@ def plan(name: str):
 def render(
     name: str,
     music: Optional[Path] = typer.Option(None, "--music", "-m", exists=True, help="Background music file"),
-    font: str = typer.Option("Arial", help="Font for subtitles and text (must support Hebrew)"),
+    font: Optional[str] = typer.Option(None, help="Font for subtitles and text (must support Hebrew)"),
     out: Optional[Path] = typer.Option(None, "--out", "-o"),
 ):
     """Render plan.json to an Instagram-ready MP4."""
+    from .captions import clean_style
+    from .director import sanitize
     from .render import render as do_render
 
     p = _proj(name)
-    pl = EditPlan.load(p / "plan.json")
-    from .director import sanitize
-
-    pl = sanitize(pl, _index(p), snap=False)
+    d = _load(p)
+    pl = sanitize(_plan(p), _index(p), snap=False)
     target = out or (p / f"{name}.mp4")
-    do_render(pl, _index(p), p, target, music=music, font=font, log=_log)
+    style = clean_style(d.get("style"), font or d.get("font") or "Arial")  # the look saved in the web editor
+    if font:
+        style["font"] = font
+    do_render(pl, _index(p), p, target, music=music, font=style["font"], log=_log, style=style, targets=d.get("targets"))
     console.print(f"[green]Done:[/green] {target}  ({pl.duration():.1f}s)")
     console.print(f"  cover: {target.with_name(target.stem + '_cover.jpg')}")
     console.print(f"  post text: {target.with_name(target.stem + '_post.txt')}")
@@ -171,22 +183,23 @@ def revise(
     instruction: str = typer.Argument(..., help='What to change, e.g. "תקצר את הפתיחה"'),
     no_render: bool = typer.Option(False, "--no-render", help="Only update the plan"),
     music: Optional[Path] = typer.Option(None, "--music", "-m", exists=True),
-    font: str = typer.Option("Arial"),
+    font: Optional[str] = typer.Option(None),
 ):
     """Change the edit in plain words, then re-render."""
     from .director import revise_plan
 
     p = _proj(name)
     d = _load(p)
-    current = EditPlan.load(p / "plan.json")
+    current = _plan(p)
     console.print("Claude is revising the edit…")
     from . import profile as style_profile
     from .project import Project
 
     proj = Project(name)
     history = proj.chat()
+    index = _index(p)
     proj.add_chat("user", instruction)
-    rev = _api_guard(revise_plan, _index(p), d["brief"], current, instruction, d.get("target_len"),
+    rev = _api_guard(revise_plan, index, d["brief"], current, instruction, d.get("target_len"),
                      history, style_profile.prompt_text())
     console.print(f"\n[bold]Claude:[/bold] {rev.reply}")
     if not rev.changed:
@@ -238,7 +251,22 @@ def web(
 @app.command()
 def show(name: str):
     """Print the current edit plan."""
-    _print_plan(EditPlan.load(_proj(name) / "plan.json"))
+    _print_plan(_plan(_proj(name)))
+
+
+@app.command()
+def export(name: str):
+    """Bundle the edit for another editor: timeline XML (Premiere/DaVinci), finished shots (CapCut), subtitles."""
+    from .captions import clean_style
+    from .director import sanitize
+    from .export import export_bundle
+
+    p = _proj(name)
+    d = _load(p)
+    pl = sanitize(_plan(p), _index(p), snap=False)
+    out = export_bundle(pl, _index(p), p, p / f"{name}_export.zip", name, _log,
+                        clean_style(d.get("style"), d.get("font") or "Arial"), d.get("targets"))
+    console.print(f"[green]Export ready:[/green] {out}")
 
 
 @app.command()
@@ -250,7 +278,7 @@ def make(
     length: Optional[float] = typer.Option(None, "--length", "-l"),
     lang: str = typer.Option("he", "--lang"),
     music: Optional[Path] = typer.Option(None, "--music", "-m", exists=True),
-    font: str = typer.Option("Arial"),
+    font: Optional[str] = typer.Option(None),
     whisper_model: Optional[str] = typer.Option(None),
 ):
     """All in one: new + analyze + plan + render."""

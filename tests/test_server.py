@@ -1,0 +1,264 @@
+"""The local web app, through its HTTP API (no browser, no ffmpeg; Claude is replaced by fixed answers)."""
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from reelcut import director, profile
+from reelcut.plan import Revision
+from reelcut.project import LABEL_FIRST
+from reelcut.web import server
+
+from conftest import make_plan, seg
+
+API = "/api/projects/demo"
+
+
+@pytest.fixture
+def client(project):
+    server.JOBS.clear()
+    yield TestClient(server.app, base_url="http://127.0.0.1:8765")
+    server.JOBS.clear()
+
+
+def wait_job(client, timeout=10.0) -> dict:
+    end = time.time() + timeout
+    while time.time() < end:
+        job = client.get(API + "/job").json()
+        if job and job["status"] != "running":
+            return job
+        time.sleep(0.02)
+    raise AssertionError("the job did not finish")
+
+
+def busy(kind: str) -> None:
+    server.JOBS["demo"] = server.Job("demo", kind)
+
+
+# ------------------------------------------------------------------ who may talk to the app
+def test_only_this_computer(client, monkeypatch):
+    assert client.get("/api/projects").status_code == 200
+    assert client.get("/api/projects", headers={"origin": "http://localhost:8765"}).status_code == 200
+    # a page on another website making the browser call the app
+    r = client.put(API + "/settings", json={"brief": "x"}, headers={"origin": "https://evil.example"})
+    assert r.status_code == 403
+    # another name pointed at this computer (DNS rebinding)
+    assert client.get("/api/projects", headers={"host": "evil.example"}).status_code == 403
+    assert client.get("/", headers={"host": "evil.example:8765"}).status_code == 403
+    monkeypatch.setenv("REELCUT_ALLOWED_HOSTS", "studio.local")
+    assert client.get("/api/projects", headers={"host": "studio.local:8765"}).status_code == 200
+
+
+def test_unknown_and_bad_names(client):
+    assert client.get("/api/projects/nope").status_code == 404
+    assert client.get("/api/projects/a.b").status_code == 400
+    assert client.get("/files/demo/../../etc/passwd").status_code in (400, 404)
+    assert client.get("/files/demo/project.json").status_code == 200
+
+
+def test_page_scripts_carry_a_version(client):
+    html = client.get("/").text
+    assert "__V__" not in html and "timing.js?v=" in html and "app.js?v=" in html
+    assert client.get("/static/timing.js").status_code == 200
+
+
+# ------------------------------------------------------------------ project state
+def test_project_detail(client, project):
+    d = client.get(API).json()
+    assert d["render_key"] == project.render_key() and d["duration"] == pytest.approx(4.95)
+    assert d["versions"][0]["label"] == LABEL_FIRST and d["outputs"] == {} and d["review"] is True
+    assert d["clip_info"]["c1"] == {"duration": 10.0, "display_w": 1280, "display_h": 720, "has_audio": True,
+                                    "file": "talk.mp4", "hdr": False}
+    idx = client.get(API + "/index").json()
+    assert [w["word"] for w in idx["clips"]["c1"]["words"]][:2] == ["שלום", "לכולם,"]
+
+
+def test_settings_change_only_what_was_sent(client, project):
+    with project.edit_meta() as m:
+        m["target_len"] = 20
+    r = client.put(API + "/settings", json={"review": False}).json()
+    m = project.meta()
+    assert m["review"] is False and m["target_len"] == 20 and m["brief"] == "רילז קצר"
+    assert client.put(API + "/settings", json={"target_len": None}).status_code == 200
+    assert project.meta()["target_len"] is None and project.meta()["review"] is False
+
+    before = r["render_key"]
+    r = client.put(API + "/settings", json={"style": {"size": 500, "color": "nope", "max_words": 1, "font": "Heebo"}}).json()
+    assert r["style"]["size"] == 130 and r["style"]["color"] == "#FFFFFF" and r["style"]["font"] == "Heebo"
+    assert r["render_key"] != before and project.meta()["font"] == "Heebo"
+    assert client.put(API + "/settings", json={"brief": "   "}).status_code == 200
+    assert project.meta()["brief"] == "רילז קצר"                 # an empty idea is not saved
+
+
+def test_fixing_words(client, project):
+    key = project.render_key()
+    r = client.put(API + "/words", json={"clip_id": "c1", "edits": [{"start": 1.05, "word": "  לכולכם "}]}).json()
+    assert r["changed"] == 1 and r["render_key"] != key
+    line = project.index()["clips"]["c1"]["transcript"][0]
+    assert line["words"][1] == {"start": 1.05, "end": 1.5, "word": "לכולכם", "orig": "לכולם,"}
+    assert line["text"].startswith("שלום לכולכם היום")            # Claude reads the corrected line
+
+    # hiding a word, then bringing the first transcription back
+    client.put(API + "/words", json={"clip_id": "c1", "edits": [{"start": 2.1, "word": ""}]})
+    line = project.index()["clips"]["c1"]["transcript"][0]
+    assert line["words"][3]["word"] == "" and line["words"][3]["orig"] == "אה" and "אה" not in line["text"].split()
+    r = client.put(API + "/words", json={"clip_id": "c1", "edits": [{"start": 1.05, "word": "לכולם,"},
+                                                                    {"start": 2.1, "word": "אה"}]}).json()
+    assert r["changed"] == 2 and r["render_key"] == key
+    assert all("orig" not in w for w in project.index()["clips"]["c1"]["transcript"][0]["words"])
+    assert client.put(API + "/words", json={"clip_id": "zz", "edits": []}).status_code == 404
+
+
+def test_an_empty_performance_form_is_not_data(client, project):
+    assert client.put(API + "/performance", json={}).json() == {}
+    assert project.meta()["performance"] == {} and profile.perf_numbers(project.meta()) == {}
+    r = client.put(API + "/performance", json={"views": 1200, "saves": 40, "url": ""}).json()
+    assert r["views"] == 1200 and "updated" in r and "url" not in r
+    assert client.put(API + "/performance", json={"views": None}).json() == {}
+
+
+def test_csv_import(client):
+    csv = "Description,Views,Likes\nרילז,\"1,500\",90\n".encode("utf-8-sig")
+    r = client.post(API + "/performance/import", files={"file": ("posts.csv", csv, "text/csv")})
+    assert r.status_code == 200 and r.json()["rows"][0]["numbers"] == {"views": 1500, "likes": 90}
+    assert client.post(API + "/performance/import", files={"file": ("posts.xlsx", b"PK", "x")}).status_code == 400
+    assert client.post(API + "/performance/import", files={"file": ("x.csv", b"a,b\n1,2\n", "text/csv")}).status_code == 400
+
+
+# ------------------------------------------------------------------ saving edits
+def test_manual_save_keeps_the_cut_where_it_was_put(client, project):
+    pl = make_plan([seg(start=0.7, end=1.3), seg("gone", 0, 1)], [])    # 0.7 is in the middle of a word
+    r = client.put(API + "/plan", json=pl.model_dump()).json()
+    saved = project.plan()
+    assert [(s.clip_id, s.start, s.end) for s in saved.segments] == [("c1", 0.7, 1.3)]
+    assert r["version"] is None and len(project.versions()) == 1 and r["render_key"] == project.render_key()
+    r = client.put(API + "/plan?snapshot=true", json=pl.model_dump()).json()
+    assert r["version"] == "v002" and project.version_label("v002") == "עריכה ידנית"
+
+
+def test_saving_waits_while_claude_edits(client, project):
+    body = project.plan().model_dump()
+    for kind in ("plan", "revise", "review"):
+        busy(kind)
+        assert client.put(API + "/plan", json=body).status_code == 409
+        assert client.post(API + "/restore/v001").status_code == 409
+    busy("render")                                              # a render does not replace the plan
+    assert client.put(API + "/plan", json=body).status_code == 200
+    assert client.post(API + "/restore/v001").json() == {"version": "v002"}
+    assert client.post(API + "/restore/v777").status_code == 404
+
+
+def test_a_refused_request_leaves_no_message_behind(client, project):
+    busy("render")
+    r = client.post(API + "/revise", json={"instruction": "קצר את הפתיחה"})
+    assert r.status_code == 409 and project.chat() == []
+    assert client.post(API + "/render", json={"preview": True}).status_code == 409
+    server.JOBS.clear()
+    assert client.post(API + "/revise", json={"instruction": "   "}).status_code == 400 and project.chat() == []
+
+
+# ------------------------------------------------------------------ Claude's jobs (with fixed answers)
+def test_first_edit(client, project, monkeypatch):
+    client.put(API + "/settings", json={"review": False})
+    project.save_hooks({"options": []})
+    new = make_plan(title="חדש")
+    monkeypatch.setattr(director, "make_plan", lambda *a, **k: Revision(reply="בניתי עריכה", changed=True, plan=new))
+    assert client.post(API + "/plan").json()["kind"] == "plan"
+    job = wait_job(client)
+    assert job["status"] == "done", job
+    assert project.plan().title == "חדש" and project.version_label("v002") == LABEL_FIRST
+    assert project.baseline_version().stem == "v002" and project.hooks() is None
+    assert project.chat()[-1] | {"ts": 0} == {"role": "assistant", "text": "בניתי עריכה", "version": "v002", "ts": 0}
+
+
+def test_a_question_changes_nothing(client, project, monkeypatch):
+    seen = {}
+
+    def fake(index, brief, plan, instruction, *a, **k):
+        seen["instruction"] = instruction
+        return Revision(reply="אפשר לקצר את הסוף", changed=False, plan=plan)
+
+    monkeypatch.setattr(director, "revise_plan", fake)
+    client.post(API + "/revise", json={"instruction": " מה אפשר לשפר? "})
+    assert wait_job(client)["status"] == "done"
+    assert seen["instruction"] == "מה אפשר לשפר?" and len(project.versions()) == 1
+    chat = project.chat()
+    assert [(m["role"], m["text"]) for m in chat] == [("user", "מה אפשר לשפר?"), ("assistant", "אפשר לקצר את הסוף")]
+    assert chat[1]["changed"] is False and chat[1]["version"] is None
+
+
+def test_a_change_becomes_a_version(client, project, monkeypatch):
+    new = make_plan(title="קצר יותר")
+    monkeypatch.setattr(director, "revise_plan", lambda *a, **k: Revision(reply="קיצרתי", changed=True, plan=new))
+    client.post(API + "/revise", json={"instruction": "קצר"})
+    assert wait_job(client)["status"] == "done"
+    assert project.plan().title == "קצר יותר" and project.version_label("v002") == "קצר"
+    assert project.chat()[-1]["version"] == "v002"
+
+
+def test_claude_failing_is_reported_in_the_chat(client, project, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("התשובה נקטעה")
+
+    monkeypatch.setattr(director, "revise_plan", boom)
+    client.post(API + "/revise", json={"instruction": "קצר"})
+    job = wait_job(client)
+    assert job["status"] == "error" and "התשובה נקטעה" in job["error"]
+    chat = project.chat()
+    assert chat[0]["role"] == "user" and chat[1].get("error") is True and len(project.versions()) == 1
+
+
+def test_choosing_an_opening(client, project):
+    assert client.post(API + "/hooks/apply", json={"option": 0}).status_code == 404   # nothing was offered
+    option = {"title": "שאלה", "why": "סקרנות", "segments": [seg("c2", 0, 1, role="hook", keep_audio=False)],
+              "overlay": None}
+    project.save_hooks({"ts": 1, "reply": "הנה", "options": [option]})
+    assert client.post(API + "/hooks/apply", json={"option": 3}).status_code == 404
+    assert client.post(API + "/hooks/apply", json={"option": 0}).json() == {"version": "v002"}
+    assert project.plan().segments[0].clip_id == "c2" and project.version_label("v002") == "פתיחה: שאלה"
+    assert project.hooks()["applied"] == 0
+
+
+def test_learning_is_skipped_when_nothing_changed(client, project, monkeypatch):
+    calls = []
+    monkeypatch.setattr(profile, "up_to_date", lambda p: True)
+    monkeypatch.setattr(profile, "learn", lambda *a, **k: calls.append(1))
+    client.post(API + "/learn")
+    job = wait_job(client)
+    assert job["status"] == "done" and calls == [] and "כבר למדתי" in job["logs"][-1]
+
+
+# ------------------------------------------------------------------ item to follow
+def test_marking_an_item(client, project):
+    key = project.render_key()
+    r = client.put(API + "/targets/c1", json={"t": 99, "x": 0.9, "y": -1, "w": 0.5, "h": 0.2}).json()
+    assert r["target"] == {"t": 9.95, "x": 0.9, "y": 0.0, "w": 0.1, "h": 0.2}     # kept inside the clip and the frame
+    assert r["render_key"] == key                               # no shot follows it yet
+    pl = project.plan()
+    pl.segments[0].reframe = "track"
+    r2 = client.put(API + "/plan", json=pl.model_dump()).json()
+    assert r2["render_key"] != key
+    assert client.delete(API + "/targets/c1").json()["render_key"] != r2["render_key"]
+    assert client.get(API).json()["targets"] == {}
+    assert client.put(API + "/targets/zz", json={"t": 0, "x": 0, "y": 0, "w": 0.1, "h": 0.1}).status_code == 404
+    assert client.get(API + "/track/c1?start=0&end=1").status_code == 404   # nothing marked
+
+
+# ------------------------------------------------------------------ brand kit and profile
+def test_brand_kit_starts_new_projects(client, home, tmp_path, monkeypatch):
+    r = client.put("/api/profile/brand", json={"style": {"font": "Heebo", "size": 96, "box": True}}).json()
+    assert r["brand"]["font"] == "Heebo" and r["brand"]["size"] == 96 and r["brand"]["highlight"] == "#FFE500"
+    from reelcut import media
+    from reelcut.project import Project
+
+    monkeypatch.setattr(media, "probe", lambda path: media.ProbeInfo(
+        duration=3.0, width=1920, height=1080, rotation=0, fps=30.0, has_audio=True, transfer="arib-std-b67"))
+    p = Project.create("second", [tmp_path / "a.mov"], "רעיון")
+    assert p.style()["font"] == "Heebo" and p.style()["box"] is True and p.meta()["font"] == "Heebo"
+    assert client.get("/api/projects/second").json()["clip_info"]["c1"]["hdr"] is True
+    assert client.put("/api/profile/brand", json={"style": None}).json()["brand"] is None
+
+    client.put("/api/profile", json={"enabled": True, "summary": "", "rules": [
+        {"text": "שוט ראשון קצר", "category": "hook", "confidence": 3, "source": "user"},
+        {"text": "  ", "category": "other", "confidence": 1, "source": "user"}]})
+    assert [r["text"] for r in client.get("/api/profile").json()["rules"]] == ["שוט ראשון קצר"]

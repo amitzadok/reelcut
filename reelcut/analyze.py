@@ -70,6 +70,59 @@ def _contact_sheets(frames: List[dict], clip_id: str, out_dir: Path) -> List[str
     return sheets
 
 
+def preview_sheets(video: Path, plan, out_dir: Path, max_frames: int = 48) -> List[str]:
+    """Contact sheets of a RENDERED preview, for Claude's review of its own edit.
+
+    Frames are taken at the start and middle of every shot and in the middle of every on-screen
+    text, and labelled '<output seconds>s #<shot number>'."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("*.jpg"):
+        old.unlink()
+    tl = plan.timeline()
+    total = plan.duration()
+    marks = []
+    for i, (start, dur) in enumerate(tl, 1):
+        marks.append((start + min(0.15, dur / 2), i))
+        if dur > 1.2:
+            marks.append((start + dur / 2, i))
+        if dur > 3.5:
+            marks.append((start + dur - 0.3, i))
+    for o in plan.overlays:
+        t = (o.start + min(o.end, total)) / 2
+        marks.append((t, max([i for i, (start, _d) in enumerate(tl, 1) if start <= t], default=1)))
+    marks.sort()
+    picked: List[tuple] = []
+    for t, shot in marks:
+        t = min(max(0.0, t), max(0.0, total - 0.08))
+        if not picked or t - picked[-1][0] >= 0.25:
+            picked.append((t, shot))
+    if len(picked) > max_frames:
+        stride = len(picked) / max_frames
+        picked = [picked[int(k * stride)] for k in range(max_frames)]
+
+    cols, rows = 6, 2
+    imgs = []
+    for n, (t, shot) in enumerate(picked):
+        fp = out_dir / f"f_{n:03d}.jpg"
+        media.extract_frame(video, t, fp, 456)
+        img = cv2.imread(str(fp))
+        fp.unlink(missing_ok=True)
+        if img is not None:
+            imgs.append(_label(img, f"{t:.1f}s #{shot}"))
+    sheets = []
+    for n in range(0, len(imgs), cols * rows):
+        chunk = imgs[n : n + cols * rows]
+        h, w = max(i.shape[0] for i in chunk), max(i.shape[1] for i in chunk)
+        chunk = [cv2.copyMakeBorder(i, 0, h - i.shape[0], 0, w - i.shape[1], cv2.BORDER_CONSTANT) for i in chunk]
+        n_rows = math.ceil(len(chunk) / cols)
+        chunk += [np.zeros_like(chunk[0])] * (n_rows * cols - len(chunk))
+        sheet = np.vstack([np.hstack(chunk[r * cols : (r + 1) * cols]) for r in range(n_rows)])
+        path = out_dir / f"review_{n // (cols * rows) + 1:02d}.jpg"
+        cv2.imwrite(str(path), sheet, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        sheets.append(str(path))
+    return sheets
+
+
 def analyze_project(
     proj: Path,
     clips: Dict[str, dict],
@@ -119,7 +172,9 @@ def analyze_project(
             "sheets": sheets,
         }
 
-    (proj / "index.json").write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp = proj / "index.json.tmp"
+    tmp.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(proj / "index.json")
     return index
 
 

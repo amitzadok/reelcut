@@ -3,12 +3,51 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from .plan import EditPlan
 
 W, H = 1080, 1920
 PUNCT = re.compile(r"[.,!?;:…]$")
+HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+# What the creator can change about the subtitles. Stored per project, and as a "brand kit" default.
+DEFAULT_STYLE = {
+    "font": "",            # "" = the project's font
+    "size": 84,            # 48-130
+    "color": "#FFFFFF",
+    "highlight": "#FFE500",  # the word being spoken; also the CTA text box
+    "position": "bottom",  # bottom | center | top
+    "box": False,          # dark box behind the words instead of an outline
+    "max_words": 3,        # words on screen at once (1-6)
+}
+
+
+def clean_style(style: Optional[dict], font: str = "Arial") -> dict:
+    """Defaults + validation, so a bad value can never break the render."""
+    s = {**DEFAULT_STYLE, **{k: v for k, v in (style or {}).items() if k in DEFAULT_STYLE}}
+    s["font"] = str(s["font"] or font or "Arial").replace(",", " ").strip() or "Arial"
+    try:
+        s["size"] = int(min(130, max(48, float(s["size"]))))
+    except (TypeError, ValueError):
+        s["size"] = DEFAULT_STYLE["size"]
+    for k in ("color", "highlight"):
+        if not isinstance(s[k], str) or not HEX.match(s[k]):
+            s[k] = DEFAULT_STYLE[k]
+    if s["position"] not in ("bottom", "center", "top"):
+        s["position"] = "bottom"
+    s["box"] = bool(s["box"])
+    try:
+        s["max_words"] = int(min(6, max(1, int(s["max_words"]))))
+    except (TypeError, ValueError):
+        s["max_words"] = 3
+    return s
+
+
+def _ass_color(hex_rgb: str, alpha: str = "00") -> str:
+    """#RRGGBB -> &HAABBGGRR"""
+    r, g, b = hex_rgb[1:3], hex_rgb[3:5], hex_rgb[5:7]
+    return f"&H{alpha}{b}{g}{r}".upper()
 
 
 def _ts(t: float) -> str:
@@ -24,8 +63,13 @@ def _esc(text: str) -> str:
     return text.replace("\\", "/").replace("{", "(").replace("}", ")").replace("\n", "\\N")
 
 
-def _header(font: str, accent: str) -> str:
-    # ASS colours are &HAABBGGRR
+def _header(st: dict) -> str:
+    font, accent = st["font"], _ass_color(st["highlight"])
+    align, margin = {"bottom": (2, 560), "center": (5, 0), "top": (8, 420)}[st["position"]]
+    if st["box"]:
+        cap = f"{_ass_color(st['color'])},{_ass_color(st['color'])},&H78000000,&H78000000,1,0,0,0,100,100,0,0,3,14,0"
+    else:
+        cap = f"{_ass_color(st['color'])},{_ass_color(st['color'])},&H00000000,&H64000000,1,0,0,0,100,100,0,0,1,6,2"
     return f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -35,7 +79,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Caption,{font},84,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,1,0,0,0,100,100,0,0,1,6,2,2,90,90,560,1
+Style: Caption,{font},{st['size']},{cap},{align},90,90,{margin},1
 Style: Hook,{font},86,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,3,18,0,8,90,90,330,1
 Style: Label,{font},64,&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,1,0,0,0,100,100,0,0,1,5,2,8,90,90,330,1
 Style: CTA,{font},70,&H00000000,&H00000000,{accent},{accent},1,0,0,0,100,100,0,0,3,18,0,2,90,90,780,1
@@ -49,7 +93,8 @@ def output_words(plan: EditPlan, index: dict) -> List[dict]:
     """Words of the kept speech, re-timed onto the output timeline.
 
     Where two shots overlap in a transition, words are split at the middle of the overlap
-    so captions never show two shots' words at once.
+    so captions never show two shots' words at once: a word spoken across that middle is shown
+    from it (or up to it), not dropped. Words the creator blanked are skipped.
     """
     words = []
     tl = plan.timeline()
@@ -63,11 +108,13 @@ def output_words(plan: EditPlan, index: dict) -> List[dict]:
         clip = index["clips"][seg.clip_id]
         for s in clip.get("transcript", []):
             for w in s["words"]:
+                if not w["word"].strip():
+                    continue
                 if w["start"] >= seg.start - 0.02 and w["end"] <= seg.end + 0.05:
                     ws = offset + (w["start"] - seg.start) / speed
                     we = offset + (min(w["end"], seg.end) - seg.start) / speed
-                    if ws >= lo - 0.01 and ws < hi:
-                        words.append({"word": w["word"], "start": ws, "end": min(we, hi)})
+                    if ws < hi and (ws >= lo - 0.01 or we > lo + 0.08):
+                        words.append({"word": w["word"], "start": max(ws, lo), "end": min(we, hi)})
     return words
 
 
@@ -84,23 +131,46 @@ def _chunks(words: List[dict], max_words: int = 3, max_gap: float = 0.6) -> List
     return chunks
 
 
-def build_ass(plan: EditPlan, index: dict, path: Path, font: str = "Arial", highlight: str = "&H0000E5FF") -> None:
-    """highlight: ASS colour (&H00BBGGRR) of the word being spoken. Default: warm yellow."""
-    lines = [_header(font, highlight)]
+def caption_lines(plan: EditPlan, index: dict, max_words: int = 3) -> List[dict]:
+    """Subtitle lines [{start, end, words}] that never overlap in time.
+
+    A line lingers 0.15s after its last word, but never past the start of the next line:
+    two lines on screen at once make libass stack them, and the subtitle jumps.
+    """
+    chunks = _chunks(output_words(plan, index), max_words)
+    lines = []
+    for n, chunk in enumerate(chunks):
+        end = chunk[-1]["end"] + 0.15
+        if n + 1 < len(chunks):
+            end = min(end, chunks[n + 1][0]["start"])
+        end = max(end, chunk[0]["start"] + 0.05)
+        lines.append({"start": chunk[0]["start"], "end": end, "words": chunk})
+    return lines
+
+
+def build_ass(plan: EditPlan, index: dict, path: Path, font: str = "Arial", style: Optional[dict] = None) -> None:
+    st = clean_style(style, font)
+    hi, base = _ass_color(st["highlight"]), _ass_color(st["color"])
+    lines = [_header(st)]
     if plan.captions:
-        for chunk in _chunks(output_words(plan, index)):
+        for line in caption_lines(plan, index, st["max_words"]):
+            chunk = line["words"]
             for i, w in enumerate(chunk):
                 start = w["start"]
-                end = chunk[i + 1]["start"] if i + 1 < len(chunk) else w["end"] + 0.15
+                end = chunk[i + 1]["start"] if i + 1 < len(chunk) else line["end"]
+                if end <= start:
+                    continue
                 parts = [
-                    (f"{{\\c{highlight}&}}{_esc(x['word'])}{{\\c&H00FFFFFF&}}" if j == i else _esc(x["word"]))
+                    (f"{{\\c{hi}&}}{_esc(x['word'])}{{\\c{base}&}}" if j == i else _esc(x["word"]))
                     for j, x in enumerate(chunk)
                 ]
                 lines.append(f"Dialogue: 0,{_ts(start)},{_ts(end)},Caption,,0,0,0,,{' '.join(parts)}")
     style_for = {"hook": "Hook", "label": "Label", "cta": "CTA"}
     anchor = {"top": (8, 330), "center": (5, 960), "bottom": (2, 1140)}
     for o in plan.overlays:
-        style = style_for[o.style]
+        if not o.text.strip():
+            continue
+        name = style_for[o.style]
         an, y = anchor[o.position]
         anim = getattr(o, "animation", "fade")
         if anim == "pop":
@@ -111,5 +181,23 @@ def build_ass(plan: EditPlan, index: dict, path: Path, font: str = "Arial", high
             tags = f"\\an{an}\\pos({W // 2},{y})"
         else:
             tags = f"\\an{an}\\pos({W // 2},{y})\\fad(150,150)"
-        lines.append(f"Dialogue: 1,{_ts(o.start)},{_ts(o.end)},{style},,0,0,0,,{{{tags}}}{_esc(o.text)}")
+        lines.append(f"Dialogue: 1,{_ts(o.start)},{_ts(o.end)},{name},,0,0,0,,{{{tags}}}{_esc(o.text)}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _srt_ts(t: float) -> str:
+    ms = int(round(max(0.0, t) * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def build_srt(plan: EditPlan, index: dict, path: Path, max_words: int = 5) -> int:
+    """Plain .srt of the speech, for editing apps and for Instagram's own captions. Returns the line count."""
+    out = []
+    lines = caption_lines(plan, index, max_words)
+    for n, line in enumerate(lines, 1):
+        out.append(f"{n}\n{_srt_ts(line['start'])} --> {_srt_ts(line['end'])}\n{' '.join(w['word'] for w in line['words'])}\n")
+    path.write_text("\n".join(out), encoding="utf-8")
+    return len(lines)

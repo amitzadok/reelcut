@@ -4,12 +4,12 @@ from __future__ import annotations
 import base64
 import json
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 import anthropic
 
 from .analyze import index_as_text
-from .plan import EditPlan, Revision
+from .plan import EditPlan, HookOption, HookOptions, Revision, TextOverlay
 
 MODEL = "claude-opus-5-5"
 MAX_IMAGES = 90  # API allows up to 100 images per request
@@ -23,7 +23,8 @@ Your job: write an edit plan that turns this footage into the best possible Reel
 
 Editing principles:
 - Format is vertical 9:16. Horizontal shots will be cropped; pick `reframe` so the subject stays in frame
-  ("auto" follows faces; use left/right/center when you can see where the subject is).
+  ("auto" follows faces; use left/right/center when you can see where the subject is; "track" is set by the
+  creator in the editor to follow an item they marked: keep it on shots that have it, never add it yourself).
 - The first 1-2 seconds decide everything: open on the strongest, most intriguing moment (the hook),
   not on a slow setup. A short hook overlay text often helps.
 - Serve the brief. Every segment must earn its place; drop anything off-theme.
@@ -102,35 +103,45 @@ def _system(profile_text: str) -> List[dict]:
     return blocks
 
 
-def _call(content: List[dict], profile_text: str = "") -> Revision:
+def _call(content: List[dict], profile_text: str = "", fmt=Revision, effort: str = "high",
+          progress: Optional[Callable[[str], None]] = None):
+    """One request, streamed: a long plan plus the model's thinking can run for minutes and
+    well past what a non-streaming request allows, so we stream and collect the final message."""
     client = _client()
-    resp = client.beta.messages.parse(
+    with client.beta.messages.stream(
         model=MODEL,
-        max_tokens=16000,
+        max_tokens=64000,
         system=_system(profile_text),
-        output_config={"effort": "high"},
-        output_format=Revision,
+        output_config={"effort": effort},
+        output_format=fmt,
         betas=["server-side-fallback-2026-07-01"],
         fallbacks="default",
         messages=[{"role": "user", "content": content}],
-    )
+    ) as stream:
+        writing = False
+        for event in stream:
+            if progress and not writing and event.type == "content_block_delta" and event.delta.type == "text_delta":
+                writing = True
+                progress("writing")
+        resp = stream.get_final_message()
     if resp.stop_reason == "refusal":
         raise RuntimeError("Claude declined this request.")
     if resp.stop_reason == "max_tokens":
-        raise RuntimeError("The plan was cut off (max_tokens). Try a shorter target length.")
+        raise RuntimeError("The answer was cut off (max_tokens). Try a shorter target length.")
     if resp.parsed_output is None:
-        raise RuntimeError("Claude did not return a valid edit plan.")
+        raise RuntimeError("Claude did not return a valid answer.")
     return resp.parsed_output
 
 
-def make_plan(index: dict, brief: str, target_len: Optional[float] = None, profile_text: str = "") -> Revision:
+def make_plan(index: dict, brief: str, target_len: Optional[float] = None, profile_text: str = "",
+              progress: Optional[Callable[[str], None]] = None) -> Revision:
     content = _footage_blocks(index) + [
         {"type": "text", "text": _brief_text(brief, target_len)},
         {"type": "text", "text": (
             "Write the edit plan. In `reply`, briefly tell the creator what story you built, "
             "and mention anything important (weak or missing footage).")},
     ]
-    rev = _call(content, profile_text)
+    rev = _call(content, profile_text, progress=progress)
     rev.changed = True
     rev.plan = sanitize(rev.plan, index)
     return rev
@@ -145,7 +156,8 @@ def _chat_text(chat: List[dict]) -> str:
 
 
 def revise_plan(index: dict, brief: str, plan: EditPlan, instruction: str, target_len: Optional[float] = None,
-                chat: Optional[List[dict]] = None, profile_text: str = "") -> Revision:
+                chat: Optional[List[dict]] = None, profile_text: str = "",
+                progress: Optional[Callable[[str], None]] = None) -> Revision:
     content = _footage_blocks(index) + [
         {"type": "text", "text": _brief_text(brief, target_len)},
     ]
@@ -160,19 +172,127 @@ def revise_plan(index: dict, brief: str, plan: EditPlan, instruction: str, targe
             "\n\nIf it asks for changes, return the full revised plan, changing only what is needed and keeping "
             "the creator's manual edits. If it is only a question, answer it and keep the plan unchanged.")},
     ]
-    rev = _call(content, profile_text)
-    rev.plan = sanitize(rev.plan, index) if rev.changed else plan
+    rev = _call(content, profile_text, progress=progress)
+    # cuts the creator placed by hand stay where they are; only cuts Claude moved are snapped to words
+    rev.plan = sanitize(rev.plan, index, keep=plan) if rev.changed else plan
     return rev
+
+
+REVIEW_BRIEF = """# Review of the rendered preview
+
+Above are frames from the RENDERED preview of the current edit plan: exactly what a viewer sees, after the
+9:16 crop, with subtitles and on-screen texts burned in. Each frame is labelled with its output time and shot number.
+
+Check the edit like a senior editor before it goes to the creator:
+- Framing: is the subject cut off or off-centre after the crop? Fix with `reframe` (left/center/right/auto).
+- Texts: unreadable, too long, covering a face or the subtitles, or shown over the wrong shot? Move, shorten or retime them.
+- Shots: blurry, dark, or a weak opening frame? Trim or replace them using the footage index.
+- Rhythm and story: does the first second hook, does anything drag, does the ending land?
+
+Fix only real problems; do not redo an edit that works. If you change something, return the full revised plan with
+`changed` true and say in `reply` what you fixed and why, briefly. If the edit is good as it is, set `changed` false,
+return the plan unchanged, and say so in one sentence (you may add one optional suggestion)."""
+
+
+def review_plan(index: dict, brief: str, plan: EditPlan, sheets: List[str], target_len: Optional[float] = None,
+                profile_text: str = "", progress: Optional[Callable[[str], None]] = None) -> Revision:
+    """Claude looks at frames of the rendered preview and fixes what does not work on screen."""
+    content = _footage_blocks(index) + [
+        {"type": "text", "text": _brief_text(brief, target_len)},
+        {"type": "text", "text": "# Current edit plan\n\n" + json.dumps(plan.model_dump(), ensure_ascii=False, indent=1)},
+        {"type": "text", "text": "# Frames of the rendered preview"},
+    ]
+    for sheet in sheets[:10]:
+        content.append(_image_block(sheet))
+    content.append({"type": "text", "text": REVIEW_BRIEF})
+    rev = _call(content, profile_text, progress=progress)
+    rev.plan = sanitize(rev.plan, index, keep=plan) if rev.changed else plan
+    return rev
+
+
+HOOKS_BRIEF = """# Three alternative openings
+
+Propose exactly 3 clearly different openings for this reel, for the creator to choose from. Each replaces the
+current opening (the leading 'hook' shots) and nothing else; the rest of the edit stays as it is.
+- Each option: 1-2 shots taken from the footage (role "hook", together at most ~3 seconds), cut on word boundaries when
+  speech is kept, plus an optional short hook text (`overlay`, start 0, end within the opening).
+- Make them different in kind, e.g. the strongest spoken line, the most striking visual, a teaser of the payoff,
+  a question on screen. An opening may reuse a moment that also appears later in the reel (a teaser).
+- `title` and `why` in the creator's language, short."""
+
+
+def hook_options(index: dict, brief: str, plan: EditPlan, target_len: Optional[float] = None,
+                 profile_text: str = "", progress: Optional[Callable[[str], None]] = None) -> HookOptions:
+    content = _footage_blocks(index) + [
+        {"type": "text", "text": _brief_text(brief, target_len)},
+        {"type": "text", "text": "# Current edit plan\n\n" + json.dumps(plan.model_dump(), ensure_ascii=False, indent=1)},
+        {"type": "text", "text": HOOKS_BRIEF},
+    ]
+    res: HookOptions = _call(content, profile_text, fmt=HookOptions, effort="medium", progress=progress)
+    good = []
+    for opt in res.options:
+        probe = sanitize(EditPlan(title="", concept="", segments=list(opt.segments), overlays=[], captions=False,
+                                  music_mood=None, ig_caption="", hashtags=[], cover_time=0, notes=""), index)
+        if probe.segments:
+            opt.segments = probe.segments[:2]
+            for seg in opt.segments:
+                seg.role = "hook"
+            good.append(opt)
+    res.options = good[:3]
+    return res
+
+
+def lead_count(plan: EditPlan) -> int:
+    """How many shots at the start make up the opening."""
+    n = 0
+    for seg in plan.segments:
+        if seg.role != "hook":
+            break
+        n += 1
+    return max(1, min(n, len(plan.segments)))
+
+
+def apply_hook(plan: EditPlan, option: HookOption, index: dict) -> EditPlan:
+    """Swap the reel's opening for `option`, keeping everything after it in sync."""
+    new = plan.model_copy(deep=True)
+    lead = lead_count(new)
+    old_len = new.timeline()[lead][0] if lead < len(new.segments) else new.duration()
+    head = [s.model_copy(deep=True) for s in option.segments]
+    new.segments = head + new.segments[lead:]
+    new_len = new.timeline()[len(head)][0] if len(head) < len(new.segments) else new.duration()
+    shift = new_len - old_len
+    kept = []
+    for o in new.overlays:
+        if o.start < old_len - 0.05:
+            if o.style == "hook":
+                continue  # the old opening's hook text goes with it
+            o.end = min(o.end, new_len) if o.end <= old_len + 0.05 else o.end + shift
+        else:
+            o.start += shift
+            o.end += shift
+        kept.append(o)
+    if option.overlay and option.overlay.text.strip():
+        ov: TextOverlay = option.overlay.model_copy(deep=True)
+        ov.start, ov.end, ov.style = 0.0, max(0.8, min(ov.end or new_len, new_len)), "hook"
+        kept.insert(0, ov)
+    new.overlays = kept
+    new.cover_time = max(0.0, new.cover_time + shift) if new.cover_time >= old_len else new.cover_time
+    return sanitize(new, index, keep=plan)
 
 
 def _words(clip: dict) -> List[dict]:
     return [w for s in clip.get("transcript", []) for w in s["words"]]
 
 
-def sanitize(plan: EditPlan, index: dict, snap: bool = True) -> EditPlan:
+def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[EditPlan] = None) -> EditPlan:
     """Fix what can be slightly wrong: unknown clips, out-of-range values, and (snap=True, for
-    Claude's plans) cuts that fall in the middle of a word. Manual edits use snap=False."""
+    Claude's plans) cuts that fall in the middle of a word. Manual edits use snap=False.
+
+    `keep`: the plan this one was derived from. In- and out-points that already exist there are
+    left exactly as they are, so a revision never moves a cut the creator placed by hand."""
     clips = index["clips"]
+    kept_in = {(s.clip_id, round(s.start, 2)) for s in keep.segments} if keep else set()
+    kept_out = {(s.clip_id, round(s.end, 2)) for s in keep.segments} if keep else set()
     good = []
     for seg in plan.segments:
         c = clips.get(seg.clip_id)
@@ -184,16 +304,19 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True) -> EditPlan:
         seg.transition_duration = min(1.5, max(0.1, seg.transition_duration or 0.4))
         seg.volume = min(2.0, max(0.0, seg.volume if seg.volume is not None else 1.0))
         if snap and seg.keep_audio:
+            snap_in = (seg.clip_id, round(seg.start, 2)) not in kept_in
+            snap_out = (seg.clip_id, round(seg.end, 2)) not in kept_out
             for w in _words(c):
-                if w["start"] < seg.start < w["end"]:
+                if snap_in and w["start"] < seg.start < w["end"]:
                     seg.start = max(0.0, w["start"] - 0.05)
-                if w["start"] < seg.end < w["end"]:
+                if snap_out and w["start"] < seg.end < w["end"]:
                     seg.end = min(c["duration"], w["end"] + 0.08)
         good.append(seg)
     plan.segments = good
     total = plan.duration()
-    plan.overlays = [o for o in plan.overlays if o.start < total and o.end > o.start]
     for o in plan.overlays:
+        o.start = max(0.0, o.start)
         o.end = min(o.end, total)
+    plan.overlays = [o for o in plan.overlays if o.start < total and o.end > o.start]
     plan.cover_time = min(max(0.0, plan.cover_time), max(0.0, total - 0.1))
     return plan

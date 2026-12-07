@@ -35,6 +35,9 @@ def has_filter(name: str) -> bool:
     return any(line.split()[1:2] == [name] for line in out.splitlines() if line.strip())
 
 
+HDR_TRANSFERS = ("arib-std-b67", "smpte2084")  # HLG (iPhone) and PQ
+
+
 @dataclass
 class ProbeInfo:
     duration: float
@@ -43,6 +46,12 @@ class ProbeInfo:
     fps: float
     rotation: int
     has_audio: bool
+    transfer: str = ""
+
+    @property
+    def hdr(self) -> bool:
+        """HLG (iPhone, Dolby Vision 8.4) or PQ footage: needs tone mapping to look right as SDR."""
+        return self.transfer in HDR_TRANSFERS
 
     @property
     def display_size(self) -> Tuple[int, int]:
@@ -70,7 +79,8 @@ def probe(path: Path) -> ProbeInfo:
             rotation = int(sd["rotation"])
     rotation = rotation or int(v.get("tags", {}).get("rotate", 0))
     duration = float(data["format"].get("duration") or v.get("duration") or 0)
-    return ProbeInfo(duration, int(v["width"]), int(v["height"]), fps or 30.0, abs(rotation), has_audio)
+    return ProbeInfo(duration, int(v["width"]), int(v["height"]), fps or 30.0, abs(rotation), has_audio,
+                     v.get("color_transfer") or "")
 
 
 def extract_audio(src: Path, dst: Path) -> None:
@@ -83,6 +93,17 @@ def extract_frame(src: Path, t: float, dst: Path, box: int = 384) -> None:
     run([
         "ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}", "-i", str(src),
         "-frames:v", "1", "-vf", vf, "-q:v", "4", str(dst),
+    ])
+
+
+def extract_frames_every(src: Path, start: float, length: float, step: float, pattern: Path, width: int = 640) -> None:
+    """One frame every `step` seconds from `start`, written to `pattern` (e.g. dir/f_%04d.jpg).
+
+    round=up makes frame n the picture shown at exactly start + (n-1)*step; the fps filter's
+    default rounding would hand back a picture from up to half a step later."""
+    run([
+        "ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", str(src),
+        "-vf", f"fps=1/{step}:start_time=0:round=up,scale={width}:-2", "-q:v", "5", str(pattern),
     ])
 
 

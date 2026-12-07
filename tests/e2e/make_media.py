@@ -1,0 +1,47 @@
+"""Make small synthetic footage for the end-to-end test (needs ffmpeg and numpy).
+
+h.mp4      horizontal 1280x720, 10s, with sound and a red square that moves from side to side
+           (something for the item tracker to follow)
+v.mp4      vertical 720x1280, 6s, no sound
+music.wav  a 120 BPM click track, 30s (something for the beat detector to find)
+posts.csv  a spreadsheet export with performance numbers
+"""
+import subprocess
+import sys
+import wave
+from pathlib import Path
+
+import numpy as np
+
+out = Path(sys.argv[1] if len(sys.argv) > 1 else "media")
+out.mkdir(parents=True, exist_ok=True)
+
+
+def ff(*args):
+    subprocess.run(["ffmpeg", "-y", "-v", "error", *args], check=True)
+
+
+ff("-f", "lavfi", "-i", "testsrc2=s=1280x720:d=10:r=30", "-f", "lavfi", "-i", "color=c=red:s=90x90:d=10:r=30",
+   "-f", "lavfi", "-i", "sine=frequency=330:duration=10",
+   "-filter_complex", "[0]boxblur=6,eq=saturation=0.5[bg];[bg][1]overlay=x='100+900*(0.5-0.5*cos(t*0.9))':y=300[v]",
+   "-map", "[v]", "-map", "2:a", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-t", "10", str(out / "h.mp4"))
+ff("-f", "lavfi", "-i", "testsrc=s=720x1280:d=6:r=30", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-an", str(out / "v.mp4"))
+
+sr, bpm, secs = 22050, 120, 30
+t = np.arange(sr * secs) / sr
+x = 0.02 * np.sin(2 * np.pi * 110 * t)
+click = np.sin(2 * np.pi * 900 * np.arange(int(0.03 * sr)) / sr) * np.hanning(int(0.03 * sr))
+for b in np.arange(0.25, secs - 0.1, 60 / bpm):
+    i = int(b * sr)
+    x[i:i + len(click)] += 0.8 * click
+with wave.open(str(out / "music.wav"), "wb") as w:
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(sr)
+    w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
+
+(out / "posts.csv").write_text(
+    "sep=,\nPost ID,Description,Publish time,Permalink,Views,Reach,Likes,Comments,Saves,Shares,Follows,Average watch time\n"
+    '1,"בוקר בים, קפה ראשון",2026-11-02 08:00,https://www.instagram.com/reel/aaa/,"12,340",9800,512,31,220,48,17,0:00:07\n'
+    "2,רילז אחר,2026-11-05 19:30,https://www.instagram.com/reel/bbb/,3.2K,2100,80,2,10,1,,5.4\n", encoding="utf-8-sig")
+print("media in", out.resolve())

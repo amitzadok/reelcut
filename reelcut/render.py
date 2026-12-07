@@ -1,14 +1,18 @@
 """EditPlan -> Instagram-ready MP4 (1080x1920, 30fps, H.264/AAC)."""
 from __future__ import annotations
 
+import json
+import math
 import statistics
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, List, Optional, Tuple
 
 import cv2
+import numpy as np
 
 from . import media
 from .captions import build_ass
+from .track import Tracks
 from .plan import EditPlan, Segment
 
 W, H, FPS = 1080, 1920, 30
@@ -22,43 +26,133 @@ def _face_detector():
     return _face
 
 
-def _auto_focus_x(src: Path, seg: Segment, tmp: Path) -> float:
-    """Horizontal position (0..1) of the faces in this segment; 0.5 if none are found."""
-    xs = []
-    for k in range(5):
-        t = seg.start + (seg.end - seg.start) * (k + 0.5) / 5
-        fp = tmp / f"face_{k}.jpg"
+GRID = 0.4  # seconds between face samples; a fixed grid on the clip so results can be cached
+
+
+class FaceCache:
+    """Face positions per clip and time, kept in <project>/work/faces.json between renders."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.dirty = False
         try:
-            media.extract_frame(src, t, fp, box=640)
+            self.data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError):
+            self.data = {}
+
+    def get(self, cid: str, k: int):
+        return self.data.get(cid, {}).get(str(k), "missing")
+
+    def put(self, cid: str, k: int, x: Optional[float]) -> None:
+        self.data.setdefault(cid, {})[str(k)] = x
+        self.dirty = True
+
+    def save(self) -> None:
+        if self.dirty:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(self.data), encoding="utf-8")
+            self.dirty = False
+
+
+def _detect_x(img_path: Path) -> Optional[float]:
+    img = cv2.imread(str(img_path))
+    if img is None:
+        return None
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    faces = _face_detector().detectMultiScale(gray, 1.1, 5, minSize=(40, 40))
+    if not len(faces):
+        return None
+    x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+    return round(float((x + w / 2) / img.shape[1]), 4)
+
+
+def _face_samples(src: Path, cid: str, seg: Segment, tmp: Path, cache: FaceCache, step: int = 1) -> List[Tuple[float, Optional[float]]]:
+    """[(source time, face x 0..1 or None)] on the clip's sampling grid, inside the segment."""
+    k0, k1 = math.ceil(seg.start / GRID), math.floor(seg.end / GRID)
+    ks = list(range(k0, k1 + 1, step)) or [round((seg.start + seg.end) / 2 / GRID)]
+    if len(ks) > 60:
+        ks = ks[:: math.ceil(len(ks) / 60)]
+    if any(cache.get(cid, k) == "missing" for k in ks):
+        stride = (ks[1] - ks[0]) if len(ks) > 1 else 1
+        for old in tmp.glob("ft_*.jpg"):
+            old.unlink()
+        try:
+            media.extract_frames_every(src, ks[0] * GRID, (ks[-1] - ks[0]) * GRID + 0.05, stride * GRID, tmp / "ft_%04d.jpg")
         except media.FFmpegError:
-            continue
-        img = cv2.imread(str(fp))
-        if img is None:
-            continue
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        faces = _face_detector().detectMultiScale(gray, 1.1, 5, minSize=(40, 40))
-        if len(faces):
-            x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
-            xs.append((x + w / 2) / img.shape[1])
-    return statistics.median(xs) if xs else 0.5
+            pass
+        for n, k in enumerate(ks, 1):
+            fp = tmp / f"ft_{n:04d}.jpg"
+            cache.put(cid, k, _detect_x(fp) if fp.exists() else None)
+    return [(k * GRID, cache.get(cid, k)) for k in ks]
 
 
-def _crop_filter(dw: int, dh: int, seg: Segment, focus_x: float) -> str:
+def _smooth_track(samples: List[Tuple[float, Optional[float]]]) -> Optional[List[Tuple[float, float]]]:
+    """Fill the gaps, drop one-off jumps, smooth. None when no face was found at all."""
+    known = [(t, x) for t, x in samples if isinstance(x, (int, float))]
+    if not known:
+        return None
+    ts = [t for t, _ in samples]
+    xs = list(np.interp(ts, [t for t, _ in known], [x for _, x in known]))
+    if len(xs) >= 3:  # median of 3 removes a single false detection
+        xs = [xs[0]] + [sorted(xs[i - 1 : i + 2])[1] for i in range(1, len(xs) - 1)] + [xs[-1]]
+        for _ in range(2):  # then a gentle moving average, twice
+            xs = [xs[0]] + [(xs[i - 1] + xs[i] + xs[i + 1]) / 3 for i in range(1, len(xs) - 1)] + [xs[-1]]
+    return list(zip(ts, [float(x) for x in xs]))
+
+
+def _piecewise(points: List[Tuple[float, float]]) -> str:
+    """ffmpeg expression in `t`: linear between the points, held flat before and after."""
+    expr = f"{points[-1][1]:.1f}"
+    for (t0, p0), (t1, p1) in reversed(list(zip(points, points[1:]))):
+        if t1 - t0 < 1e-3:
+            continue
+        expr = f"if(lt(t,{t1:.3f}),{p0:.1f}+({p1 - p0:.1f})*(t-{t0:.3f})/{t1 - t0:.3f},{expr})"
+    return f"if(lt(t,{points[0][0]:.3f}),{points[0][1]:.1f},{expr})"
+
+
+def needs_side_crop(dw: int, dh: int) -> bool:
+    return dw / dh > W / H + 0.01
+
+
+def _crop_filter(dw: int, dh: int, seg: Segment, track: Optional[List[Tuple[float, float]]] = None) -> str:
+    """Crop to 9:16. `track` = [(seconds from the segment start, subject x 0..1)]: the face for
+    reframe 'auto', the item the creator marked for reframe 'track'."""
     target = W / H
-    if dw / dh > target + 0.01:  # wider than 9:16: crop the sides
+    if needs_side_crop(dw, dh):  # wider than 9:16: crop the sides
         cw = int(dh * target) // 2 * 2
-        if seg.reframe == "left":
-            focus_x = 0.3
-        elif seg.reframe == "right":
-            focus_x = 0.7
-        elif seg.reframe == "center":
-            focus_x = 0.5
-        x = int(min(max(focus_x * dw - cw / 2, 0), dw - cw))
-        return f"crop={cw}:{dh}:{x}:0,"
+        px = lambda fx: min(max(fx * dw - cw / 2, 0), dw - cw)  # noqa: E731
+        fixed = {"left": 0.3, "right": 0.7, "center": 0.5}.get(seg.reframe)
+        if fixed is not None or not track:
+            return f"crop={cw}:{dh}:{int(px(fixed if fixed is not None else 0.5))}:0,"
+        xs = [x for _, x in track]
+        if max(xs) - min(xs) < 0.05:  # the subject barely moves: a steady frame looks better
+            return f"crop={cw}:{dh}:{int(px(statistics.median(xs)))}:0,"
+        pts = [(max(0.0, t), px(x)) for t, x in track]
+        if len(pts) > 60:
+            pts = pts[:: math.ceil(len(pts) / 60)] + [pts[-1]]
+        return f"crop={cw}:{dh}:x='{_piecewise(pts)}':y=0,"
     if dw / dh < target - 0.01:  # taller than 9:16: crop top/bottom
         ch = int(dw / target) // 2 * 2
         return f"crop={dw}:{ch}:0:{(dh - ch) // 2},"
     return ""
+
+
+# HDR (iPhone HLG / Dolby Vision, PQ) -> SDR. Without this the colours come out flat and grey.
+TONEMAP = ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+           "zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+_transfer: dict = {}
+
+
+def clip_is_hdr(clip: dict) -> bool:
+    if "transfer" in clip:
+        return clip["transfer"] in ("arib-std-b67", "smpte2084")
+    path = clip["path"]
+    if path not in _transfer:
+        try:
+            _transfer[path] = media.probe(Path(path)).hdr
+        except media.FFmpegError:
+            _transfer[path] = False
+    return _transfer[path]
 
 
 def _atempo(speed: float) -> str:
@@ -95,16 +189,40 @@ def _zoom_filter(seg: Segment, w: int, h: int, frames: int) -> str:
     return ""
 
 
-def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool = False) -> None:
+def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool = False,
+                   faces: Optional[FaceCache] = None, cid: str = "", log: Callable[[str], None] = lambda m: None,
+                   tracks: Optional[Tracks] = None) -> None:
     src = Path(clip["path"])
-    focus = _auto_focus_x(src, seg, tmp) if seg.reframe == "auto" else 0.5
+    cid = cid or seg.clip_id
+    track = None
+    if seg.reframe in ("auto", "track") and needs_side_crop(clip["display_w"], clip["display_h"]):
+        samples = None
+        if seg.reframe == "track" and tracks is not None and tracks.has(cid):
+            try:
+                samples = tracks.samples(cid, src, seg.start, seg.end)
+            except media.FFmpegError as e:
+                log(f"item tracking failed, following faces instead: {e}")
+            if samples and not any(x is not None for _, x in samples):
+                log(f"{cid}: the marked item was not found in this shot, following faces instead")
+                samples = None
+        if samples is None:  # 'auto', or 'track' without a usable item: follow the face
+            cache = faces or FaceCache(tmp / "faces.json")
+            samples = _face_samples(src, cid, seg, tmp, cache, step=2 if preview else 1)
+        smooth = _smooth_track(samples)
+        if smooth:
+            track = [(t - seg.start, x) for t, x in smooth]
     speed = seg.speed or 1.0
     dur = (seg.end - seg.start) / speed
     w, h = (W // 2, H // 2) if preview else (W, H)
     frames = max(1, round(dur * FPS))
+    hdr = clip_is_hdr(clip)
+    if hdr and not media.has_filter("zscale"):
+        log("HDR footage, but this ffmpeg has no zscale filter: colours may look flat (install ffmpeg-full)")
+        hdr = False
     vf = (
-        _crop_filter(clip["display_w"], clip["display_h"], seg, focus)
+        _crop_filter(clip["display_w"], clip["display_h"], seg, track)
         + f"scale={w}:{h}:flags={'bilinear' if preview else 'lanczos'},setsar=1"
+        + (f",{TONEMAP}" if hdr else "")
         + f",setpts=(PTS-STARTPTS)/{speed:.4f},fps={FPS}"
         + _zoom_filter(seg, w, h, frames)
         + (f",{LOOKS[seg.look]}" if seg.look in LOOKS else "")
@@ -119,8 +237,10 @@ def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool
         cmd += ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo",
                 "-vf", vf, "-map", "0:v:0", "-map", "1:a:0"]
     cmd += ["-t", f"{dur:.3f}", "-c:v", "libx264", "-preset", "ultrafast" if preview else "veryfast",
-            "-crf", "26" if preview else "17", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(out)]
+            "-crf", "26" if preview else "17", "-pix_fmt", "yuv420p"]
+    if hdr:
+        cmd += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+    cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(out)]
     media.run(cmd)
 
 
@@ -172,8 +292,11 @@ def render(
     font: str = "Arial",
     log: Callable[[str], None] = print,
     preview: bool = False,
+    style: Optional[dict] = None,
+    targets: Optional[dict] = None,
 ) -> Path:
-    """preview=True: half resolution, fastest encoder settings, no cover/post files."""
+    """preview=True: half resolution, fastest encoder settings, no cover/post files.
+    targets: {clip id: item the creator marked for tracking}, used by shots with reframe 'track'."""
     if not media.has_filter("ass"):
         raise media.FFmpegError(
             "This ffmpeg was built without subtitle support (libass). "
@@ -188,12 +311,15 @@ def render(
     if not plan.segments:
         raise ValueError("The edit plan has no segments.")
 
+    faces = FaceCache(proj / "work" / "faces.json")
+    tracks = Tracks(proj / "work", targets)
     parts = []
     for i, seg in enumerate(plan.segments, 1):
         log(f"segment {i}/{len(plan.segments)}: {seg.clip_id} {seg.start:.2f}-{seg.end:.2f} ({seg.role})")
         p = tmp / f"seg_{i:03d}.mp4"
-        render_segment(seg, index["clips"][seg.clip_id], p, tmp, preview)
+        render_segment(seg, index["clips"][seg.clip_id], p, tmp, preview, faces, seg.clip_id, log, tracks)
         parts.append(p)
+    faces.save()
 
     if len(parts) > 1 and any(plan.transition_at(i) for i in range(len(parts) - 1)):
         log("transitions")
@@ -203,7 +329,7 @@ def render(
     # The subtitle file is passed by a plain relative name, with ffmpeg run inside `tmp`:
     # no path quoting/escaping, which differs between ffmpeg versions and platforms.
     ass = tmp / "captions.ass"
-    build_ass(plan, index, ass, font=font)
+    build_ass(plan, index, ass, font=font, style=style)
     vchain = "ass=filename=captions.ass"
     achain = ""
     if plan.fade_in:

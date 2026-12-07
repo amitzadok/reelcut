@@ -4,17 +4,28 @@ Shared by the CLI and the web app.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from . import media
-from .plan import EditPlan
+from .captions import clean_style, output_words
+from .plan import EditPlan, write_text_atomic
 
 NAME_RE = re.compile(r"^[\w\-]{1,60}$", re.UNICODE)
+
+# Version labels the code relies on (the style profile compares the creator's final cut to these).
+LABEL_FIRST = "עריכה ראשונה של Claude"
+LABEL_REVIEW = "תיקוני המבקר"
+
+_index_cache: Dict[str, Tuple[float, dict]] = {}
+_meta_lock = threading.RLock()  # the web app changes project.json from several threads
 
 
 def home() -> Path:
@@ -57,8 +68,17 @@ class Project:
             info[f"c{i}"] = {
                 "path": str(Path(c).resolve()), "duration": round(pi.duration, 3),
                 "display_w": dw, "display_h": dh, "fps": round(pi.fps, 3), "has_audio": pi.has_audio,
+                "transfer": pi.transfer,
             }
-        p.save_meta({"name": name, "brief": brief, "language": language, "target_len": target_len, "clips": info})
+        from . import profile as style_profile
+
+        meta = {"name": name, "brief": brief, "language": language, "target_len": target_len, "clips": info}
+        brand = style_profile.load().get("brand")
+        if brand:  # the creator's saved look becomes the starting point of every new project
+            meta["style"] = brand
+            if brand.get("font"):
+                meta["font"] = brand["font"]
+        p.save_meta(meta)
         return p
 
     # --- metadata ----------------------------------------------------------
@@ -66,7 +86,15 @@ class Project:
         return json.loads((self.dir / "project.json").read_text(encoding="utf-8"))
 
     def save_meta(self, data: dict) -> None:
-        (self.dir / "project.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_text_atomic(self.dir / "project.json", json.dumps(data, ensure_ascii=False, indent=2))
+
+    @contextmanager
+    def edit_meta(self):
+        """Read-change-write of project.json as one step: `with p.edit_meta() as m: m[...] = ...`"""
+        with _meta_lock:
+            m = self.meta()
+            yield m
+            self.save_meta(m)
 
     # --- index ---------------------------------------------------------------
     @property
@@ -74,7 +102,70 @@ class Project:
         return (self.dir / "index.json").exists()
 
     def index(self) -> dict:
-        return json.loads((self.dir / "index.json").read_text(encoding="utf-8"))
+        """The footage index. Cached in memory until the file changes (it can be several MB)."""
+        f = self.dir / "index.json"
+        mtime = f.stat().st_mtime
+        hit = _index_cache.get(str(f))
+        if hit and hit[0] == mtime:
+            return hit[1]
+        data = json.loads(f.read_text(encoding="utf-8"))
+        _index_cache[str(f)] = (mtime, data)
+        return data
+
+    def save_index(self, index: dict) -> None:
+        f = self.dir / "index.json"
+        write_text_atomic(f, json.dumps(index, ensure_ascii=False, indent=1))
+        _index_cache.pop(str(f), None)
+
+    # --- look & render state -------------------------------------------------
+    def style(self) -> dict:
+        """Subtitle style of this project (font included), validated."""
+        m = self.meta()
+        return clean_style(m.get("style"), m.get("font") or "Arial")
+
+    def render_key(self, plan: Optional[EditPlan] = None) -> str:
+        """Fingerprint of everything that changes the picture or sound. A render is up to date
+        exactly when the key stored with it equals the current key."""
+        plan = plan or self.plan()
+        if plan is None or not self.analyzed:
+            return ""
+        m = self.meta()
+        d = plan.model_dump()
+        segs = [{k: v for k, v in s.items() if k not in ("reason", "role")} for s in d["segments"]]
+        words = [[w["word"], round(w["start"], 2)] for w in output_words(plan, self.index())] if plan.captions else []
+        music = Path(m["music"]).name if m.get("music") and m.get("use_music", True) else None
+        tracked = {s["clip_id"] for s in segs if s["reframe"] == "track"}
+        targets = {cid: t for cid, t in (m.get("targets") or {}).items() if cid in tracked}
+        payload = {"segments": segs, "overlays": d["overlays"], "captions": d["captions"], "fade_in": d["fade_in"],
+                   "fade_out": d["fade_out"], "words": words, "style": self.style(), "music": music, "targets": targets}
+        return hashlib.sha1(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+    def mark_rendered(self, kind: str, key: str) -> None:
+        with self.edit_meta() as m:
+            m.setdefault("renders", {})[kind] = key
+
+    def baseline_version(self) -> Optional[Path]:
+        """The edit Claude proposed on its own (after its own review), before the creator touched it."""
+        vs = self.versions()
+        base = None
+        for i, v in enumerate(vs):
+            if self.version_label(v.stem) == LABEL_FIRST:
+                base = v
+                if i + 1 < len(vs) and self.version_label(vs[i + 1].stem) == LABEL_REVIEW:
+                    base = vs[i + 1]
+        return base or (vs[0] if vs else None)
+
+    # --- opening options -------------------------------------------------------
+    def hooks(self) -> Optional[dict]:
+        f = self.dir / "hooks.json"
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+
+    def save_hooks(self, data: Optional[dict]) -> None:
+        f = self.dir / "hooks.json"
+        if data is None:
+            f.unlink(missing_ok=True)
+        else:
+            write_text_atomic(f, json.dumps(data, ensure_ascii=False, indent=1))
 
     # --- plan & versions -------------------------------------------------
     @property
@@ -131,10 +222,11 @@ class Project:
         return json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
 
     def add_chat(self, role: str, text: str, **extra) -> dict:
-        msgs = self.chat()
-        msg = {"role": role, "text": text, "ts": time.time(), **extra}
-        msgs.append(msg)
-        (self.dir / "chat.json").write_text(json.dumps(msgs, ensure_ascii=False, indent=1), encoding="utf-8")
+        with _meta_lock:
+            msgs = self.chat()
+            msg = {"role": role, "text": text, "ts": time.time(), **extra}
+            msgs.append(msg)
+            write_text_atomic(self.dir / "chat.json", json.dumps(msgs, ensure_ascii=False, indent=1))
         return msg
 
     # --- outputs ---------------------------------------------------------

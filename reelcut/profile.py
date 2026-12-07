@@ -10,6 +10,7 @@ learning ("source": "user").
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import statistics
 import time
@@ -20,7 +21,7 @@ from typing import List, Literal, Optional
 import anthropic
 from pydantic import BaseModel, Field
 
-from .plan import EditPlan
+from .plan import EditPlan, write_text_atomic
 
 MODEL = "claude-opus-5-5"
 
@@ -35,13 +36,13 @@ def load() -> dict:
     p = _path()
     if p.exists():
         return json.loads(p.read_text(encoding="utf-8"))
-    return {"enabled": True, "summary": "", "rules": [], "insights": [], "learned": [], "updated": None}
+    return {"enabled": True, "summary": "", "rules": [], "insights": [], "learned": [], "updated": None, "brand": None}
 
 
 def save(profile: dict) -> None:
     p = _path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_text_atomic(p, json.dumps(profile, ensure_ascii=False, indent=2))
 
 
 def prompt_text(profile: Optional[dict] = None) -> str:
@@ -106,6 +107,10 @@ Update the rules:
 - Never contradict or drop the rules marked (the creator wrote this); you may add rules alongside them.
 - One project is thin evidence: prefer confidence 1-2 for single observations.
 
+- If the evidence says `already_learned_from_this_project` is true, this is the SAME reel seen again (a re-render
+  or new numbers), not a new observation: adjust rules to its final state, but do not raise confidence just
+  because it appears again.
+
 Performance: if reels have numbers, compare what the stronger reels share (relative to the creator's own
 average, not absolute numbers) and give at most 5 careful insights; say when the sample is too small.
 Write everything in the creator's language."""
@@ -115,23 +120,56 @@ def _client() -> anthropic.Anthropic:
     return anthropic.Anthropic()
 
 
-def learn(project, all_projects: List) -> dict:
-    """Update the profile from `project` (and performance data across `all_projects`)."""
-    profile = load()
-    versions = project.versions()
+PERF_KEYS = ("views", "reach", "likes", "comments", "saves", "shares", "follows", "avg_watch_s")
+
+
+def perf_numbers(meta: dict) -> dict:
+    """Only real numbers the creator entered (no timestamps, no empty fields)."""
+    perf = meta.get("performance") or {}
+    return {k: perf[k] for k in PERF_KEYS if isinstance(perf.get(k), (int, float)) and perf[k] > 0}
+
+
+def _signature(plan: EditPlan, numbers: dict) -> str:
+    d = plan.model_dump()
+    payload = {"segments": d["segments"], "overlays": d["overlays"], "captions": d["captions"], "numbers": numbers}
+    return hashlib.sha1(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def up_to_date(project) -> bool:
+    """True when the profile already learned from this exact edit and these exact numbers."""
     final = project.plan()
-    if final is None or not versions:
+    if final is None:
+        return False
+    sig = _signature(final, perf_numbers(project.meta()))
+    return load().get("learned_sigs", {}).get(project.name) == sig
+
+
+def learn(project, all_projects: List, force: bool = False) -> dict:
+    """Update the profile from `project` (and performance data across `all_projects`).
+
+    Learning from the same, unchanged reel twice would only inflate confidence, so it is skipped
+    unless `force` is set; a reel that changed since last time is flagged as already seen.
+    """
+    profile = load()
+    final = project.plan()
+    base = project.baseline_version()
+    if final is None or base is None:
         raise RuntimeError("Nothing to learn from yet: the project has no edit.")
-    first = EditPlan.load(versions[0])
+    first = EditPlan.load(base)
     meta = project.meta()
+    sig = _signature(final, perf_numbers(meta))
+    seen = profile.get("learned_sigs", {})
+    already = project.name in profile.get("learned", [])
+    if seen.get(project.name) == sig and not force:
+        return profile
 
     perf_rows = []
     for p in all_projects:
         m = p.meta()
-        perf = m.get("performance") or {}
+        nums = perf_numbers(m)
         pl = p.plan()
-        if pl is not None and any(v for v in perf.values()):
-            perf_rows.append({"project": p.name, "brief": m.get("brief", "")[:200], "numbers": perf, "stats": plan_stats(pl)})
+        if pl is not None and nums:
+            perf_rows.append({"project": p.name, "brief": m.get("brief", "")[:200], "numbers": nums, "stats": plan_stats(pl)})
 
     user_rules = [r for r in profile.get("rules", []) if r.get("source") == "user"]
     current = {
@@ -141,6 +179,7 @@ def learn(project, all_projects: List) -> dict:
     }
     evidence = {
         "project": project.name,
+        "already_learned_from_this_project": already,
         "brief": meta.get("brief", ""),
         "ai_first_edit": {"stats": plan_stats(first), "segments": [s.model_dump() for s in first.segments]},
         "approved_edit": {"stats": plan_stats(final), "segments": [s.model_dump() for s in final.segments]},
@@ -154,7 +193,7 @@ def learn(project, all_projects: List) -> dict:
     )
     resp = _client().beta.messages.parse(
         model=MODEL,
-        max_tokens=16000,
+        max_tokens=16000,  # a short list of rules: small output, non-streaming is fine
         system=LEARN_SYSTEM,
         output_config={"effort": "medium"},
         output_format=ProfileUpdate,
@@ -175,6 +214,7 @@ def learn(project, all_projects: List) -> dict:
         "insights": upd.insights,
         "updated": time.time(),
         "learned": sorted(set(profile.get("learned", [])) | {project.name}),
+        "learned_sigs": {**seen, project.name: sig},
     })
     save(profile)
     return profile

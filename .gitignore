@@ -4,3 +4,5 @@ __pycache__/
 projects/
 *.mp4
 *.mov
+.pytest_cache/
+node_modules/
