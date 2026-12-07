@@ -1,6 +1,7 @@
 /* reelcut timing: the same arithmetic as reelcut/plan.py and reelcut/captions.py, plus the pure
    editing helpers of the timeline (texts that follow their shots, silence removal, cutting on the
-   beat). No DOM in this file, so the tests run it in node and compare it with the Python side. */
+   beat, choosing several pieces and copying the settings of one piece to others). No DOM in this
+   file, so the tests run it in node and compare it with the Python side. */
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
@@ -231,14 +232,15 @@
   const isFiller = (w) => FILLERS.has(String(w).toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""));
 
   /* Cut dead air and filler words out of shots that keep their sound. `only` = index of one shot,
-     or null for all. Changes pl.segments; returns { removed: seconds of the reel, cuts }. */
+     a list of indices, or null for all. Changes pl.segments; returns { removed: seconds of the reel, cuts }. */
   function cleanSilences(pl, clips, only, opts) {
     const o = Object.assign({ maxGap: 0.45, pad: 0.12 }, opts);
     let removed = 0, cuts = 0;
     const out = [];
+    const mine = (i) => only == null || (Array.isArray(only) ? only.includes(i) : only === i);
     pl.segments.forEach((s, i) => {
       const c = clips[s.clip_id];
-      const words = c && s.keep_audio && (only == null || only === i) ? c.words.filter((w) => w.end > s.start + 0.02 && w.start < s.end - 0.02) : [];
+      const words = c && s.keep_audio && mine(i) ? c.words.filter((w) => w.end > s.start + 0.02 && w.start < s.end - 0.02) : [];
       if (!words.some((w) => !isFiller(w.word))) return out.push(s);  // ambient sound, or nothing to keep: leave the shot alone
       const pieces = [];
       let cur = null, prevEnd = s.start, filler = false, fillerEnd = s.start;
@@ -320,7 +322,51 @@
     return { moved, skipped };
   }
 
+  // ------------------------------------------------------------------ several pieces at once
+  /* Which pieces are selected after a click on piece i.
+     mode: "one" (a plain click: that piece alone), "toggle" (⌘: in or out of the selection), "range" (⇧: every
+     piece from the one clicked before), "add" (⌘⇧: that range added to the selection).
+     sel: the selection before: {kind: "seg", i}, {kind: "segs", is, at, from}, or anything else (nothing, a text).
+     Returns null, {kind: "seg", i}, or {kind: "segs", is (in order), at, from}: `at` is where the next ⇧-click
+     counts from, `from` the piece the selection started from (the one whose settings "the rest" can get). */
+  function pickPieces(sel, i, mode) {
+    const cur = sel && sel.kind === "seg" ? [sel.i] : sel && sel.kind === "segs" ? sel.is.slice() : [];
+    const at = sel && sel.kind === "seg" ? sel.i : sel && sel.kind === "segs" ? sel.at : null;
+    const from = sel && sel.kind === "segs" ? sel.from : at;
+    let is;
+    if (mode === "toggle") is = cur.includes(i) ? cur.filter((k) => k !== i) : cur.concat(i);
+    else if ((mode === "range" || mode === "add") && at != null) {
+      const run = [];
+      for (let k = Math.min(at, i); k <= Math.max(at, i); k++) run.push(k);
+      is = mode === "add" ? [...new Set(cur.concat(run))] : run;
+    } else is = [i];
+    is.sort((a, b) => a - b);
+    if (!is.length) return null;
+    if (is.length === 1) return { kind: "seg", i: is[0] };
+    const next = (mode === "range" || mode === "add") && at != null ? at : i;   // a range keeps where it counts from
+    return { kind: "segs", is, at: next, from: from != null && is.includes(from) ? from : is.includes(next) ? next : is[0] };
+  }
+  /* Copy the settings of piece `src` onto piece `dst`: the colour, the zoom (kind, amount, focus), the speed,
+     the framing, the transition into the next piece and the level of its sound. Never what makes the piece
+     itself: its footage, in- and out-points, role, level points or mute.
+     how: {srcWide, wide: the picture of src / dst is wider than 9:16 (only then is there a framing to copy),
+     item: an item is marked on dst's footage (else 'track' is not copied), sound: dst has sound, last: dst
+     is the last piece (it has no transition)}. Changes dst; returns the names of the fields that changed. */
+  function pasteSettings(src, dst, how) {
+    how = how || {};
+    const changed = [];
+    const put = (k, v) => { if (v !== undefined && dst[k] !== v) { dst[k] = v; changed.push(k); } };
+    put("look", src.look);
+    put("speed", src.speed);
+    if (how.srcWide && how.wide && (src.reframe !== "track" || how.item)) put("reframe", src.reframe);
+    for (const k of ["zoom", "zoom_amount", "zoom_x", "zoom_y"]) put(k, src[k]);
+    if (!how.last) { put("transition", src.transition); put("transition_duration", src.transition_duration); }
+    // a level drawn with points belongs to its own footage: neither copied from it nor pasted over it
+    if (how.sound && !(src.levels && src.levels.length) && !(dst.levels && dst.levels.length)) put("volume", src.volume);
+    return changed;
+  }
+
   return { r2, clamp, outDur, transAt, timeline, totalDur, levelAt, tidyLevels, LEVEL_GAP, outputWords, captionEvents, captionShift, textBox,
     TEXT_Y, CAPTION_MARGIN, anchors, reattach,
-    isFiller, cleanSilences, loopBeats, nearest, hurtsSpeech, snapToBeats };
+    isFiller, cleanSilences, loopBeats, nearest, hurtsSpeech, snapToBeats, pickPieces, pasteSettings };
 });

@@ -161,9 +161,12 @@ const PERF = { views: "צפיות", reach: "חשיפה", likes: "לייקים", 
 const KEYS = [
   ["רווח", "ניגון ועצירה"], ["S", "חיתוך הקטע במקום הסמן"], ["D", "שכפול הנבחר"], ["Delete", "מחיקת הנבחר"],
   ["⌘Z", "ביטול הפעולה האחרונה"], ["⇧⌘Z", "ביצוע שוב"], ["← →", "פריים אחד (עם Shift: שנייה)"], ["Esc", "ביטול הבחירה"],
+  ["⌘ + לחיצה על קטע", "הוספה לבחירה או הוצאה ממנה"], ["⇧ + לחיצה על קטע", "בחירת כל הקטעים עד אליו"],
+  ["⌘C", "העתקת ההגדרות של הקטע הנבחר"], ["⌘V", "הדבקת ההגדרות על הקטעים הנבחרים"],
   ["⌘ + גלגלת", "הגדלה והקטנה של ציר הזמן"], ["גרירת קצה של קטע", "קיצור או הארכה"], ["גרירת קטע", "שינוי הסדר"], ["Alt בזמן גרירה", "בלי הצמדה (לקצב, לסמן, ל-100%)"],
   ["לחיצה כפולה על קו הסאונד", "נקודת עוצמה חדשה"], ["לחיצה כפולה על נקודה", "מחיקת הנקודה"],
 ];
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2].map((v) => [v, `${v}×`]);
 
 // ================================================================== timing (timing.js mirrors plan.py)
 const { outDur, transAt, timeline, totalDur } = RC;
@@ -185,6 +188,7 @@ const S = {
   music: null, peaks: {}, brand: null, csv: null, trk: null, preRevise: null, styleT: null,
   tap: null, pt: null,                               // the sound lane: the last click (for double clicks) and the point being dragged
   openMsgs: new Set(), openNotes: false, src: null,  // src: the source player of the piece being trimmed (kept across redraws)
+  copied: null,                                      // the settings of a piece, copied with ⌘C: {seg, n (its number then), wide}
 };
 
 window.addEventListener("hashchange", route);
@@ -335,7 +339,7 @@ async function openProject(name) {
       killLive();
       Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false,
         view: "live", preRevise: null, draft: { chat: "", settings: null, perf: null }, music: null, peaks: {}, csv: null, trk: null,
-        openMsgs: new Set(), openNotes: false, src: null, showKeys: false });
+        openMsgs: new Set(), openNotes: false, src: null, showKeys: false, copied: null });
       api("GET", "/api/profile").then((prof) => { S.brand = prof.brand || null; }).catch(() => {});
     }
     fixSel();
@@ -391,10 +395,21 @@ const claudeBusy = () => jobIs(...CLAUDE_EDITS);
 function fixSel() {
   if (!S.plan || !S.sel) return;
   if (S.sel.kind === "seg" && S.sel.i >= S.plan.segments.length) S.sel = S.plan.segments.length ? { kind: "seg", i: S.plan.segments.length - 1 } : null;
+  if (S.sel && S.sel.kind === "segs") {  // several pieces: the ones that are still there; one left is a plain selection
+    const is = S.sel.is.filter((k) => k < S.plan.segments.length);
+    if (is.length < 2) S.sel = is.length ? { kind: "seg", i: is[0] } : null;
+    else S.sel = { ...S.sel, is, at: is.includes(S.sel.at) ? S.sel.at : is[0], from: is.includes(S.sel.from) ? S.sel.from : is[0] };
+  }
   if (S.sel && S.sel.kind === "ov" && S.sel.i >= S.plan.overlays.length) S.sel = null;
 }
-// the piece that is selected on the timeline, or null
+// the piece that is selected on the timeline, or null (also when several are)
 const selSeg = () => (S.plan && S.sel && S.sel.kind === "seg" && S.plan.segments[S.sel.i] ? S.sel.i : null);
+// every piece that is selected, in order: one, several (⌘ / ⇧ + click) or none
+function selIdx() {
+  if (!S.plan || !S.sel) return [];
+  if (S.sel.kind === "seg") return S.plan.segments[S.sel.i] ? [S.sel.i] : [];
+  return S.sel.kind === "segs" ? S.sel.is.filter((k) => k < S.plan.segments.length) : [];
+}
 // one way to change what is selected; a text opens the texts tool, since that is where it is edited
 function select(sel, tool) {
   S.sel = sel; S.allScope = false;
@@ -402,6 +417,17 @@ function select(sel, tool) {
   if (tool) S.tool = tool;
   renderTimeline(); renderStage(); renderTools();
 }
+/* A click on piece i, on the timeline or in the story: alone, or with ⌘ (in or out of the selection) and
+   ⇧ (every piece from the one clicked before). Returns false for a plain click, which the caller handles. */
+function pickSeg(e, i, tool) {
+  const many = e.metaKey || e.ctrlKey, range = e.shiftKey;
+  if (!many && !range) return false;
+  const sel = RC.pickPieces(S.sel, i, range ? (many ? "add" : "range") : "toggle");
+  select(sel && sel.kind === "seg" ? { ...sel, stay: true } : sel, tool);   // stay: the story stays in view, to pick more
+  return true;
+}
+// does the picture of piece s need its sides cut for 9:16 (render.needs_side_crop)
+function isWide(s) { const c = S.index.clips[s.clip_id]; return !!c && c.display_w / c.display_h > 9 / 16 + 0.01; }
 function openTool(tool) { S.tool = tool; renderTools(); renderTimeline(); }
 
 // ================================================================== project layout
@@ -659,13 +685,14 @@ function renderTools() {
   if (b) b.scrollTop = keepTop;
 }
 
-// ---- which pieces a tool works on: the selected one, or all of them
+// ---- which pieces a tool works on: the selected ones, or all of them
 function scopeBar() {
-  const i = selSeg();
-  if (i == null) return h("div", { class: "scope small muted" }, "חל על כל הקטעים. כדי לשנות קטע אחד, בחרו אותו בציר הזמן.");
-  return h("div", { class: "scope" }, segc([["seg", `קטע ${i + 1}`], ["all", "כל הקטעים"]], S.allScope ? "all" : "seg", (v) => { S.allScope = v === "all"; renderTools(); renderTimeline(); }));
+  const sel = selIdx();
+  if (!sel.length) return h("div", { class: "scope small muted" }, "חל על כל הקטעים. כדי לשנות קטע אחד, בחרו אותו בציר הזמן (⌘ או ⇧ בלחיצה: כמה קטעים).");
+  return h("div", { class: "scope" }, segc([["seg", sel.length === 1 ? `קטע ${sel[0] + 1}` : `${sel.length} הקטעים שנבחרו`], ["all", "כל הקטעים"]],
+    S.allScope ? "all" : "seg", (v) => { S.allScope = v === "all"; renderTools(); renderTimeline(); }));
 }
-function scopeIdx() { const i = selSeg(); return i == null || S.allScope ? S.plan.segments.map((_, k) => k) : [i]; }
+function scopeIdx() { const sel = selIdx(); return !sel.length || S.allScope ? S.plan.segments.map((_, k) => k) : sel; }
 // the value all of these pieces share, or null when they differ
 function common(idx, key) { if (!idx.length) return null; const v = S.plan.segments[idx[0]][key]; return idx.every((k) => S.plan.segments[k][key] === v) ? v : null; }
 const setSegs = (idx, key, v) => edit((p) => idx.forEach((k) => (p.segments[k][key] = v)));
@@ -809,7 +836,7 @@ const leadText = (v) => (Math.abs(v) < 0.005 ? "בדיוק עם המילה" : v 
 function captionsTool() {
   const pl = S.plan, st = S.project.style;
   const set = (patch) => { S.project.style = { ...S.project.style, ...patch }; saveStyle(); renderTools(); syncLive(); };
-  const i = selSeg(), idx = i == null ? pl.segments.map((_, k) => k) : [i];
+  const sel = selIdx(), i = sel.length === 1 ? sel[0] : null, idx = sel.length ? sel : pl.segments.map((_, k) => k);
   const groups = idx.map((k) => {
     const s = pl.segments[k];
     return [k, s.keep_audio ? S.index.clips[s.clip_id].words.filter((w) => w.start >= s.start - 0.02 && w.end <= s.end + 0.05) : []];
@@ -836,11 +863,11 @@ function captionsTool() {
             try { const prof = await api("PUT", "/api/profile/brand", { style: S.project.style }); S.brand = prof.brand; toast("נשמר. פרויקטים חדשים יתחילו מהעיצוב הזה."); renderTools(); } catch (e) { toast(e.message, true); }
           } }, "שמירה כעיצוב הקבוע שלי"),
           S.brand ? h("button", { class: "btn sm ghost", onclick: () => set({ ...S.brand }) }, "חזרה לעיצוב הקבוע") : null)),
-      h("h3", {}, i == null ? "תיקון מילים" : `תיקון מילים · קטע ${i + 1}`),
+      h("h3", {}, i != null ? `תיקון מילים · קטע ${i + 1}` : sel.length ? `תיקון מילים · ${sel.length} הקטעים שנבחרו` : "תיקון מילים"),
       groups.length ? groups.map(([k, ws]) => h("div", { class: "wgroup" },
         i == null ? h("span", { class: "small muted" }, `קטע ${k + 1}`) : null,
         h("div", { class: "wedit" }, ws.map((w) => wordInput(pl.segments[k].clip_id, w))))) :
-        h("p", { class: "muted small", style: { margin: 0 } }, i == null ? "אין דיבור בסרטון." : pl.segments[i].keep_audio ? "אין דיבור בקטע הזה." : "הסאונד של הקטע מושתק, ולכן אין לו כתוביות."),
+        h("p", { class: "muted small", style: { margin: 0 } }, sel.length > 1 ? "אין דיבור בקטעים שנבחרו." : i == null ? "אין דיבור בסרטון." : pl.segments[i].keep_audio ? "אין דיבור בקטע הזה." : "הסאונד של הקטע מושתק, ולכן אין לו כתוביות."),
       groups.length ? h("p", { class: "small muted", style: { margin: 0 } }, "מתקנים מילה שהתמלול שמע לא נכון, או מוחקים אותה כדי שלא תופיע. התיקון חל בכל מקום שבו המילה נאמרת.") : null]);
 }
 // one transcribed word, editable in place. Empty = hidden from the subtitles.
@@ -876,7 +903,7 @@ function soundTool() {
   return h("div", { class: "stack" },
     h("h3", { class: "first" }, "הסאונד המקורי"),
     scopeBar(),
-    !idx.length ? h("p", { class: "muted small", style: { margin: 0 } }, one ? "בקטע הזה אין סאונד." : "בחומר אין סאונד.") : [
+    !idx.length ? h("p", { class: "muted small", style: { margin: 0 } }, one ? "בקטע הזה אין סאונד." : selIdx().length > 1 && !S.allScope ? "בקטעים שנבחרו אין סאונד." : "בחומר אין סאונד.") : [
       sw(one ? "להשמיע את הסאונד של הקטע" : "להשמיע את הסאונד המקורי", on, (v) => setSegs(idx, "keep_audio", v)),
       on && !(one && drawn.length) ? slider("עוצמה", vol ?? pl.segments[idx[0]].volume, { min: 0, max: 2, step: 0.05, k: "segvol" },
         (v) => edit((q) => idx.forEach((k) => { q.segments[k].volume = v; q.segments[k].levels = []; }))) : null,
@@ -969,12 +996,12 @@ function zoomControls(idx) {
 
 // ---- transitions between pieces, and the fades at both ends
 function transTool() {
-  const pl = S.plan, i = selSeg(), one = i != null && !S.allScope;
+  const pl = S.plan, i = selSeg(), one = i != null && !S.allScope, some = selIdx().length > 1 && !S.allScope;
   const idx = scopeIdx().filter((k) => k < pl.segments.length - 1);
   const tr = common(idx, "transition"), td = common(idx, "transition_duration");
   return h("div", { class: "stack" },
     scopeBar(),
-    h("h3", {}, one ? (idx.length ? `המעבר מקטע ${i + 1} לקטע ${i + 2}` : "המעבר לקטע הבא") : "המעברים בין הקטעים"),
+    h("h3", {}, one ? (idx.length ? `המעבר מקטע ${i + 1} לקטע ${i + 2}` : "המעבר לקטע הבא") : some ? "המעבר שאחרי כל קטע שנבחר" : "המעברים בין הקטעים"),
     !idx.length ? h("p", { class: "muted small", style: { margin: 0 } }, one ? "זה הקטע האחרון, אין אחריו מעבר." : "יש בסרטון קטע אחד בלבד.") : [
       h("div", { class: "trs" }, Object.entries(TRANS).map(([k, [g, l]]) => h("div", { class: "tr-tile" + (tr === k ? " on" : ""), "data-tr": k, onclick: () => setSegs(idx, "transition", k) }, h("b", {}, g), l))),
       tr && tr !== "cut" ? slider("משך המעבר", td ?? 0.4, { min: 0.2, max: 1.2, step: 0.05, show: secs, k: "trdur" }, (v) => setSegs(idx, "transition_duration", v)) : null,
@@ -1176,7 +1203,7 @@ function poll() {
 function renderStage() {
   const el = $("#insp");
   if (!el || !S.plan) return;
-  const i = selSeg();
+  const i = S.sel && S.sel.stay ? null : selSeg();   // one piece picked with ⌘ / ⇧ is not opened
   keepFocus(el, () => fill(el, ...(i != null ? pieceView(i) : storyView())));
 }
 // what is said in a piece (empty when it is silent or muted)
@@ -1185,21 +1212,23 @@ function spoken(s) {
   return S.index.clips[s.clip_id].words.filter((w) => w.word && w.start >= s.start - 0.02 && w.end <= s.end + 0.05).map((w) => w.word).join(" ");
 }
 
-// The cut at a glance: every piece that made it out of the raw footage, in order.
+// The cut at a glance: every piece that made it out of the raw footage, in order. With several pieces
+// selected (⌘ / ⇧ + click, here or on the timeline), what can be set on all of them at once comes first.
 function storyView() {
-  const pl = S.plan, tl = timeline(pl);
+  const pl = S.plan, tl = timeline(pl), sel = selIdx(), on = new Set(sel);
   const raw = Object.values(S.index.clips).reduce((a, c) => a + c.duration, 0);
   return [
-    h("div", { class: "ihead" }, h("h2", {}, pl.title || "הסרטון"),
-      h("span", { class: "chip" }, `${secs(totalDur(pl))} · ${pl.segments.length} קטעים`),
-      h("span", { class: "chip", title: "כמה מחומר הגלם נכנס לסרטון" }, `מתוך ${mmss(raw)} של חומר גלם`)),
-    pl.concept ? h("p", { class: "concept", title: pl.concept }, pl.concept) : null,
-    pl.notes ? h("div", { class: "note" + (S.openNotes ? " open" : ""), title: S.openNotes ? "" : "לחיצה מציגה את ההערה במלואה", onclick: () => { S.openNotes = !S.openNotes; renderStage(); } },
-      h("strong", {}, "הערה מ-Claude: "), pl.notes) : null,
-    h("div", { class: "small muted", style: { margin: "2px 0 6px" } }, "הקטעים שנבחרו מחומר הגלם, לפי הסדר. לחיצה על קטע פותחת אותו לעריכה."),
+    sel.length > 1 ? groupView(sel) : [
+      h("div", { class: "ihead" }, h("h2", {}, pl.title || "הסרטון"),
+        h("span", { class: "chip" }, `${secs(totalDur(pl))} · ${pl.segments.length} קטעים`),
+        h("span", { class: "chip", title: "כמה מחומר הגלם נכנס לסרטון" }, `מתוך ${mmss(raw)} של חומר גלם`)),
+      pl.concept ? h("p", { class: "concept", title: pl.concept }, pl.concept) : null,
+      pl.notes ? h("div", { class: "note" + (S.openNotes ? " open" : ""), title: S.openNotes ? "" : "לחיצה מציגה את ההערה במלואה", onclick: () => { S.openNotes = !S.openNotes; renderStage(); } },
+        h("strong", {}, "הערה מ-Claude: "), pl.notes) : null,
+      h("div", { class: "small muted", style: { margin: "2px 0 6px" } }, "הקטעים שנבחרו מחומר הגלם, לפי הסדר. לחיצה על קטע פותחת אותו לעריכה.")],
     h("div", { class: "story" }, pl.segments.map((s, i) => {
       const say = spoken(s), img = frameNear(s.clip_id, (s.start + s.end) / 2);
-      return h("div", { class: "srow", "data-i": i, onclick: () => { select({ kind: "seg", i }); setPlayhead(tl[i].start + 0.01); } },
+      return h("div", { class: "srow" + (on.has(i) ? " on" : ""), "data-i": i, onclick: (e) => { if (pickSeg(e, i)) return; select({ kind: "seg", i }); setPlayhead(tl[i].start + 0.01); } },
         h("span", { class: "n" }, i + 1),
         img ? h("img", { src: img, loading: "lazy", style: { filter: LOOKS[s.look] ? LOOKS[s.look][1] : "none" } }) : h("span", { class: "noimg" }),
         h("span", { class: "role", style: { color: `var(--${s.role})` } }, ROLES[s.role]),
@@ -1207,6 +1236,62 @@ function storyView() {
         h("span", { class: "dur" }, secs(tl[i].dur)));
     })),
   ];
+}
+
+// Several pieces selected: their speed and framing, the tools that work on all of them, and the settings of
+// the piece the selection started from, for the rest.
+function groupView(idx) {
+  const pl = S.plan, tl = timeline(pl), from = S.sel.from ?? idx[0];
+  const wide = idx.filter((k) => isWide(pl.segments[k]));
+  const link = (tool, ic, label) => h("button", { "data-go": tool, title: `פתיחת הכלי ״${TOOL_TITLE[tool]}״`, onclick: () => openTool(tool) }, icon(ic, 12), label);
+  return [
+    h("div", { class: "ihead" },
+      h("button", { class: "btn icon ghost", title: "ביטול הבחירה (Esc)", onclick: () => select(null) }, icon("back")),
+      h("h2", { id: "grouptitle" }, `${idx.length} קטעים נבחרו`),
+      h("span", { class: "chip" }, secs(idx.reduce((a, k) => a + tl[k].dur, 0))),
+      h("button", { class: "btn icon ghost danger", title: "מחיקת הקטעים שנבחרו (Delete)", onclick: deleteSel }, icon("trash"))),
+    h("div", { class: "group" },
+      h("div", { class: "field", "data-f": "speed" }, "מהירות", segc(SPEEDS, common(idx, "speed"), (v) => setSegs(idx, "speed", +v))),
+      wide.length ? h("div", { class: "field", "data-f": "reframe" }, wide.length < idx.length ? "מסגור (בקטעים הרחבים מ-9:16)" : "מסגור: איזה חלק מהתמונה נשאר בפורמט האנכי",
+        segc(REFRAME, common(wide, "reframe"), (v) => setFraming(wide, v))) : null,
+      h("div", { class: "field" }, "עוד על הקטעים שנבחרו",
+        h("div", { class: "sugg" },
+          idx.some((k) => hasSound(pl.segments[k])) ? link("sound", "vol", "סאונד") : null,
+          link("look", "look", "צבע וזום"), link("trans", "trans", "מעברים"),
+          h("button", { id: "pastefrom", title: `הצבע, הזום, המהירות, המסגור, המעבר ועוצמת הסאונד של קטע ${from + 1} יחולו על שאר הקטעים שנבחרו`,
+            onclick: () => pasteOnto({ seg: clone(pl.segments[from]), n: from + 1, wide: isWide(pl.segments[from]) }, idx.filter((k) => k !== from)) },
+          icon("copy", 12), `החלת ההגדרות של קטע ${from + 1} על השאר`)))),
+    h("div", { class: "small muted", style: { margin: "2px 0 6px" } }, "⌘ או ⇧ בלחיצה על קטע מוסיפים או מוציאים קטעים מהבחירה. Esc מבטל אותה."),
+  ];
+}
+// the framing of several pieces: 'track' only where an item is marked on the footage
+function setFraming(idx, v) {
+  const t = S.project.targets || {}, ok = v === "track" ? idx.filter((k) => t[S.plan.segments[k].clip_id]) : idx;
+  if (!ok.length) return toast("קודם מסמנים את הפריט: פותחים קטע ולוחצים ״סימון פריט למעקב״");
+  setSegs(ok, "reframe", v);
+  if (ok.length < idx.length) toast(`המעקב הופעל ב-${ok.length} מתוך ${idx.length} הקטעים: רק בהם סומן פריט`);
+}
+// the settings copied from a piece (c: {seg, n, wide}) put on the pieces `idx`; one step of ⌘Z
+function pasteOnto(c, idx) {
+  if (claudeBusy()) return toast(BUSY, true);
+  const t = S.project.targets || {};
+  const how = (pl, k) => ({ srcWide: c.wide, wide: isWide(pl.segments[k]), item: !!t[pl.segments[k].clip_id], sound: hasSound(pl.segments[k]), last: k === pl.segments.length - 1 });
+  const dry = clone(S.plan), hit = idx.filter((k) => RC.pasteSettings(c.seg, dry.segments[k], how(dry, k)).length);  // no undo step when nothing changes
+  if (!hit.length) return toast(`לקטעים שנבחרו כבר יש את ההגדרות של קטע ${c.n}`);
+  edit((p) => hit.forEach((k) => RC.pasteSettings(c.seg, p.segments[k], how(p, k))));
+  toast(`ההגדרות של קטע ${c.n} הוחלו על ${hit.length === 1 ? "קטע אחד" : hit.length + " קטעים"} (⌘Z מבטל)`);
+}
+function copySel() {
+  const i = selSeg();
+  if (i == null) return toast(selIdx().length ? "כדי להעתיק הגדרות, בוחרים קטע אחד" : "בוחרים קטע, ואז ⌘C מעתיק את ההגדרות שלו");
+  S.copied = { seg: clone(S.plan.segments[i]), n: i + 1, wide: isWide(S.plan.segments[i]) };
+  toast(`ההגדרות של קטע ${i + 1} הועתקו. בוחרים קטעים אחרים ולוחצים ⌘V.`);
+}
+function pasteSel() {
+  const idx = selIdx();
+  if (!S.copied) return toast("עוד לא הועתקו הגדרות: בוחרים קטע ולוחצים ⌘C");
+  if (!idx.length) return toast("בוחרים את הקטעים שיקבלו את ההגדרות, ואז ⌘V");
+  pasteOnto(S.copied, idx);
 }
 
 // ---- item tracking: the creator marks an item on the source clip; the 9:16 crop and a zoom follow it
@@ -1393,7 +1478,7 @@ function pieceView(i) {
         h("div", { class: "grid2" },
           h("div", { class: "field" }, "מתחיל בשנייה", num("start", 0.05, 0, clip.duration)),
           h("div", { class: "field" }, "מסתיים בשנייה", num("end", 0.05, 0, clip.duration))),
-        h("div", { class: "field", "data-f": "speed" }, "מהירות", segc([0.5, 0.75, 1, 1.25, 1.5, 2].map((v) => [v, `${v}×`]), s.speed, (v) => set("speed", +v))),
+        h("div", { class: "field", "data-f": "speed" }, "מהירות", segc(SPEEDS, s.speed, (v) => set("speed", +v))),
         side ? h("div", { class: "field", "data-f": "reframe" }, "מסגור: איזה חלק מהתמונה נשאר בפורמט האנכי",
           segc(REFRAME, s.reframe, (v) => {
             if (v === "track" && !target) return toast("קודם מסמנים את הפריט: ״סימון פריט למעקב״, מתחת לסרטון");
@@ -1458,13 +1543,13 @@ function renderTimeline() {
     h("span", { class: "time", id: "tltime" }, `${tc(S.playhead)} / ${tc(total)}`),
     h("span", { class: "sep" }),
     lb("cut", "חיתוך", { id: "cmd-split", title: "חיתוך הקטע במקום הסמן (S)", onclick: splitAtPlayhead }),
-    lb("copy", "שכפול", { id: "cmd-dup", title: "שכפול הקטע או הטקסט הנבחר (D)", disabled: !S.sel, onclick: duplicateSel }),
+    lb("copy", "שכפול", { id: "cmd-dup", title: "שכפול הקטע או הטקסט הנבחר (D)", disabled: !S.sel || S.sel.kind === "segs", onclick: duplicateSel }),
     lb("trash", "מחיקה", { id: "cmd-del", title: "מחיקת הקטע או הטקסט הנבחר (Delete)", disabled: !S.sel, onclick: deleteSel }),
     h("span", { class: "sep" }),
     h("button", { class: "btn icon ghost", title: "ביטול הפעולה האחרונה (⌘Z)", disabled: !S.hist.length, onclick: undo }, icon("undo")),
     h("button", { class: "btn icon ghost", title: "ביצוע שוב (⇧⌘Z)", disabled: !S.fut.length, onclick: redo }, icon("redo")),
     h("span", { class: "sep" }),
-    lb("wand", "קיצור הפסקות", { id: "cmd-tighten", title: "מקצר שתיקות ארוכות ומוריד ״אה״ ו״אממ״: בקטע הנבחר, או בכל הסרטון כשלא נבחר קטע", onclick: tightenCmd }),
+    lb("wand", "קיצור הפסקות", { id: "cmd-tighten", title: "מקצר שתיקות ארוכות ומוריד ״אה״ ו״אממ״: בקטעים שנבחרו, או בכל הסרטון כשלא נבחר קטע", onclick: tightenCmd }),
     h("div", { class: "grow" }),
     h("button", { class: "btn icon ghost", title: "הקטנת ציר הזמן", onclick: () => zoomBy(1 / 1.3) }, icon("zout")),
     h("input", { type: "range", id: "zoomr", min: 8, max: 260, value: S.pps, style: { width: "110px" }, oninput: (e) => { S.pps = +e.target.value; drawTracks(); } }),
@@ -1518,7 +1603,7 @@ function drawTracks() {
   const pl = S.plan, tl = timeline(pl), total = totalDur(pl);
   const pps = S.pps, X = (t) => 12 + t * pps;
   const width = X(total) + 200;
-  const cur = selSeg();
+  const picked = new Set(selIdx());
 
   // ruler
   const step = [0.5, 1, 2, 5, 10, 15, 30].find((x) => x * pps >= 56) || 60;
@@ -1547,7 +1632,7 @@ function drawTracks() {
     const n = Math.max(1, Math.min(40, Math.ceil(w / tw)));
     for (let k = 0; k < n; k++) { const url = frameNear(s.clip_id, s.start + (s.end - s.start) * (k + 0.5) / n); if (url) strip.append(h("img", { src: url, style: { width: tw + "px", filter: LOOKS[s.look] ? LOOKS[s.look][1] : "none" }, draggable: "false" })); }
     const fx = [s.reframe === "track" ? "◎" : "", s.zoom !== "none" ? "⤢" : "", s.speed !== 1 ? `${s.speed}×` : ""].filter(Boolean).join(" ");
-    const c = h("div", { class: "tclip" + (cur === i ? " sel" : ""), "data-i": i,
+    const c = h("div", { class: "tclip" + (picked.has(i) ? " sel" : ""), "data-i": i,
       style: { left: X(start) + "px", width: w + "px", zIndex: i + 1 } },
       strip, h("div", { class: "bar", style: { background: `var(--${s.role})` } }),
       h("div", { class: "lbl" }, h("span", {}, i + 1), w > 60 ? h("span", {}, `${fmt(dur)}s`) : null, w > 90 && fx ? h("span", { class: "fx" }, fx) : null),
@@ -1557,10 +1642,10 @@ function drawTracks() {
     if (i < pl.segments.length - 1) {
       const td = transAt(pl, i), x = X(tl[i + 1].start + td / 2);
       const has = s.transition !== "cut";
-      vtrack.append(h("div", { class: "trb" + (has ? " has" : "") + (S.tool === "trans" && cur === i && !S.allScope ? " sel" : ""),
+      vtrack.append(h("div", { class: "trb" + (has ? " has" : "") + (S.tool === "trans" && picked.has(i) && !S.allScope ? " sel" : ""),
         style: { left: x + "px" }, title: has ? `מעבר: ${TRANS[s.transition][1]}` : "הוספת מעבר",
         onpointerdown: (e) => e.stopPropagation(),
-        onclick: () => select({ kind: "seg", i }, "trans") }, has ? TRANS[s.transition][0] : "+"));
+        onclick: (e) => pickSeg(e, i, "trans") || select({ kind: "seg", i }, "trans") }, has ? TRANS[s.transition][0] : "+"));
     }
   });
 
@@ -1591,7 +1676,7 @@ function drawTracks() {
     }
     if (has && w > 26) kids.push(h("button", { class: "spk", title: on ? "השתקת הקטע" : "החזרת הסאונד לקטע", onpointerdown: (e) => e.stopPropagation(), onclick: () => setSegs([i], "keep_audio", !s.keep_audio) }, icon(on ? "vol" : "mute", 11)));
     if (w > (has ? 70 : 84)) kids.push(h("span", { class: "pct" + (has ? "" : " lone") }, !has ? "ללא סאונד" : on ? levelLabel(s) : "מושתק"));
-    const a = h("div", { class: "aclip" + (on ? "" : " off") + (cur === i ? " sel" : ""), "data-i": i,
+    const a = h("div", { class: "aclip" + (on ? "" : " off") + (picked.has(i) ? " sel" : ""), "data-i": i,
       title: on ? "גרירה למעלה או למטה משנה את העוצמה · לחיצה כפולה מוסיפה נקודה על הקו" : null,
       style: { left: X(start) + "px", width: w + "px", height: AH + "px", zIndex: i + 1 } }, kids);
     a.addEventListener("pointerdown", (e) => levelPointer(e, i));
@@ -1683,7 +1768,7 @@ function scrubStart(e, ruler) {
 function clipPointer(e, i) {
   if (e.button !== 0) return;
   e.preventDefault();
-  if (claudeBusy()) return;
+  if (claudeBusy() || pickSeg(e, i)) return;   // ⌘ / ⇧: into or out of the selection, no drag
   const el = e.currentTarget, x0 = e.clientX;
   const mode = e.target.classList.contains("hdl") ? (e.target.classList.contains("l") ? "trimL" : "trimR") : "move";
   const seg0 = clone(S.plan.segments[i]);
@@ -1791,7 +1876,7 @@ function fadeSound(i, side) {
 function levelPointer(e, i) {
   if (e.button !== 0) return;
   e.preventDefault();
-  if (claudeBusy()) return;
+  if (claudeBusy() || pickSeg(e, i, "sound")) return;
   const s0 = S.plan.segments[i], y0 = e.clientY, v0 = s0.volume, pts0 = clone(s0.levels), H = laneH("sound"), step = levelStep(H);
   const live = hasSound(s0) && s0.keep_audio;
   const box = e.currentTarget.getBoundingClientRect(), at = s0.start + clamp((e.clientX - box.left) / box.width, 0, 1) * (s0.end - s0.start);
@@ -1940,12 +2025,17 @@ function splitAtPlayhead() {
 }
 function duplicateSel() {
   if (!S.sel) return;
+  if (S.sel.kind === "segs") return toast("שכפול עובד על קטע אחד");
   if (S.sel.kind === "seg") edit((p) => { const i = S.sel.i; p.segments.splice(i + 1, 0, clone(p.segments[i])); S.sel = { kind: "seg", i: i + 1 }; });
   else edit((p) => { const o = clone(p.overlays[S.sel.i]); const len = o.end - o.start; o.start = r2(o.end); o.end = r2(o.start + len); p.overlays.push(o); S.sel = { kind: "ov", i: p.overlays.length - 1 }; });
 }
 function deleteSel() {
   if (!S.sel) return;
-  if (S.sel.kind === "seg") {
+  if (S.sel.kind === "segs") {   // several pieces: all of them go in one step of ⌘Z
+    const idx = selIdx();
+    if (idx.length >= S.plan.segments.length) return toast("חייב להישאר לפחות קטע אחד");
+    edit((p) => { idx.slice().reverse().forEach((k) => p.segments.splice(k, 1)); S.sel = null; }, { dropOrphans: true });
+  } else if (S.sel.kind === "seg") {
     if (S.plan.segments.length <= 1) return toast("חייב להישאר לפחות קטע אחד");
     edit((p) => p.segments.splice(S.sel.i, 1), { dropOrphans: true });
   } else edit((p) => { p.overlays.splice(S.sel.i, 1); S.sel = null; });  // deselect before the redraw, or the next text looks selected
@@ -1968,12 +2058,12 @@ function insertAtPlayhead(cid, start, end) {
   });
   toast(`נוסף לסרטון, כקטע ${at + 1}`);
 }
-// dead air and "uh"s out, in the selected piece or in the whole reel. Runs here, without Claude.
+// dead air and "uh"s out, in the selected pieces or in the whole reel. Runs here, without Claude.
 function tightenCmd() {
   if (claudeBusy()) return toast(BUSY, true);
-  const only = selSeg();
+  const sel = selIdx(), only = sel.length ? sel : null;
   const probe = RC.cleanSilences(clone(S.plan), S.index.clips, only);  // dry run on a copy: no undo step when there is nothing to do
-  if (!probe.cuts) return toast(only == null ? "לא נמצאו הפסקות ארוכות או מילות מילוי" : "לא נמצאו בקטע הזה הפסקות ארוכות או מילות מילוי");
+  if (!probe.cuts) return toast(only == null ? "לא נמצאו הפסקות ארוכות או מילות מילוי" : sel.length > 1 ? "לא נמצאו בקטעים שנבחרו הפסקות ארוכות או מילות מילוי" : "לא נמצאו בקטע הזה הפסקות ארוכות או מילות מילוי");
   edit((p) => { RC.cleanSilences(p, S.index.clips, only); S.sel = null; });
   toast(`הסרטון התקצר ב-${fmt(probe.removed)} שניות (${probe.cuts === 1 ? "חיתוך אחד" : probe.cuts + " חיתוכים"}). ⌘Z מבטל.`);
 }
@@ -2001,6 +2091,9 @@ function onKey(e) {
   }
   if (mod && e.code === "KeyZ") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && e.code === "KeyY") { e.preventDefault(); redo(); return; }
+  // the settings of a piece, onto others. Text selected on the page is copied as usual.
+  if (mod && e.code === "KeyC" && !e.shiftKey && !e.altKey && selIdx().length && !String(window.getSelection() || "")) { e.preventDefault(); copySel(); return; }
+  if (mod && e.code === "KeyV" && !e.shiftKey && !e.altKey && S.copied) { e.preventDefault(); pasteSel(); return; }
   if (mod) return;
   if (e.code === "Space") { e.preventDefault(); togglePlay(); }
   else if (e.code === "KeyS") { e.preventDefault(); splitAtPlayhead(); }

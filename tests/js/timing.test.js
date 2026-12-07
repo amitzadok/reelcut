@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const RC = require(path.join(__dirname, "..", "..", "reelcut", "web", "static", "timing.js"));
 
+const clone = (o) => JSON.parse(JSON.stringify(o));
 const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-6, `${msg || ""} expected ${b}, got ${a}`);
 const seg = (clip_id, start, end, extra) => Object.assign({ clip_id, start, end, role: "beat", reframe: "auto", keep_audio: true,
   speed: 1, reason: "", transition: "cut", transition_duration: 0.4, zoom: "none", look: "none", volume: 1 }, extra);
@@ -105,6 +106,73 @@ const tests = {
     RC.cleanSilences(pl2, clips(), 1);
     assert.equal(pl2.segments[0].end, 3.7);
     assert.ok(pl2.segments.length > 2);
+    // the pieces selected together: a list of them works like one piece each
+    const pl3 = plan([seg("c1", 0.4, 3.7), seg("c1", 2.3, 6.4)]);
+    RC.cleanSilences(pl3, clips(), [1]);
+    assert.deepEqual(pl3, pl2);
+    const pl4 = plan([seg("c1", 0.4, 3.7), seg("c1", 2.3, 6.4), seg("c1", 0.4, 3.7)]);
+    const both = RC.cleanSilences(pl4, clips(), [0, 2]);
+    assert.ok(both.cuts >= 2);
+    assert.deepEqual(pl4.segments.filter((s) => s.start === 2.3 && s.end === 6.4).length, 1, "the piece in the middle stays whole");
+    assert.equal(RC.cleanSilences(plan([seg("c1", 0.4, 3.7)]), clips(), []).cuts, 0);
+  },
+
+  "picking pieces: a click, ⌘ + click and ⇧ + click"() {
+    const one = (i) => ({ kind: "seg", i });
+    assert.deepEqual(RC.pickPieces(null, 2, "one"), one(2));
+    assert.deepEqual(RC.pickPieces(one(4), 2, "one"), one(2));
+    // ⌘ adds the piece and keeps the one the selection started from
+    let sel = RC.pickPieces(one(1), 3, "toggle");
+    assert.deepEqual(sel, { kind: "segs", is: [1, 3], at: 3, from: 1 });
+    sel = RC.pickPieces(sel, 0, "toggle");
+    assert.deepEqual(sel, { kind: "segs", is: [0, 1, 3], at: 0, from: 1 });
+    // ⌘ on a selected piece takes it out; one piece left is a plain selection, none is no selection
+    assert.deepEqual(RC.pickPieces(sel, 1, "toggle"), { kind: "segs", is: [0, 3], at: 1, from: 0 });
+    assert.deepEqual(RC.pickPieces({ kind: "segs", is: [1, 3], at: 3, from: 1 }, 1, "toggle"), one(3));
+    assert.equal(RC.pickPieces(one(2), 2, "toggle"), null);
+    assert.deepEqual(RC.pickPieces(null, 2, "toggle"), one(2));
+    // ⇧: every piece from the one clicked before, either way; it replaces the selection
+    assert.deepEqual(RC.pickPieces(one(2), 5, "range"), { kind: "segs", is: [2, 3, 4, 5], at: 2, from: 2 });
+    assert.deepEqual(RC.pickPieces(one(4), 1, "range"), { kind: "segs", is: [1, 2, 3, 4], at: 4, from: 4 });
+    assert.deepEqual(RC.pickPieces({ kind: "segs", is: [0, 3], at: 3, from: 0 }, 5, "range"), { kind: "segs", is: [3, 4, 5], at: 3, from: 3 });
+    assert.deepEqual(RC.pickPieces(null, 3, "range"), one(3));
+    assert.deepEqual(RC.pickPieces({ kind: "ov", i: 0 }, 3, "range"), one(3));
+    // ⌘ + ⇧: the range is added to what is selected
+    assert.deepEqual(RC.pickPieces({ kind: "segs", is: [0, 6], at: 6, from: 0 }, 4, "add"), { kind: "segs", is: [0, 4, 5, 6], at: 6, from: 0 });
+  },
+
+  "copying the settings of one piece onto another"() {
+    const src = seg("c1", 1, 3, { look: "warm", speed: 1.5, reframe: "left", zoom: "in", zoom_amount: 1.3, zoom_x: 0.3, zoom_y: 0.6,
+      transition: "fade", transition_duration: 0.6, volume: 0.5, role: "hook", keep_audio: false, levels: [] });
+    const all = { srcWide: true, wide: true, sound: true };
+    const dst = seg("c2", 2, 4, { levels: [], zoom_amount: 1.15, zoom_x: 0.5, zoom_y: 0.5 });
+    assert.deepEqual(RC.pasteSettings(src, dst, all).sort(),
+      ["look", "reframe", "speed", "transition", "transition_duration", "volume", "zoom", "zoom_amount", "zoom_x", "zoom_y"]);
+    for (const k of ["look", "speed", "reframe", "zoom", "zoom_amount", "zoom_x", "zoom_y", "transition", "transition_duration", "volume"]) assert.equal(dst[k], src[k], k);
+    // what belongs to the piece itself stays
+    assert.deepEqual([dst.clip_id, dst.start, dst.end, dst.role, dst.keep_audio], ["c2", 2, 4, "beat", true]);
+    assert.deepEqual(RC.pasteSettings(src, dst, all), [], "nothing left to change");
+    // the last piece has no transition after it; a picture that is not wider than 9:16 has no framing
+    const last = seg("c2", 0, 2, { levels: [] });
+    RC.pasteSettings(src, last, { srcWide: true, wide: false, sound: true, last: true });
+    assert.deepEqual([last.transition, last.reframe, last.look], ["cut", "auto", "warm"]);
+    const tall = seg("c2", 0, 2, { levels: [], reframe: "right" });
+    RC.pasteSettings(seg("c1", 0, 1, { reframe: "auto" }), tall, { srcWide: false, wide: true, sound: true });
+    assert.equal(tall.reframe, "right", "no framing from a vertical picture");
+    // following an item only where an item is marked on the footage
+    const t1 = seg("c2", 0, 2), t2 = seg("c2", 0, 2);
+    RC.pasteSettings(seg("c1", 0, 1, { reframe: "track" }), t1, { srcWide: true, wide: true, item: false });
+    RC.pasteSettings(seg("c1", 0, 1, { reframe: "track" }), t2, { srcWide: true, wide: true, item: true });
+    assert.deepEqual([t1.reframe, t2.reframe], ["auto", "track"]);
+    // the volume: only between pieces with sound and without level points
+    const quiet = seg("c2", 0, 2, { levels: [] }), pts = seg("c2", 0, 2, { levels: [{ t: 0.5, v: 0.4 }, { t: 1.5, v: 1 }] });
+    RC.pasteSettings(src, quiet, { sound: false });
+    RC.pasteSettings(src, pts, { sound: true });
+    assert.deepEqual([quiet.volume, pts.volume], [1, 1]);
+    const fromPts = seg("c2", 0, 2, { levels: [] });
+    RC.pasteSettings(Object.assign(clone(src), { levels: [{ t: 1.2, v: 0.3 }, { t: 2, v: 1 }] }), fromPts, { sound: true });
+    assert.equal(fromPts.volume, 1);
+    assert.deepEqual(fromPts.levels, []);
   },
 
   "beats of a looped track"() {

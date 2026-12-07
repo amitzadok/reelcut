@@ -300,6 +300,105 @@ const NAME = 'boker-bayam';
   check('zoom slider follows a 40px drag', Math.abs(z1 - z0) > 60, `${z0} -> ${z1}`);
   await page.click('#cmd-fit');
 
+  // ---------------------------------------------------------------- several pieces at once: ⌘ / ⇧ + click, one action on all, settings copied
+  await page.keyboard.press('Escape');
+  const segsOf = () => page.evaluate(() => S.plan.segments.map((s) => ({ look: s.look, speed: s.speed, transition: s.transition, volume: s.volume, reframe: s.reframe, zoom: s.zoom, clip: s.clip_id, start: s.start, end: s.end })));
+  const undoSteps = () => page.evaluate(() => S.hist.length);
+  const plan0 = await page.evaluate(() => JSON.stringify(S.plan)), h0 = await undoSteps(), M = await clips();
+  const selCount = () => page.locator('.tclip.sel').count();
+  await tool('look');
+  check('with nothing selected, the tool says how to pick several pieces', (await page.locator('.tbody .scope').innerText()).includes('⌘ או ⇧'));
+  await page.locator('.tclip').nth(0).click();
+  await page.locator('.tclip').nth(2).click({ modifiers: ['Control'] });
+  check('⌘ + click adds a piece to the selection', (await selCount()) === 2 && (await page.locator('.srow.on').count()) === 2
+    && (await page.locator('#grouptitle').innerText()) === '2 קטעים נבחרו', `${await selCount()} selected`);
+  check('the "applies to" row counts the selected pieces', (await page.locator('.tbody .scope').innerText()).includes('2 הקטעים שנבחרו'));
+  await page.locator('.tclip').nth(0).click();
+  await page.locator('.tclip').nth(3).click({ modifiers: ['Shift'] });
+  check('⇧ + click selects every piece up to it', (await selCount()) === 4, `${await selCount()} selected`);
+  await page.locator('.srow[data-i="1"]').click({ modifiers: ['Control'] });
+  const picked = await page.evaluate(() => selIdx());
+  check('⌘ + click on a row of the story takes a piece out', JSON.stringify(picked) === '[0,2,3]', JSON.stringify(picked));
+  const before3 = await segsOf();
+  await page.click('.look[data-look="bw"]');
+  let now = await segsOf();
+  check('a look goes on every selected piece, in one step of ⌘Z', [0, 2, 3].every((k) => now[k].look === 'bw') && now[1].look === before3[1].look
+    && now.slice(4).every((x, k) => x.look === before3[k + 4].look) && (await undoSteps()) === h0 + 1, JSON.stringify(now.map((x) => x.look)));
+  await page.click('.group [data-f="speed"] button:has-text("1.5×")');
+  now = await segsOf();
+  check('the speed of all the selected pieces, from the story', [0, 2, 3].every((k) => now[k].speed === 1.5) && now[1].speed === before3[1].speed);
+  await tool('trans');
+  await page.click('.tr-tile[data-tr="fade"]');
+  now = await segsOf();
+  check('a transition after each selected piece', [0, 2, 3].every((k) => now[k].transition === 'fade') && now[1].transition === before3[1].transition
+    && (await page.locator('.trb.sel').count()) === 3, JSON.stringify(now.map((x) => x.transition)));
+  await tool('sound');
+  await page.locator('[data-k="segvol"]').evaluate((el) => { el.value = '0.5'; el.dispatchEvent(new Event('change', { bubbles: true })); });
+  now = await segsOf();
+  check('the volume of the selected pieces', [0, 2, 3].every((k) => now[k].volume === 0.5) && now[1].volume === before3[1].volume);
+  await page.click('.group [data-f="reframe"] button:has-text("שמאל")');
+  now = await segsOf();
+  check('the framing of the selected pieces', [0, 2, 3].every((k) => now[k].reframe === 'left'));
+  await page.click('.group [data-f="reframe"] button:has-text("מעקב")');
+  check('following an item needs an item marked first', (await toastText()).includes('קודם מסמנים') && (await segsOf()).every((x, k) => x.reframe === now[k].reframe));
+  await page.locator('.tclip').nth(1).click({ modifiers: ['Control'] });   // the upright piece joins: framing is only for the wide ones
+  check('the framing row says it is for the wide pieces', (await page.locator('.group [data-f="reframe"]').innerText()).includes('הרחבים'));
+  await page.click('.group [data-f="reframe"] button:has-text("ימין")');
+  now = await segsOf();
+  check('framing changes the wide pieces and leaves the upright one alone', [0, 2, 3].every((k) => now[k].reframe === 'right') && now[1].reframe === before3[1].reframe);
+  await seek((await startOf(2)) + 0.2);
+  const win2 = (await live()).window;
+  check('the live view shows the framing set on the selected pieces', win2 && Math.abs(win2.x + win2.w / 2 - 0.7) < 0.01, JSON.stringify(win2));   // 'right': centred at 70% of the width
+  await page.keyboard.press('KeyD');
+  check('duplicate works on one piece only', (await toastText()) === 'שכפול עובד על קטע אחד' && (await clips()) === M);
+  const steps = await undoSteps();
+  await page.keyboard.press('Delete');
+  check('Delete removes all the selected pieces', (await clips()) === M - 4 && (await selCount()) === 0, `${M} -> ${await clips()}`);
+  await page.keyboard.press('Control+KeyZ');
+  check('one ⌘Z brings all of them back', (await clips()) === M && (await undoSteps()) === steps);
+  // a piece of a selection dragged by its edge: the drag works on that piece alone
+  await page.locator('.tclip').nth(0).click();
+  await page.locator('.tclip').nth(2).click({ modifiers: ['Control'] });
+  const e2 = await page.locator('.tclip').nth(2).boundingBox();
+  await page.mouse.move(e2.x + e2.width - 3, e2.y + e2.height / 2);
+  await page.mouse.down(); await page.mouse.move(e2.x + e2.width - 30, e2.y + e2.height / 2, { steps: 5 }); await page.mouse.up();
+  await saved();
+  check('dragging an edge of a selected piece selects only that piece', (await selCount()) === 1 && (await page.locator('.ihead h2').innerText()) === 'קטע 3');
+  await page.keyboard.press('Control+KeyZ');
+  // ⌘C on one piece, ⌘V on others
+  await page.locator('.tclip').nth(1).click();
+  await page.keyboard.press('Control+KeyC');
+  check('⌘C copies the settings of the piece', (await toastText()).includes('ההגדרות של קטע 2 הועתקו'));
+  await page.locator('.tclip').nth(M - 1).click();
+  await page.locator('.tclip').nth(M - 2).click({ modifiers: ['Shift'] });
+  const b4 = await segsOf();
+  await page.keyboard.press('Control+KeyV');
+  now = await segsOf();
+  const src = now[1];
+  check('⌘V puts them on the selected pieces', (await toastText()).includes('ההגדרות של קטע 2 הוחלו על 2 קטעים')
+    && [M - 2, M - 1].every((k) => now[k].look === src.look && now[k].speed === src.speed && now[k].zoom === src.zoom), (await toastText()));
+  check('what is not copied: in and out points, the framing of an upright picture, the transition after the last piece',
+    [M - 2, M - 1].every((k) => now[k].start === b4[k].start && now[k].end === b4[k].end && now[k].reframe === b4[k].reframe) && now[M - 1].transition === b4[M - 1].transition);
+  await page.keyboard.press('Control+KeyZ');
+  check('one ⌘Z takes the pasted settings off', JSON.stringify(await segsOf()) === JSON.stringify(b4));
+  // the settings of the piece the selection started from, on the rest
+  await page.keyboard.press('Escape');
+  await page.locator('.srow[data-i="0"]').click({ modifiers: ['Control'] });
+  check('⌘ + click on one row keeps the story in view, with the row marked', (await page.locator('.srow.on').count()) === 1 && (await selCount()) === 1);
+  await page.locator('.srow[data-i="2"]').click({ modifiers: ['Shift'] });
+  const pf = page.locator('#pastefrom');
+  check('the selection offers the settings of the piece it started from', (await pf.innerText()).includes('החלת ההגדרות של קטע 1 על השאר'));
+  await pf.click();
+  now = await segsOf();
+  check('the settings of piece 1 go on pieces 2 and 3', [1, 2].every((k) => now[k].look === now[0].look && now[k].speed === now[0].speed)
+    && now[1].reframe === before3[1].reframe && now[2].reframe === now[0].reframe, JSON.stringify(now.slice(0, 3)));
+  await shot('04b-several-pieces');
+  await page.keyboard.press('Escape');
+  check('Esc clears the selection', (await selCount()) === 0 && (await page.locator('#grouptitle').count()) === 0);
+  while ((await undoSteps()) > h0) await page.keyboard.press('Control+KeyZ');
+  check('every change of the selection undoes back to the edit as it was', (await page.evaluate(() => JSON.stringify(S.plan))) === plan0);
+  await saved();
+
   // ---------------------------------------------------------------- fix a word of the subtitles
   await page.locator('.tclip').nth(0).click();
   await tool('captions');
