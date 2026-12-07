@@ -129,7 +129,8 @@ function slider(label, value, { min, max, step, show = pct, k }, onChange) {
 
 // ================================================================== words on the screen
 const ROLES = { hook: "פתיחה", beat: "תוכן", payoff: "שיא", cta: "קריאה לפעולה", broll: "בי-רול" };
-const REFRAME = { auto: "אוטומטי", left: "שמאל", center: "מרכז", right: "ימין", track: "מעקב אחרי פריט" };
+const REFRAME = { auto: "אוטומטי", left: "שמאל", center: "מרכז", right: "ימין", track: "מעקב אחרי פריט", fit: "כל התמונה" };
+const NO_ZOOM = "בקטע שמוצג במלואו אין זום, ולכן הזום הוסר (⌘Z מחזיר)";
 const ZOOMS = { none: "ללא", punch: "קירוב", in: "התקרבות איטית", out: "התרחקות איטית" };
 const LOOKS = {
   none: ["מקורי", "none"], warm: ["חם", "sepia(.22) saturate(1.15) hue-rotate(-6deg)"], cool: ["קר", "saturate(.9) hue-rotate(12deg) brightness(1.03)"],
@@ -428,6 +429,8 @@ function pickSeg(e, i, tool) {
 }
 // does the picture of piece s need its sides cut for 9:16 (render.needs_side_crop)
 function isWide(s) { const c = S.index.clips[s.clip_id]; return !!c && c.display_w / c.display_h > 9 / 16 + 0.01; }
+// is piece s a wide picture shown whole, over its own blurred picture (reframe 'fit'): no zoom, nothing followed
+const isWhole = (s) => s.reframe === "fit" && isWide(s);
 function openTool(tool) { S.tool = tool; renderTools(); renderTimeline(); }
 
 // ================================================================== project layout
@@ -936,8 +939,8 @@ function soundTool() {
 
 // ---- look: colour and zoom
 function lookTool() {
-  const pl = S.plan, idx = scopeIdx();
-  const look = common(idx, "look"), zoom = common(idx, "zoom");
+  const pl = S.plan, idx = scopeIdx(), zidx = idx.filter((k) => !isWhole(pl.segments[k]));   // pieces shown whole have no zoom
+  const look = common(idx, "look"), zoom = common(zidx, "zoom");
   const s0 = pl.segments[idx[0]], f = frameNear(s0.clip_id, (s0.start + s0.end) / 2);
   return h("div", { class: "stack" },
     scopeBar(),
@@ -945,9 +948,12 @@ function lookTool() {
     h("div", { class: "looks" }, Object.entries(LOOKS).map(([k, [l, css]]) => h("div", { class: "look" + (look === k ? " on" : ""), "data-look": k, onclick: () => setSegs(idx, "look", k) },
       f ? h("img", { src: f, style: { filter: css } }) : null, l))),
     h("h3", {}, "זום"),
-    segc(ZOOMS, zoom, (v) => setSegs(idx, "zoom", v)),
-    h("div", { class: "small muted" }, "קירוב: התמונה קרובה יותר לאורך כל הקטע. התקרבות והתרחקות: תנועה איטית במהלכו."),
-    zoom !== "none" ? zoomControls(idx) : null);
+    !zidx.length ? h("div", { class: "small muted", id: "nozoom" }, idx.length === 1 ? "הקטע מוצג במלואו (מסגור ״כל התמונה״), ולכן אין בו זום ואין מעקב אחרי פריט."
+      : "הקטעים מוצגים במלואם (מסגור ״כל התמונה״), ולכן אין בהם זום.") : [
+      segc(ZOOMS, zoom, (v) => setSegs(zidx, "zoom", v)),
+      h("div", { class: "small muted" }, "קירוב: התמונה קרובה יותר לאורך כל הקטע. התקרבות והתרחקות: תנועה איטית במהלכו." +
+        (zidx.length < idx.length ? " בקטעים שמוצגים במלואם אין זום." : "")),
+      zoom !== "none" ? zoomControls(zidx) : null]);
 }
 // how soft a zoom makes piece `s`: every pixel of its footage becomes `x` pixels of the video
 function zoomSharpness(s, amount = s.zoom_amount) {
@@ -1268,6 +1274,11 @@ function groupView(idx) {
 function setFraming(idx, v) {
   const t = S.project.targets || {}, ok = v === "track" ? idx.filter((k) => t[S.plan.segments[k].clip_id]) : idx;
   if (!ok.length) return toast("קודם מסמנים את הפריט: פותחים קטע ולוחצים ״סימון פריט למעקב״");
+  if (v === "fit") {   // shown whole: no zoom, in the same step
+    const zoomed = ok.some((k) => S.plan.segments[k].zoom !== "none");
+    edit((p) => ok.forEach((k) => Object.assign(p.segments[k], { reframe: "fit", zoom: "none" })));
+    return zoomed && toast("בקטעים שמוצגים במלואם אין זום, ולכן הזום הוסר (⌘Z מחזיר)");
+  }
   setSegs(ok, "reframe", v);
   if (ok.length < idx.length) toast(`המעקב הופעל ב-${ok.length} מתוך ${idx.length} הקטעים: רק בהם סומן פריט`);
 }
@@ -1357,6 +1368,7 @@ function pieceView(i) {
   const pl = S.plan, s = pl.segments[i], clip = S.index.clips[s.clip_id];
   const set = (k, v, opts) => edit((p) => (p.segments[i][k] = v), opts);
   const ratio = (9 / 16) / (clip.display_w / clip.display_h), side = ratio < 0.99;  // side: the sides get cropped
+  const whole = isWhole(s);   // the picture shown whole: nothing is cropped, zoomed or followed
   const target = (S.project.targets || {})[s.clip_id];
   const P = sourcePlayer(i), video = P.video, M = RCLive.math;
   const zoomOn = s.zoom !== "none";
@@ -1364,7 +1376,7 @@ function pieceView(i) {
   const following = tracked && (side || zoomOn);
   const trk = following ? trackFor(i) : null;
   const cropLeft = (fx) => `${clamp(fx - ratio / 2, 0, 1 - ratio) * 100}%`;
-  const crop = side ? h("div", { class: "cropbox" + (["auto", "track"].includes(s.reframe) ? " auto" : ""),
+  const crop = side && !whole ? h("div", { class: "cropbox" + (["auto", "track"].includes(s.reframe) ? " auto" : ""),
     style: { left: cropLeft({ left: 0.3, right: 0.7 }[s.reframe] ?? 0.5), width: `${ratio * 100}%` } }) : null;
   const tbox = target ? h("div", { class: "tbox", hidden: true, style: { left: `${target.x * 100}%`, top: `${target.y * 100}%`, width: `${target.w * 100}%`, height: `${target.h * 100}%` } }) : null;
   // the 9:16 window at the moment the source player shows, as parts of the picture
@@ -1468,12 +1480,12 @@ function pieceView(i) {
           h("button", { class: "btn sm", onclick: () => { video.currentTime = s.start; P.stopAt = s.end; video.play(); } }, icon("play", 12), "ניגון הקטע"),
           h("button", { class: "btn sm", title: "הקטע יתחיל במקום שבו הנגן עומד", onclick: () => set("start", Math.min(r2(video.currentTime), s.end - 0.1)) }, "התחלה כאן"),
           h("button", { class: "btn sm", title: "הקטע יסתיים במקום שבו הנגן עומד", onclick: () => set("end", Math.max(r2(video.currentTime), s.start + 0.1)) }, "סיום כאן")),
-        h("div", { class: "row" },
+        whole ? h("div", { class: "small muted", id: "wholenote" }, "הקטע מוצג במלואו, ומעליו ומתחתיו אותה תמונה מטושטשת. לכן אין בו זום ואין מעקב אחרי פריט.") : h("div", { class: "row" },
           h("button", { class: "btn sm", id: "marktarget", title: side ? "מסמנים מלבן סביב פריט (מוצר, כדור, אדם…). המסגור האנכי עוקב אחריו, וגם זום בקטע" : "מסמנים מלבן סביב פריט (מוצר, כדור, אדם…), וזום בקטע עוקב אחריו",
             onclick: startMark }, icon("target", 12), target ? "סימון מחדש" : "סימון פריט למעקב"),
           target ? h("button", { class: "btn sm ghost", title: "מעבר לפריים שבו סומן הפריט", onclick: () => { video.pause(); video.currentTime = target.t; } }, `סומן בשנייה ${fmt(target.t)}`) : null,
           target ? h("button", { class: "btn sm ghost danger", title: "הפסקת המעקב בקובץ הזה", onclick: () => clearTarget(s.clip_id) }, "ביטול המעקב") : null),
-        trackNote),
+        whole ? null : trackNote),
       h("div", { class: "stack" },
         h("div", { class: "grid2" },
           h("div", { class: "field" }, "מתחיל בשנייה", num("start", 0.05, 0, clip.duration)),
@@ -1482,6 +1494,7 @@ function pieceView(i) {
         side ? h("div", { class: "field", "data-f": "reframe" }, "מסגור: איזה חלק מהתמונה נשאר בפורמט האנכי",
           segc(REFRAME, s.reframe, (v) => {
             if (v === "track" && !target) return toast("קודם מסמנים את הפריט: ״סימון פריט למעקב״, מתחת לסרטון");
+            if (v === "fit" && zoomOn) { edit((p) => Object.assign(p.segments[i], { reframe: "fit", zoom: "none" })); return toast(NO_ZOOM); }   // one step of ⌘Z
             set("reframe", v);
           })) : null,
         h("div", { class: "field", "data-f": "role" }, "התפקיד בסיפור", segc(ROLES, s.role, (v) => set("role", v))),

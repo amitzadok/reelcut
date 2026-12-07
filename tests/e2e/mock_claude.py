@@ -40,7 +40,7 @@ LEARNED = {"summary": "קצב מהיר, פתיחה בפנים, טקסט הוק �
 reviews = 0
 
 
-def answer(system: str, texts: list) -> dict:
+def answer(system: str, texts: list, schema: str = "") -> dict:
     global reviews
     if "editing fingerprint" in system:
         return LEARNED
@@ -58,6 +58,14 @@ def answer(system: str, texts: list) -> dict:
     msg = next((t for t in texts if t.startswith("# The creator's new message")), None)
     if msg is None:
         return {"reply": "בניתי עריכה של כ-9 שניות: פתיחה בהוק מדובר, B-roll באמצע ושיא בסוף.", "changed": True, "plan": PLAN}
+    if "כל התמונה" in msg:
+        # the whole picture on the first wide shot, with a zoom that has no place there (the clean-up takes it off).
+        # Said only when Claude was told about it: in its instructions and in the plan's fields.
+        p = copy.deepcopy(current)
+        k = next(i for i, s in enumerate(p["segments"]) if s["clip_id"] == "c1")
+        p["segments"][k].update(reframe="fit", zoom="punch", zoom_amount=1.5)
+        told = '"fit"' in system and '"fit"' in schema
+        return {"reply": "הקטע מוצג עכשיו במלואו, עם רקע מטושטש." if told else "לא סופר לי על fit.", "changed": True, "plan": p}
     if "?" in msg.split("\n\n", 1)[1].split("\n")[0]:
         # longer than Claude is asked to write: the chat has to fold it
         return {"reply": "אפשר לחזק את הפתיחה: לקצר את השנייה הראשונה ולהוסיף קירוב. " + "עוד פרט שאפשר לשקול בהמשך העריכה. " * 8 +
@@ -83,7 +91,8 @@ class Handler(BaseHTTPRequestHandler):
         images = 0 if isinstance(content, str) else sum(1 for b in content if b["type"] == "image")
         print("REQ", "stream" if body.get("stream") else "plain", "|", system[:40].replace("\n", " "), "| images:", images,
               "| max_tokens:", body.get("max_tokens"), "| effort:", body.get("output_config", {}).get("effort"), file=sys.stderr, flush=True)
-        text = json.dumps(answer(system, texts), ensure_ascii=False)
+        schema = json.dumps({k: v for k, v in body.items() if k not in ("messages", "system")})
+        text = json.dumps(answer(system, texts, schema), ensure_ascii=False)
         msg = {"id": "msg_test", "type": "message", "role": "assistant", "model": body["model"], "stop_sequence": None,
                "usage": {"input_tokens": 1, "output_tokens": 1}}
         if not body.get("stream"):

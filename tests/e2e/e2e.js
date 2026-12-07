@@ -45,7 +45,7 @@ const NAME = 'boker-bayam';
      in the live view they are laid over it. */
   const GRID = [];
   for (const y of [0.04, 0.09, 0.14, 0.28, 0.34, 0.4, 0.46, 0.84, 0.9, 0.96]) for (let x = 0.1; x < 1; x += 0.2) GRID.push([x, y]);
-  const fileColours = (url, t) => page.evaluate(async ({ url, t, pts }) => {
+  const fileColours = (url, t, pts = GRID) => page.evaluate(async ({ url, t, pts }) => {
     const v = document.createElement('video');
     v.muted = true; v.preload = 'auto'; v.src = url;
     await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('cannot load ' + url)); });
@@ -56,8 +56,8 @@ const NAME = 'boker-bayam';
     const g = c.getContext('2d', { willReadFrequently: true });
     g.drawImage(v, 0, 0, c.width, c.height);
     return pts.map(([x, y]) => Array.from(g.getImageData(Math.floor(x * c.width), Math.floor(y * c.height), 1, 1).data.slice(0, 3)));
-  }, { url, t, pts: GRID });
-  const liveColours = () => page.evaluate((pts) => S.live.pixels(pts), GRID);
+  }, { url, t, pts });
+  const liveColours = (pts = GRID) => page.evaluate((pts) => S.live.pixels(pts), pts);
   // second of the reel where piece i is alone on screen for the first time (after the transition into it)
   const startOf = (i) => page.evaluate((i) => RC.timeline(S.plan)[i].start + (i > 0 ? RC.transAt(S.plan, i - 1) : 0), i);
   const apart = (a, b) => a.reduce((s, c, i) => s + Math.abs(c[0] - b[i][0]) + Math.abs(c[1] - b[i][1]) + Math.abs(c[2] - b[i][2]), 0) / (a.length * 3);
@@ -714,6 +714,85 @@ const NAME = 'boker-bayam';
   check('restore stored the manual edit first, then the restored version', p.versions.length === vBefore + 2 && p.versions[vBefore].label === 'עריכה ידנית',
     JSON.stringify(p.versions.slice(-2).map((v) => v.label)));
   await shot('11-versions');
+
+  // ---------------------------------------------------------------- a wide piece shown whole, over its own blurred picture
+  await page.keyboard.press('Escape');
+  const wIdx = await page.evaluate(() => S.plan.segments.findIndex((s, i) => s.clip_id === 'c1' && i < S.plan.segments.length - 1));
+  const wSeg = () => page.evaluate((i) => S.plan.segments[i], wIdx);
+  const w0 = await wSeg(), planW = await page.evaluate(() => JSON.stringify(S.plan));
+  await page.locator('.tclip').nth(wIdx).click();
+  await tool('look');
+  await page.click('.look[data-look="none"]');                    // the drawing without WebGL has no looks
+  await page.click('.tbody .segc button:has-text("קירוב")');       // a zoom, for the whole picture to take off
+  check('the framing offers the whole picture', (await page.locator('.piece [data-f="reframe"] button:has-text("כל התמונה")').count()) === 1);
+  await page.click('.piece [data-f="reframe"] button:has-text("כל התמונה")');
+  let ws = await wSeg();
+  check('choosing the whole picture takes the zoom off, and says so', ws.reframe === 'fit' && ws.zoom === 'none' && (await toastText()).includes('הזום הוסר'), JSON.stringify([ws.reframe, ws.zoom]));
+  await page.keyboard.press('Control+KeyZ');
+  ws = await wSeg();
+  check('one ⌘Z brings back the framing and the zoom', ws.reframe === w0.reframe && ws.zoom === 'punch', JSON.stringify([ws.reframe, ws.zoom]));
+  await page.keyboard.press('Control+Shift+KeyZ');
+  await saved();
+  check('a piece shown whole has no 9:16 window on its picture, and no item to follow', (await page.locator('.cropbox').count()) === 0
+    && (await page.locator('#marktarget').count()) === 0 && (await page.locator('#wholenote').count()) === 1);
+  check('the zoom tool says why there is no zoom, instead of its controls', (await page.locator('#nozoom').count()) === 1
+    && (await page.locator('.tbody .segc button:has-text("קירוב")').count()) === 0 && (await page.locator('#zoomamt').count()) === 0);
+  await tool('trans');
+  await page.click('.tr-tile[data-tr="fade"]');                     // and a transition out of it
+  await saved();
+  const wt = await page.evaluate((i) => { const tl = RC.timeline(S.plan); return { start: tl[i].start, dur: tl[i].dur, next: tl[i + 1].start, td: RC.transAt(S.plan, i) }; }, wIdx);
+  const wAlone = (await startOf(wIdx)) + Math.min(0.3, (wt.next - (await startOf(wIdx))) / 2), wMix = wt.next + wt.td / 2;
+  await seek(wAlone);
+  lv = await live();
+  check('the live view shows the whole picture in a band across the middle', !!lv.whole && Math.abs(lv.whole.y - 656 / 1920) < 1e-9 && Math.abs(lv.whole.h - 608 / 1920) < 1e-9, JSON.stringify(lv.whole));
+  await shot('11b-whole-picture');
+  // the band and the background against the rendered file (rows away from the edges of the band)
+  const FIT_GRID = GRID.filter(([, y]) => y !== 0.34), BAND = FIT_GRID.filter(([, y]) => y > 0.35 && y < 0.65), BACK = FIT_GRID.filter(([, y]) => y < 0.33 || y > 0.67);
+  const fitLive = await liveColours(FIT_GRID), backLive = await liveColours(BACK);
+  await seek(wMix);
+  const mixLive = await liveColours(FIT_GRID);
+  await tool('chat');
+  await view('file');
+  await page.click('#stale button');
+  await idle();
+  const fp = (await project()).outputs.preview, fitUrl = `${fp.url}?v=${fp.mtime}`;
+  const fitFile = await fileColours(fitUrl, wAlone, FIT_GRID), backFile = await fileColours(fitUrl, wAlone, BACK), bandFile = await fileColours(fitUrl, wAlone, BAND);
+  const mixFile = await fileColours(fitUrl, wMix, FIT_GRID);
+  const lum = (px) => px.reduce((a, c) => a + c[0] + c[1] + c[2], 0) / (px.length * 3);
+  check('the live picture of a piece shown whole is the picture of the file', apart(fitLive, fitFile) < 6, `${apart(fitLive, fitFile).toFixed(1)} levels apart`);
+  check('its background is the blurred picture, darker than the picture itself', apart(backLive, backFile) < 6 && lum(backFile) < lum(bandFile),
+    `${apart(backLive, backFile).toFixed(1)} levels apart; ${lum(backFile).toFixed(0)} vs ${lum(bandFile).toFixed(0)}`);
+  check('also half way through the transition out of it', apart(mixLive, mixFile) < 12, `${apart(mixLive, mixFile).toFixed(1)} levels apart`);
+  await page.locator('.ruler').click({ position: { x: 14, y: 8 } });
+  // without WebGL (an old or locked-down browser) the piece is still drawn whole, over its background
+  const flat = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+  flat.on('pageerror', (e) => errs.push('no WebGL: ' + String(e)));
+  await flat.addInitScript(() => {
+    const get = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (kind, ...rest) { return /webgl/i.test(kind) ? null : get.call(this, kind, ...rest); };
+  });
+  await flat.goto(`${BASE}/#/p/${NAME}`);
+  await flat.waitForFunction(() => typeof S !== 'undefined' && S.live && !liveWait(), null, { timeout: 120000 });
+  await flat.evaluate((t) => setPlayhead(t), wAlone);
+  await flat.waitForFunction(() => { const d = S.live.debug(); return d.late.length > 0 && d.late.every((x) => x !== null && Math.abs(x) < 0.05); }, null, { timeout: 15000 });
+  await flat.waitForTimeout(400);
+  const fl = await flat.evaluate((pts) => ({ webgl: S.live.debug().webgl, px: S.live.pixels(pts) }), FIT_GRID);
+  await flat.close();
+  check('without WebGL the piece shown whole is drawn over its blurred background too', !fl.webgl && apart(fl.px, fitFile) < 8, `${apart(fl.px, fitFile).toFixed(1)} levels apart`);
+  for (let k = 0; k < 4; k++) await page.keyboard.press('Control+KeyZ');   // the transition, the whole picture, the zoom, the look
+  check('four steps of ⌘Z undo it all', (await page.evaluate(() => JSON.stringify(S.plan))) === planW);
+  await saved();
+  // Claude knows the whole picture: asked for it, it sets it, and the clean-up keeps the zoom off it
+  await tool('chat');
+  await page.fill('.composer textarea', 'תראה את כל התמונה בקטע של הדיבור');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.msg.ai:has-text("מוצג עכשיו במלואו")', { timeout: 60000 });
+  await page.waitForTimeout(400);
+  const cs = await page.evaluate(() => S.plan.segments.find((s) => s.clip_id === 'c1'));
+  check('Claude, told about the whole picture, sets it, with no zoom', cs.reframe === 'fit' && cs.zoom === 'none', JSON.stringify([cs.reframe, cs.zoom]));
+  await page.keyboard.press('Control+KeyZ');
+  await saved();
+  check('and ⌘Z takes Claude\'s change back', (await page.evaluate(() => JSON.stringify(S.plan))) === planW);
 
   // ---------------------------------------------------------------- post: CSV import, learning, export
   await tool('post');

@@ -264,6 +264,9 @@ def test_the_editor_is_told_where_the_window_is(client):
     assert r.status_code == 200
     (t, x), = r.json()["points"]
     assert t == 0.4 and x + width / 2 == pytest.approx(0.7, abs=0.003)
+    # the whole picture: its window is the middle one, the blurred background behind it
+    (t, x), = client.get(API + "/framing/c1", params={"start": 0.4, "end": 2.4, "reframe": "fit"}).json()["points"]
+    assert x + width / 2 == pytest.approx(0.5, abs=0.003)
     assert client.put(API + "/targets/c1", json=TARGET).status_code == 200
     assert r.json()["focus"] is None                                        # no item is followed: a zoom goes where the plan says
     path = client.get(API + "/framing/c1", params={"start": 0.4, "end": 2.4, "reframe": "track"}).json()

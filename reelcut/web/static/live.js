@@ -2,8 +2,9 @@
    heard at once, without rendering.
 
    The picture is drawn on a canvas from <video> elements that hold light copies of the raw clips
-   (proxies): crop, zoom, colour look and transitions are done in a WebGL shader with the
-   formulas of the renderer (reelcut/render.py, ffmpeg's xfade). Texts and subtitles are HTML laid
+   (proxies): crop, zoom, colour look, transitions and a wide picture shown whole over its own
+   blurred picture are done in a WebGL shader with the formulas of the renderer (reelcut/render.py,
+   ffmpeg's xfade). Texts and subtitles are HTML laid
    over the canvas, in the 1080x1920 coordinates of the subtitle file. Sound goes through Web
    Audio: a gain per piece, the music with its own level, lowered while someone speaks.
 
@@ -42,6 +43,37 @@
     return { x: 0, y: 0, w: 1, h: 1 };
   }
   const followsSubject = (dw, dh, reframe) => dw / dh > W / H + 0.01 && (reframe === "auto" || reframe === "track");
+  /* A wide picture shown whole (reframe 'fit'): across the width, over the middle 9:16 window of the same
+     picture reduced to BACK_W x BACK_H, blurred and darkened (render._fit_head). */
+  const BACK_W = 36, BACK_H = 64, BACK_DIM = 0.8;
+  const showsWhole = (dw, dh, reframe) => reframe === "fit" && dw / dh > W / H + 0.01;
+  // height of the picture shown whole across a frame w wide, in even pixels (render.fit_height)
+  const fitHeight = (dw, dh, w) => Math.max(2, Math.floor(w * dh / dw / 2 + 0.5) * 2);
+  /* ffmpeg's convolution with the 5x5 binomial kernel (1 4 6 4 1)²/256 on an image of w x h, `n` values a
+     pixel (the first 3 are blurred); its edges are mirrored as in libavfilter/vf_convolution.c. */
+  function blur5(px, w, h, n) {
+    const K = [1, 4, 6, 4, 1], out = new Float32Array(w * h * 3);
+    const at = (v, len) => { v = Math.abs(v); return v >= len ? 2 * len - 1 - v : v; };
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) {
+      let sum = 0;
+      for (let j = 0; j < 5; j++) for (let i = 0; i < 5; i++) sum += K[i] * K[j] * px[(at(y + j - 2, h) * w + at(x + i - 2, w)) * n + c];
+      out[(y * w + x) * 3 + c] = Math.min(255, Math.floor(sum / 256 + 0.5));
+    }
+    return out;
+  }
+  /* The background, from the rgba of the middle window drawn at f x BACK_W by f x BACK_H: each pixel the
+     mean of its f x f (ffmpeg's area scale), blurred, darkened. Returns rgba of BACK_W x BACK_H. */
+  function backdrop(rgba, f) {
+    const w = BACK_W, h = BACK_H, sw = w * f, small = new Float32Array(w * h * 3);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) {
+      let sum = 0;
+      for (let j = 0; j < f; j++) for (let i = 0; i < f; i++) sum += rgba[((y * f + j) * sw + x * f + i) * 4 + c];
+      small[(y * w + x) * 3 + c] = Math.floor(sum / (f * f) + 0.5);
+    }
+    const soft = blur5(small, w, h, 3), out = new Uint8ClampedArray(w * h * 4);
+    for (let k = 0; k < w * h; k++) { for (let c = 0; c < 3; c++) out[k * 4 + c] = Math.round(soft[k * 3 + c] * BACK_DIM); out[k * 4 + 3] = 255; }
+    return out;
+  }
   // linear between the points, held flat before and after (ffmpeg expression of render._piecewise)
   function along(points, t) {
     if (t <= points[0][0]) return points[0][1];
@@ -110,7 +142,7 @@
     pl.segments.forEach((s, i) => out.push(i > 0 && pl.segments[i - 1].clip_id === s.clip_id ? 1 - out[i - 1] : 0));
     return out;
   }
-  const math = { cropWindow, followsSubject, along, zoomAt, zoomRect, zoomFocus, stretch, layout, fades, duck, pose, slots, KINDS, LOOKS };
+  const math = { cropWindow, followsSubject, showsWhole, fitHeight, blur5, backdrop, BACK_W, BACK_H, along, zoomAt, zoomRect, zoomFocus, stretch, layout, fades, duck, pose, slots, KINDS, LOOKS };
 
   // ================================================================== the shader
   const VERT = "attribute vec2 pos; varying vec2 v; void main() { v = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5); gl_Position = vec4(pos, 0.0, 1.0); }";
@@ -123,8 +155,9 @@ precision highp float;
 precision mediump float;
 #endif
 varying vec2 v;
-uniform sampler2D A, B, LUT;
+uniform sampler2D A, B, LUT, GA, GB;
 uniform vec4 ra, rb;
+uniform vec2 fa, fb;
 uniform float la, lb, lut, p, fade;
 uniform int kind;
 uniform vec2 res;
@@ -137,8 +170,18 @@ vec3 look(vec3 c, float row) {
   float x = (c.r * (N - 1.0) + 0.5) / (N * N), y = (row * N + c.g * (N - 1.0) + 0.5) / (N * ROWS);
   return mix(texture2D(LUT, vec2(x + b0 / N, y)).rgb, texture2D(LUT, vec2(x + b1 / N, y)).rgb, bl - b0);
 }
-vec3 a(vec2 uv) { return look(texture2D(A, ra.xy + clamp(uv, 0.0, 1.0) * ra.zw).rgb, la); }
-vec3 b(vec2 uv) { return look(texture2D(B, rb.xy + clamp(uv, 0.0, 1.0) * rb.zw).rgb, lb); }
+// fa, fb: a picture shown whole, its band (top, height) on the screen; height 0 = it fills the screen.
+// Outside the band: its blurred background GA, GB.
+vec3 a(vec2 uv) {
+  uv = clamp(uv, 0.0, 1.0);
+  if (fa.y > 0.0) { if (uv.y < fa.x || uv.y > fa.x + fa.y) return look(texture2D(GA, uv).rgb, la); uv.y = (uv.y - fa.x) / fa.y; }
+  return look(texture2D(A, ra.xy + uv * ra.zw).rgb, la);
+}
+vec3 b(vec2 uv) {
+  uv = clamp(uv, 0.0, 1.0);
+  if (fb.y > 0.0) { if (uv.y < fb.x || uv.y > fb.x + fb.y) return look(texture2D(GB, uv).rgb, lb); uv.y = (uv.y - fb.x) / fb.y; }
+  return look(texture2D(B, rb.xy + uv * rb.zw).rgb, lb);
+}
 void main() {
   float q = 1.0 - p;
   vec3 c;
@@ -220,8 +263,8 @@ void main() {
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
         const loc = gl.getAttribLocation(prog, "pos");
         gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-        for (const n of ["A", "B", "LUT", "ra", "rb", "la", "lb", "lut", "p", "fade", "kind", "res"]) U[n] = gl.getUniformLocation(prog, n);
-        gl.uniform1i(U.A, 0); gl.uniform1i(U.B, 1); gl.uniform1i(U.LUT, 2);
+        for (const n of ["A", "B", "LUT", "GA", "GB", "ra", "rb", "fa", "fb", "la", "lb", "lut", "p", "fade", "kind", "res"]) U[n] = gl.getUniformLocation(prog, n);
+        gl.uniform1i(U.A, 0); gl.uniform1i(U.B, 1); gl.uniform1i(U.LUT, 2); gl.uniform1i(U.GA, 3); gl.uniform1i(U.GB, 4);
         gl.uniform2f(U.res, canvas.width, canvas.height);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
         gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
@@ -267,7 +310,7 @@ void main() {
       if (ac) wire(e);
       return e;
     }
-    function drop(e) { try { e.el.pause(); e.el.removeAttribute("src"); e.el.load(); } catch {} e.el.remove(); if (e.tex && gl) gl.deleteTexture(e.tex); }
+    function drop(e) { try { e.el.pause(); e.el.removeAttribute("src"); e.el.load(); } catch {} e.el.remove(); if (e.tex && gl) gl.deleteTexture(e.tex); if (e.bgTex && gl) gl.deleteTexture(e.bgTex); }
     // the element that plays piece i (made when first needed), or null while its proxy is not there
     function elemFor(i) {
       const s = pl.segments[i], key = `${s.clip_id}#${slot[i]}`, src = (sources.clips[s.clip_id] || {}).src;
@@ -480,6 +523,36 @@ void main() {
     }
 
     // ---------------------------------------------------------------- one frame
+    // piece i shown whole: its band on the screen {y, h}, as parts of the height; null when it fills the screen
+    function fitOf(i) {
+      const s = pl.segments[i], c = info[s.clip_id];
+      if (!c || !showsWhole(c.display_w, c.display_h, s.reframe)) return null;
+      const fh = fitHeight(c.display_w, c.display_h, W);
+      return { y: Math.floor((H - fh) / 2) / H, h: fh / H };
+    }
+    /* The blurred background of a piece shown whole, from the frame its element shows now (taken again
+       with every new frame). It is kept on the element: e.bgTex for WebGL, e.bgCv for the plain canvas. */
+    let backCv = null;
+    function background(e, win) {
+      const m = e.el, key = `${e.texT}|${win.x}|${win.y}`;
+      if (e.bgKey === key || !ready(e) || !m.videoWidth) return;
+      const f = 4;
+      if (!backCv) { backCv = doc.createElement("canvas"); backCv.width = BACK_W * f; backCv.height = BACK_H * f; }
+      const g = backCv.getContext("2d", { willReadFrequently: true });
+      g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
+      g.drawImage(m, win.x * m.videoWidth, win.y * m.videoHeight, win.w * m.videoWidth, win.h * m.videoHeight, 0, 0, backCv.width, backCv.height);
+      let px;
+      try { px = backdrop(g.getImageData(0, 0, backCv.width, backCv.height).data, f); } catch { return; }
+      if (gl) {
+        if (!e.bgTex) e.bgTex = newTex();
+        gl.bindTexture(gl.TEXTURE_2D, e.bgTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, BACK_W, BACK_H, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(px.buffer));
+      } else {
+        if (!e.bgCv) { e.bgCv = doc.createElement("canvas"); e.bgCv.width = BACK_W; e.bgCv.height = BACK_H; }
+        e.bgCv.getContext("2d").putImageData(new ImageData(px, BACK_W, BACK_H), 0, 0);
+      }
+      e.bgKey = key;
+    }
     function layer(i) {
       const e = elemFor(i), want = srcTime(i, T), s = pl.segments[i];
       if (!e) return null;
@@ -493,8 +566,9 @@ void main() {
         } else e.texT = m.currentTime;
       }
       if (Math.abs(e.texT - want) > 0.3) return null;
-      const u = tl[i].dur > 0 ? (T - tl[i].start) / tl[i].dur : 0;
-      return { e, rect: shownOf(i, want, u), look: Math.max(0, LOOKS.indexOf(s.look)) };
+      const u = tl[i].dur > 0 ? (T - tl[i].start) / tl[i].dur : 0, fit = fitOf(i);
+      if (fit) background(e, windowOf(i, want));   // the whole picture, no zoom: its window is its background
+      return { e, rect: fit ? { x: 0, y: 0, w: 1, h: 1 } : shownOf(i, want, u), fit, look: Math.max(0, LOOKS.indexOf(s.look)) };
     }
     function draw() {
       drawQueued = false;
@@ -511,16 +585,29 @@ void main() {
         gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, first.e.tex || blank);
         gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, second ? second.e.tex || blank : first.e.tex || blank);
         gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, lutTex || blank);
+        gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, first.e.bgTex || blank);
+        gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, (second || first).e.bgTex || blank);
         gl.uniform4f(U.ra, first.rect.x, first.rect.y, first.rect.w, first.rect.h);
         const r2 = (second || first).rect;
         gl.uniform4f(U.rb, r2.x, r2.y, r2.w, r2.h);
+        const band = (L) => (L.fit ? [L.fit.y, L.fit.h] : [0, 0]);
+        gl.uniform2f(U.fa, ...band(first)); gl.uniform2f(U.fb, ...band(second || first));
         gl.uniform1f(U.la, first.look); gl.uniform1f(U.lb, (second || first).look);
         gl.uniform1f(U.lut, lutOk ? 1 : 0);
         gl.uniform1i(U.kind, kind); gl.uniform1f(U.p, second ? lay.p : 0); gl.uniform1f(U.fade, fd);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       } else {
         const cw = g2.canvas.width, ch = g2.canvas.height;
-        const put = (L, alpha) => { const m = L.e.el; g2.globalAlpha = alpha; g2.drawImage(m, L.rect.x * m.videoWidth, L.rect.y * m.videoHeight, L.rect.w * m.videoWidth, L.rect.h * m.videoHeight, 0, 0, cw, ch); };
+        const put = (L, alpha) => {
+          const m = L.e.el;
+          g2.globalAlpha = alpha;
+          if (L.fit) {   // shown whole: the blurred background, the picture across the width
+            if (L.e.bgCv) g2.drawImage(L.e.bgCv, 0, 0, cw, ch); else { g2.fillStyle = "#000"; g2.fillRect(0, 0, cw, ch); }
+            g2.drawImage(m, 0, 0, m.videoWidth, m.videoHeight, 0, L.fit.y * ch, cw, L.fit.h * ch);
+            return;
+          }
+          g2.drawImage(m, L.rect.x * m.videoWidth, L.rect.y * m.videoHeight, L.rect.w * m.videoWidth, L.rect.h * m.videoHeight, 0, 0, cw, ch);
+        };
         put(first, 1);
         if (second) put(second, lay.p);
         g2.globalAlpha = 1 - fd; g2.fillStyle = "#000"; g2.fillRect(0, 0, cw, ch); g2.globalAlpha = 1;
@@ -750,6 +837,7 @@ void main() {
         caption: evShown >= 0 ? { words: events[evShown].words, hi: events[evShown].hi, dir: capEl.dir, shift: events[evShown].shift || 0 } : null,
         texts: ovEls.filter((o) => !o.el.hidden).map((o) => o.o.text),
         window: lay ? windowOf(lay.a, srcTime(lay.a, T)) : null,
+        whole: lay ? fitOf(lay.a) : null,   // the piece on screen shown whole: its band, as parts of the height
         // the part of the picture that fills the screen (the window, zoomed), as parts of the picture
         shown: lay ? shownOf(lay.a, srcTime(lay.a, T), tl[lay.a].dur > 0 ? (T - tl[lay.a].start) / tl[lay.a].dur : 0) : null,
         // how far the picture on screen is from the moment it should show, in seconds, per piece on screen

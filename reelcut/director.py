@@ -25,6 +25,11 @@ Editing principles:
 - Format is vertical 9:16. Horizontal shots will be cropped; pick `reframe` so the subject stays in frame
   ("auto" follows faces; use left/right/center when you can see where the subject is; "track" is set by the
   creator in the editor to follow an item they marked: keep it on shots that have it, never add it yourself).
+  "fit" does not crop: the whole horizontal picture runs across the width, with the same picture enlarged and
+  blurred above and below it. Choose it only for a wide view that a crop would ruin: a landscape or skyline, a
+  group spread across the frame, a whole stage or table, a screen recording or text across the picture. The
+  picture then fills only about a third of the height, so a face, a person talking or one subject is better
+  cropped. A "fit" shot has no zoom. Keep "fit" on shots where the creator set it.
 - The first 1-2 seconds decide everything: open on the strongest, most intriguing moment (the hook),
   not on a slow setup. A short hook overlay text often helps.
 - Serve the brief. Every segment must earn its place; drop anything off-theme.
@@ -199,7 +204,8 @@ Above are frames from the RENDERED preview of the current edit plan: exactly wha
 9:16 crop, with subtitles and on-screen texts burned in. Each frame is labelled with its output time and shot number.
 
 Check the edit like a senior editor before it goes to the creator:
-- Framing: is the subject cut off or off-centre after the crop? Fix with `reframe` (left/center/right/auto).
+- Framing: is the subject cut off or off-centre after the crop? Fix with `reframe` (left/center/right/auto),
+  or "fit" when what matters is wider than the vertical frame.
   On a zoomed shot, a subject that the zoom cuts off is fixed by moving `zoom_x` / `zoom_y` onto it or by a smaller
   `zoom_amount`.
 - Texts: unreadable, too long, covering a face or the subtitles, or shown over the wrong shot? Move, shorten or retime them.
@@ -352,6 +358,11 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
         seg.volume = min(2.0, max(0.0, seg.volume if seg.volume is not None else 1.0))
         seg.tidy_levels()
         seg.tidy_zoom()
+        if seg.reframe == "fit":  # the whole picture is shown: only a wide one, and never zoomed
+            if c["display_w"] / c["display_h"] <= 9 / 16 + 0.01:
+                seg.reframe = "auto"
+            else:
+                seg.zoom = "none"
         if snap and seg.keep_audio:
             snap_in = (seg.clip_id, round(seg.start, 2)) not in kept_in
             snap_out = (seg.clip_id, round(seg.end, 2)) not in kept_out

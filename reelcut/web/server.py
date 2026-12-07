@@ -633,7 +633,7 @@ def framing(name: str, cid: str, start: float, end: float, reframe: str = "auto"
 
     p = get_project(name)
     c = _clip_meta(p, cid)
-    if reframe not in ("auto", "center", "left", "right", "track"):
+    if reframe not in ("auto", "center", "left", "right", "track", "fit"):
         raise HTTPException(400, "מסגור לא מוכר")
     start = min(max(0.0, start), max(0.0, c["duration"] - 0.1))
     end = min(c["duration"], max(end, start + 0.1))

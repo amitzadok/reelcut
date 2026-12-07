@@ -16,7 +16,7 @@ from reelcut import media
 from reelcut.export import export_bundle
 from reelcut.plan import Segment
 from reelcut.captions import output_words
-from reelcut.render import FPS, Framing, frame_layout, render, render_segment, zoom_rect
+from reelcut.render import BACK_DIM, BACK_H, BACK_W, FPS, Framing, crop_window, fit_height, frame_layout, render, render_segment, zoom_rect
 from reelcut.track import STEP, Tracks, clean_target, track
 
 from conftest import (FH, FLEN, FW, GREEN, ITEM, SPEECH, STRIPES, TARGET, ZH, ZW, colour_xy, ff, footage_clips, item_xy,
@@ -219,6 +219,59 @@ def test_a_zoom_follows_the_marked_item_across_and_down(footage, index, tmp_path
     assert colour_xy(plain[0], "red") == pytest.approx(item_xy(0.8), abs=0.01)
 
 
+def binomial_blur(img):
+    """ffmpeg's 5x5 binomial convolution (render.BLUR) with its edges (libavfilter/vf_convolution.c:
+    mirrored, the last row and column counted twice)."""
+    k = np.array([1, 4, 6, 4, 1], float)
+    h, w = img.shape[:2]
+
+    def at(n):
+        i = np.abs(np.arange(-2, n + 2))
+        return np.where(i >= n, 2 * n - 1 - i, i)
+
+    p = img.astype(float)[at(h)][:, at(w)]
+    return np.floor(sum(k[j] * k[i] * p[j:j + h, i:i + w] for j in range(5) for i in range(5)) / 256 + 0.5)
+
+
+def source_frame(path, n):
+    cap = cv2.VideoCapture(str(path))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, n)
+    ok, img = cap.read()
+    assert ok
+    return img
+
+
+def test_a_wide_shot_shown_whole(footage, index, tmp_path):
+    """reframe 'fit': the whole horizontal picture across the width, and above and below it the middle
+    9:16 window of the same picture, reduced, blurred and darkened. A zoom does not apply to it."""
+    s, frames = shot(index, tmp_path, "fit", cid="c1", reframe="fit", start=1.0, end=2.0)
+    _, zoomed = shot(index, tmp_path, "fitzoom", cid="c1", reframe="fit", zoom="punch", zoom_amount=2.0, start=1.0, end=2.0)
+    fh = fit_height(W, H, 540)
+    top = (960 - fh) // 2
+    assert len(frames) == 30 and frames[0].shape == (960, 540, 3) and (fh, top) == (304, 328)
+    assert fit_height(W, H) == 608 and fit_height(3840, 2160) == 608 and fit_height(1440, 1080) == 810
+    for n in (0, 15, 29):
+        src, img = source_frame(footage / "h.mp4", 30 + n).astype(float), frames[n].astype(float)
+        # the band: the whole picture, the red square where it is across the whole width of the footage
+        band = frames[n][top:top + fh]
+        assert red_x(band) == pytest.approx(square_x(1.0 + n / FPS), abs=0.01), n
+        assert np.abs(img[top:top + fh] - cv2.resize(src, (540, fh), interpolation=cv2.INTER_AREA)).mean() < 3
+        # above and below: the middle window, BACK_W x BACK_H, blurred, darkened, enlarged
+        win = crop_window(W, H, s)
+        x0 = int(win["x"][0][1])
+        small = cv2.resize(src[:, x0:x0 + win["w"]], (BACK_W, BACK_H), interpolation=cv2.INTER_AREA)
+        back = cv2.resize(binomial_blur(small) * BACK_DIM, (540, 960), interpolation=cv2.INTER_LINEAR)
+        for rows in (slice(0, top - 2), slice(top + fh + 2, 960)):
+            assert np.abs(img[rows] - back[rows]).mean() < 3, (n, np.abs(img[rows] - back[rows]).mean())
+        assert red_x(frames[n][:top]) is None and red_x(frames[n][top + fh:]) is None   # the square is only sharp in the band
+        # no zoom on a picture shown whole
+        assert np.abs(zoomed[n].astype(float) - img).mean() < 1
+    # an upright clip has nothing to show whole: it fills the frame as before
+    _, up = shot(index, tmp_path, "upfit", cid="c3", reframe="fit")
+    _, plain = shot(index, tmp_path, "upplain", cid="c3")
+    assert np.abs(up[10].astype(float) - plain[10]).mean() < 1
+
+
 def test_a_small_reel_renders(footage, index, tmp_path):
     plan = make_plan(
         [seg("c1", 0.4, 2.05, role="hook", reframe="track", zoom="in", look="warm"),
@@ -393,7 +446,7 @@ def test_shot_lengths_follow_the_plan_without_adding_up():
 
 
 def test_export_bundle(footage, index, tmp_path):
-    plan = make_plan([seg("c1", 0.4, 1.2, role="hook"), seg("c2", 0, 0.8, role="broll", keep_audio=False)], [])
+    plan = make_plan([seg("c1", 0.4, 1.2, role="hook", reframe="fit"), seg("c2", 0, 0.8, role="broll", keep_audio=False)], [])
     z = export_bundle(plan, index, tmp_path, tmp_path / "out.zip", "demo", log=lambda m: None)
     with zipfile.ZipFile(z) as zf:
         names = sorted(zf.namelist())
@@ -402,6 +455,10 @@ def test_export_bundle(footage, index, tmp_path):
         zf.extract("shots/01_hook.mp4", tmp_path / "x")
     info = media.probe(tmp_path / "x" / "shots" / "01_hook.mp4")
     assert (info.width, info.height) == (1080, 1920) and info.duration == pytest.approx(0.8, abs=0.1)
+    # the first shot shows the whole picture: the square sharp in the band across the middle, only blur above and below
+    img = source_frame(tmp_path / "x" / "shots" / "01_hook.mp4", 12)
+    assert red_x(img[656:656 + 608]) == pytest.approx(square_x(0.4 + 12 / FPS), abs=0.01)
+    assert red_x(img[:650]) is None and red_x(img[1270:]) is None
 
 
 def test_hdr_footage_comes_out_as_normal_video(tmp_path):
@@ -431,6 +488,18 @@ def test_hdr_footage_comes_out_as_normal_video(tmp_path):
     # zoomed shots take another road through ffmpeg (a window that stands still, a window that moves):
     # the same colours come out of it. A zoom on the middle shows the middle of the plain picture.
     small = lambda im: cv2.resize(im, (18, 32), interpolation=cv2.INTER_AREA).astype(float)  # noqa: E731
+    # the whole picture over its blurred picture: tone-mapped before it is split, so both have the colours of
+    # the plain picture. The middle of the band is the window the plain picture shows.
+    f = tmp_path / "fit.mp4"
+    render_segment(Segment.model_validate(seg("c1", 0, 1, reframe="fit", keep_audio=False)), clip, f, tmp_path, preview=True, log=logs.append)
+    res = media.probe(f)
+    assert not res.hdr and res.transfer == "bt709" and logs == []
+    media.extract_frame(f, 0.5, tmp_path / "fit.jpg", box=960)
+    whole = cv2.imread(str(tmp_path / "fit.jpg"))
+    bh, bw = whole.shape[:2]
+    band = whole[round(bh * 328 / 960):round(bh * 632 / 960), round(bw * 0.3422):round(bw * 0.6578)]
+    small = lambda im: cv2.resize(im, (18, 32), interpolation=cv2.INTER_AREA).astype(float)  # noqa: E731
+    assert np.abs(small(band) - small(img)).mean() < 9, np.abs(small(band) - small(img)).mean()
     for zoom, z in (("punch", 1.5), ("in", 1.5 ** (15 / 29))):   # how far in the frame at half a second is
         f = tmp_path / f"{zoom}.mp4"
         render_segment(Segment.model_validate(seg("c1", 0, 1, reframe="center", keep_audio=False, zoom=zoom, zoom_amount=1.5)),

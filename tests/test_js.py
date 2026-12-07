@@ -14,9 +14,9 @@ from typing import get_args
 
 from reelcut.captions import caption_events, clean_style, output_words
 from reelcut.plan import EditPlan, Segment, Transition
-from reelcut.render import LOOK_ORDER, crop_window, zoom_rect
+from reelcut.render import BACK_H, BACK_W, BLUR, LOOK_ORDER, crop_window, fit_height, shows_whole, zoom_rect
 
-from conftest import NODE, ROOT, make_index, needs_node, seg
+from conftest import NODE, ROOT, make_index, needs_ffmpeg, needs_node, seg
 
 TIMING = ROOT / "reelcut" / "web" / "static" / "timing.js"
 LIVE = ROOT / "reelcut" / "web" / "static" / "live.js"
@@ -128,6 +128,7 @@ console.log(JSON.stringify({
   })),
   windows: sizes.map(([w, h, reframe]) => L.cropWindow(w, h, reframe)),
   follows: sizes.map(([w, h, reframe]) => L.followsSubject(w, h, reframe)),
+  whole: sizes.map(([w, h, reframe]) => [L.showsWhole(w, h, reframe), L.fitHeight(w, h, 1080), L.fitHeight(w, h, 540)]),
   layouts: plans.map(({ plan, times }) => { const tl = RC.timeline(plan); return times.map((t) => L.layout(plan, tl, t)); }),
   slots: plans.map(({ plan }) => L.slots(plan)),
 }));
@@ -142,7 +143,7 @@ def test_the_live_view_frames_and_cuts_like_the_renderer(tmp_path):
     index = make_index(tmp_path)
     sizes = [(w, h, r) for w, h in [(1280, 720), (1920, 1080), (3840, 2160), (720, 1280), (1080, 1920), (1080, 1350),
                                     (1440, 1080), (1000, 1000), (608, 1080), (1081, 1920), (640, 480)]
-             for r in ("auto", "center", "left", "right", "track")]
+             for r in ("auto", "center", "left", "right", "track", "fit")]
     plans = []
     for _ in range(80):
         p = random_plan(rng, index)
@@ -167,8 +168,10 @@ def test_the_live_view_frames_and_cuts_like_the_renderer(tmp_path):
     assert js["looks"] == list(LOOK_ORDER)
     assert set(js["kinds"]) == set(get_args(Transition)) - {"cut"} and len(set(js["kinds"].values())) == len(js["kinds"])
 
-    for (w, h, reframe), win, follows in zip(sizes, js["windows"], js["follows"]):
+    for (w, h, reframe), win, follows, whole in zip(sizes, js["windows"], js["follows"], js["whole"]):
         s = Segment.model_validate(seg("c1", 0, 1, reframe=reframe))
+        # a wide picture shown whole: the same decision, the same band, in the video and in its half-size preview
+        assert whole == [shows_whole(w, h, s), fit_height(w, h, 1080), fit_height(w, h, 540)], (w, h, reframe)
         py = crop_window(w, h, s)
         want = {"x": 0, "y": 0, "w": 1, "h": 1} if py is None else {"x": py["x"][0][1] / w, "y": py["y"] / h, "w": py["w"] / w, "h": py["h"] / h}
         assert win == pytest.approx(want, abs=1e-9), (w, h, reframe)
@@ -203,6 +206,52 @@ def test_the_live_view_frames_and_cuts_like_the_renderer(tmp_path):
         # two pieces next to each other never share a video element, even when they come from one clip
         ids = [f"{s.clip_id}#{k}" for s, k in zip(p.segments, slots)]
         assert all(a != b for a, b in zip(ids, ids[1:]))
+
+
+BLUR_SCRIPT = """
+const L = require(process.argv[1]).math;
+const { w, h, px, big } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const rgba = new Uint8ClampedArray(big.length / 3 * 4);
+for (let k = 0; k < big.length / 3; k++) { rgba.set(big.slice(k * 3, k * 3 + 3), k * 4); rgba[k * 4 + 3] = 255; }
+console.log(JSON.stringify({ blur: Array.from(L.blur5(px, w, h, 3)), back: Array.from(L.backdrop(rgba, 4)), size: [L.BACK_W, L.BACK_H] }));
+"""
+
+
+@needs_node
+@needs_ffmpeg
+def test_the_live_background_is_blurred_like_the_render(tmp_path):
+    """The background of a picture shown whole is blurred by ffmpeg in the video and by live.js in the
+    editor: the same convolution, the same edges, the same reduction to BACK_W x BACK_H."""
+    import numpy as np
+
+    rng = np.random.default_rng(5)
+    w, h = BACK_W, BACK_H
+    # a picture with sharp edges, flat parts and noise, so that every part of the kernel shows
+    px = (rng.random((h, w, 3)) * 255).astype(np.uint8)
+    px[10:30, 5:20] = (250, 20, 30)
+    px[:, -3:] = 0
+    big = np.repeat(np.repeat((rng.random((h, w, 3)) * 255).astype(np.uint8), 4, axis=0), 4, axis=1)
+    big[::2, ::3] = 255 - big[::2, ::3]           # detail inside each 4 x 4, for the reduction to average
+
+    def ffmpeg(img, vf):
+        out = subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{img.shape[1]}x{img.shape[0]}", "-i", "-",
+                              "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], input=img.tobytes(), capture_output=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+        return np.frombuffer(out.stdout, np.uint8).reshape(h, w, 3).astype(int)
+
+    js = subprocess.run([NODE, "-e", BLUR_SCRIPT, str(LIVE)], capture_output=True, text=True, timeout=60,
+                        input=json.dumps({"w": w, "h": h, "px": px.flatten().tolist(), "big": big.flatten().tolist()}))
+    assert js.returncode == 0, js.stderr
+    got = json.loads(js.stdout)
+    assert got["size"] == [BACK_W, BACK_H]
+    blur = np.array(got["blur"]).reshape(h, w, 3)
+    want = ffmpeg(px, f"format=gbrp,{BLUR}")
+    assert np.abs(blur - want).max() <= 1, np.abs(blur - want).max()
+    # the whole background: each 4 x 4 averaged (ffmpeg's area scale), blurred, darkened by a fifth
+    back = np.array(got["back"]).reshape(h, w, 4)
+    assert (back[:, :, 3] == 255).all()
+    want = ffmpeg(big, f"format=gbrp,scale={w}:{h}:flags=area,{BLUR}") * 0.8
+    assert np.abs(back[:, :, :3] - want).max() <= 2, np.abs(back[:, :, :3] - want).max()
 
 
 @needs_node

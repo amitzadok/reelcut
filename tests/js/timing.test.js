@@ -173,6 +173,13 @@ const tests = {
     RC.pasteSettings(Object.assign(clone(src), { levels: [{ t: 1.2, v: 0.3 }, { t: 2, v: 1 }] }), fromPts, { sound: true });
     assert.equal(fromPts.volume, 1);
     assert.deepEqual(fromPts.levels, []);
+    // a wide piece shown whole (reframe 'fit') gets no zoom: not when it is one already, not when it becomes one
+    const whole = seg("c2", 0, 2, { reframe: "fit", levels: [] });
+    RC.pasteSettings(seg("c1", 0, 1, { zoom: "punch", zoom_amount: 2, look: "cool" }), whole, { srcWide: false, wide: true });
+    assert.deepEqual([whole.reframe, whole.zoom, whole.look], ["fit", "none", "cool"]);
+    const becomes = seg("c2", 0, 2, { zoom: "in", zoom_amount: 1.6, levels: [] });
+    RC.pasteSettings(seg("c1", 0, 1, { reframe: "fit" }), becomes, { srcWide: true, wide: true });
+    assert.deepEqual([becomes.reframe, becomes.zoom], ["fit", "none"]);
   },
 
   "beats of a looped track"() {

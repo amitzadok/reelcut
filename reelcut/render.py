@@ -139,12 +139,13 @@ def crop_window(dw: int, dh: int, seg: Segment, track: Optional[List[Tuple[float
     """The 9:16 window inside a dw x dh picture: {w, h, y, x}, in pixels; None when the picture
     is 9:16 already. `x` is [(seconds from the segment start, left edge)]: one point for a window
     that stands still, more when it follows the subject. `track` = [(seconds from the segment
-    start, subject x 0..1)]: the face for reframe 'auto', the marked item for reframe 'track'."""
+    start, subject x 0..1)]: the face for reframe 'auto', the marked item for reframe 'track'.
+    Reframe 'fit' shows the whole picture: its window is the middle one, the blurred background."""
     target = W / H
     if needs_side_crop(dw, dh):  # wider than 9:16: crop the sides
         cw = int(dh * target) // 2 * 2
         px = lambda fx: min(max(fx * dw - cw / 2, 0), dw - cw)  # noqa: E731
-        fixed = {"left": 0.3, "right": 0.7, "center": 0.5}.get(seg.reframe)
+        fixed = {"left": 0.3, "right": 0.7, "center": 0.5, "fit": 0.5}.get(seg.reframe)
         if fixed is not None or not track:
             return {"w": cw, "h": dh, "y": 0, "x": [(0.0, float(int(px(fixed if fixed is not None else 0.5))))]}
         xs = [x for _, x in track]
@@ -158,6 +159,35 @@ def crop_window(dw: int, dh: int, seg: Segment, track: Optional[List[Tuple[float
         ch = int(dw / target) // 2 * 2
         return {"w": dw, "h": ch, "y": (dh - ch) // 2, "x": [(0.0, 0.0)]}
     return None
+
+
+# reframe 'fit': the whole wide picture across the width, and above and below it the middle 9:16 window of
+# the same picture, reduced to BACK_W x BACK_H, blurred (5x5 binomial) and darkened. live.js draws the same.
+BACK_W, BACK_H, BACK_DIM = 36, 64, 0.8
+BLUR = "convolution=" + ":".join(f"{p}m='1 4 6 4 1 4 16 24 16 4 6 24 36 24 6 4 16 24 16 4 1 4 6 4 1'" for p in range(3)) \
+    + ":" + ":".join(f"{p}rdiv=1/256" for p in range(3))
+
+
+def shows_whole(dw: int, dh: int, seg: Segment) -> bool:
+    """Is the shot a wide picture shown whole, over its own blurred picture (reframe 'fit')?"""
+    return seg.reframe == "fit" and needs_side_crop(dw, dh)
+
+
+def fit_height(dw: int, dh: int, w: int = W) -> int:
+    """Height of a wide picture shown whole across a frame w wide, in even pixels."""
+    return max(2, int(w * dh / dw / 2 + 0.5) * 2)
+
+
+def _fit_head(dw: int, dh: int, seg: Segment, w: int, h: int, flags: str, tone: str) -> str:
+    """The picture of a shot shown whole (reframe 'fit'), w x h. The colours are made SDR first, so
+    the background and the picture over it are the same."""
+    win, fh = crop_window(dw, dh, seg), fit_height(dw, dh, w)
+    dim = f"lutyuv=y='16+(val-16)*{BACK_DIM}':u='128+(val-128)*{BACK_DIM}':v='128+(val-128)*{BACK_DIM}'"
+    return (f"{tone[1:] + ',' if tone else ''}split[fit_a][fit_b];"
+            f"[fit_a]scale={w}:{fh}:flags={flags},setsar=1[fit_fg];"
+            f"[fit_b]crop={win['w']}:{win['h']}:{int(win['x'][0][1])}:{win['y']},format=yuv444p,scale={BACK_W}:{BACK_H}:flags=area,"
+            f"{BLUR},scale={w}:{h}:flags=bilinear,{dim}[fit_bg];"
+            f"[fit_bg][fit_fg]overlay=0:{(h - fh) // 2}:format=yuv420,setsar=1")
 
 
 def _crop_filter(dw: int, dh: int, seg: Segment, track: Optional[List[Tuple[float, float]]] = None) -> str:
@@ -494,7 +524,9 @@ def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool
         hdr = False
     dw, dh = clip["display_w"], clip["display_h"]
     flags, tone = "bilinear" if preview else "lanczos", f",{TONEMAP}" if hdr else ""
-    if seg.zoom == "none":
+    if shows_whole(dw, dh, seg):  # no zoom on a picture shown whole (see director.sanitize)
+        head = _fit_head(dw, dh, seg, w, h, flags, tone) + f",setpts=PTS/{speed:.4f},fps={FPS}:start_time=0,tpad=stop_mode=clone:stop_duration=2"
+    elif seg.zoom == "none":
         head = (_crop_filter(dw, dh, seg, track) + f"scale={w}:{h}:flags={flags},setsar=1{tone}"
                 + f",setpts=PTS/{speed:.4f},fps={FPS}:start_time=0,tpad=stop_mode=clone:stop_duration=2")
     else:

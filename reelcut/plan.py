@@ -60,9 +60,11 @@ class Segment(BaseModel):
     start: float = Field(description="In-point in the source clip, seconds")
     end: float = Field(description="Out-point in the source clip, seconds")
     role: Literal["hook", "beat", "payoff", "cta", "broll"] = Field(description="What this shot does in the story")
-    reframe: Literal["auto", "center", "left", "right", "track"] = Field(
+    reframe: Literal["auto", "center", "left", "right", "track", "fit"] = Field(
         description=("How to crop a horizontal shot to 9:16. 'auto' follows faces. 'track' follows an item the creator "
-                     "marked on that clip in the editor: keep it where it is already set, never choose it yourself"))
+                     "marked on that clip in the editor: keep it where it is already set, never choose it yourself. "
+                     "'fit' does not crop: the whole horizontal picture across the width, with the same picture enlarged "
+                     "and blurred above and below it; only for a wide view that a crop would ruin. No zoom on a 'fit' shot"))
     keep_audio: bool = Field(description="Keep the clip's own sound (speech etc.)")
     speed: float = Field(description="Playback speed, 1.0 = normal (0.5-2.0)")
     reason: str = Field(description="Why this shot, here: at most 8 words, in the creator's language")

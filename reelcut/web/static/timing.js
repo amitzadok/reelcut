@@ -351,7 +351,8 @@
      itself: its footage, in- and out-points, role, level points or mute.
      how: {srcWide, wide: the picture of src / dst is wider than 9:16 (only then is there a framing to copy),
      item: an item is marked on dst's footage (else 'track' is not copied), sound: dst has sound, last: dst
-     is the last piece (it has no transition)}. Changes dst; returns the names of the fields that changed. */
+     is the last piece (it has no transition)}. A wide piece shown whole (reframe 'fit') gets no zoom.
+     Changes dst; returns the names of the fields that changed. */
   function pasteSettings(src, dst, how) {
     how = how || {};
     const changed = [];
@@ -359,7 +360,8 @@
     put("look", src.look);
     put("speed", src.speed);
     if (how.srcWide && how.wide && (src.reframe !== "track" || how.item)) put("reframe", src.reframe);
-    for (const k of ["zoom", "zoom_amount", "zoom_x", "zoom_y"]) put(k, src[k]);
+    if (how.wide && dst.reframe === "fit") put("zoom", "none");   // shown whole: no zoom
+    else for (const k of ["zoom", "zoom_amount", "zoom_x", "zoom_y"]) put(k, src[k]);
     if (!how.last) { put("transition", src.transition); put("transition_duration", src.transition_duration); }
     // a level drawn with points belongs to its own footage: neither copied from it nor pasted over it
     if (how.sound && !(src.levels && src.levels.length) && !(dst.levels && dst.levels.length)) put("volume", src.volume);

@@ -91,6 +91,25 @@ def test_a_zoom_keeps_within_its_limits_and_keeps_what_the_creator_set(index):
     assert off.segments[0].zoom == "none"
 
 
+def test_a_wide_shot_shown_whole_has_no_zoom_and_claude_knows_it(index):
+    """reframe 'fit' (the whole horizontal picture over its own blurred picture): only for a wide clip, and
+    never with a zoom, whoever set it. Claude is told what it is for, in its instructions and in the field."""
+    from reelcut.director import REVIEW_BRIEF, SYSTEM
+    from reelcut.plan import EditPlan
+
+    p = sanitize(make_plan([seg("c1", 0.4, 2.05, reframe="fit", zoom="in", zoom_amount=2.0),
+                            seg("c2", 1.0, 3.0, reframe="fit", zoom="punch", keep_audio=False)], []), index)
+    assert (p.segments[0].reframe, p.segments[0].zoom) == ("fit", "none")
+    assert (p.segments[1].reframe, p.segments[1].zoom) == ("auto", "punch")    # an upright clip has no framing to choose
+    # the same clean-up for a plan the creator saved by hand
+    hand = sanitize(make_plan([seg("c1", 0.4, 2.05, reframe="fit", zoom="punch")], []), index, snap=False)
+    assert hand.segments[0].zoom == "none"
+    # what Claude is told: when to show the whole picture, that it has no zoom, and to keep it where the creator set it
+    assert '"fit"' in SYSTEM and "blurred" in SYSTEM and 'Keep "fit"' in SYSTEM and '"fit"' in REVIEW_BRIEF
+    field = EditPlan.model_json_schema()["$defs"]["Segment"]["properties"]["reframe"]
+    assert "fit" in field["enum"] and "No zoom" in field["description"]
+
+
 def test_sanitize_moves_cuts_out_of_words(index):
     p = sanitize(make_plan([seg(start=0.7, end=1.3)], []), index)  # both cuts are inside a word
     assert p.segments[0].start == pytest.approx(0.45)   # before "שלום" (0.5)
