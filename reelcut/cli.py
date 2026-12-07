@@ -52,13 +52,11 @@ def _index(p: Path) -> dict:
     return json.loads(f.read_text(encoding="utf-8"))
 
 
-def _store_plan(p: Path, plan: EditPlan) -> Path:
-    versions = p / "plans"
-    versions.mkdir(exist_ok=True)
-    n = len(list(versions.glob("v*.json"))) + 1
-    plan.save(versions / f"v{n:03d}.json")
-    plan.save(p / "plan.json")
-    return versions / f"v{n:03d}.json"
+def _store_plan(p: Path, plan: EditPlan, label: str = "") -> Path:
+    from .project import Project
+
+    vid = Project(p.name).store_plan(plan, label)
+    return p / "plans" / f"{vid}.json"
 
 
 def _log(msg: str) -> None:
@@ -134,7 +132,7 @@ def plan(name: str):
     d = _load(p)
     console.print("Claude is watching the footage and planning the edit…")
     result = _api_guard(make_plan, _index(p), d["brief"], d.get("target_len"))
-    v = _store_plan(p, result)
+    v = _store_plan(p, result, "עריכה ראשונה של Claude")
     console.print(f"[green]Plan saved[/green] ({v.name}).")
     _print_plan(result)
 
@@ -177,7 +175,7 @@ def revise(
     current = EditPlan.load(p / "plan.json")
     console.print("Claude is revising the edit…")
     result = _api_guard(revise_plan, _index(p), d["brief"], current, instruction, d.get("target_len"))
-    v = _store_plan(p, result)
+    v = _store_plan(p, result, instruction)
     console.print(f"[green]Plan updated[/green] ({v.name}).")
     _print_plan(result)
     if not no_render:
@@ -187,14 +185,35 @@ def revise(
 @app.command()
 def undo(name: str):
     """Go back to the previous plan version."""
-    p = _proj(name)
-    versions = sorted((p / "plans").glob("v*.json"))
-    if len(versions) < 2:
+    from .project import Project
+
+    _proj(name)
+    vid = Project(name).undo()
+    if vid is None:
         console.print("Nothing to undo.")
         raise typer.Exit(1)
-    versions[-1].rename(versions[-1].with_suffix(".undone"))
-    EditPlan.load(versions[-2]).save(p / "plan.json")
-    console.print(f"Back to {versions[-2].name}. Run `reelcut render {name}` to re-render.")
+    console.print(f"Back to {vid}. Run `reelcut render {name}` to re-render.")
+
+
+@app.command()
+def web(
+    port: int = typer.Option(8765, help="Port for the local web app"),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Don't open the browser"),
+):
+    """Open the web editor (runs only on this computer)."""
+    import threading
+    import webbrowser
+
+    import uvicorn
+
+    media.require_ffmpeg()
+    _home().mkdir(parents=True, exist_ok=True)
+    os.environ["REELCUT_HOME"] = str(_home().resolve())
+    url = f"http://127.0.0.1:{port}"
+    console.print(f"reelcut is running at [bold]{url}[/bold]  (projects: {_home().resolve()})  Ctrl+C to stop")
+    if not no_browser:
+        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+    uvicorn.run("reelcut.web.server:app", host="127.0.0.1", port=port, log_level="warning")
 
 
 @app.command()

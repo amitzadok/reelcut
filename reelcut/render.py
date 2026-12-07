@@ -73,14 +73,15 @@ def _atempo(speed: float) -> str:
     return ",".join(parts)
 
 
-def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path) -> None:
+def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool = False) -> None:
     src = Path(clip["path"])
     focus = _auto_focus_x(src, seg, tmp) if seg.reframe == "auto" else 0.5
     speed = seg.speed or 1.0
     dur = (seg.end - seg.start) / speed
+    w, h = (W // 2, H // 2) if preview else (W, H)
     vf = (
         _crop_filter(clip["display_w"], clip["display_h"], seg, focus)
-        + f"scale={W}:{H}:flags=lanczos,setsar=1,fps={FPS},setpts=(PTS-STARTPTS)/{speed:.4f}"
+        + f"scale={w}:{h}:flags={'bilinear' if preview else 'lanczos'},setsar=1,fps={FPS},setpts=(PTS-STARTPTS)/{speed:.4f}"
     )
     cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{seg.start:.3f}", "-t", f"{seg.end - seg.start:.3f}", "-i", str(src)]
     if seg.keep_audio and clip["has_audio"]:
@@ -89,7 +90,8 @@ def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path) -> None:
     else:
         cmd += ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo",
                 "-vf", vf, "-map", "0:v:0", "-map", "1:a:0"]
-    cmd += ["-t", f"{dur:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
+    cmd += ["-t", f"{dur:.3f}", "-c:v", "libx264", "-preset", "ultrafast" if preview else "veryfast",
+            "-crf", "26" if preview else "17", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(out)]
     media.run(cmd)
 
@@ -102,8 +104,10 @@ def render(
     music: Optional[Path] = None,
     font: str = "Arial",
     log: Callable[[str], None] = print,
+    preview: bool = False,
 ) -> Path:
-    tmp = proj / "work" / "render"
+    """preview=True: half resolution, fastest encoder settings, no cover/post files."""
+    tmp = proj / "work" / ("render_preview" if preview else "render")
     tmp.mkdir(parents=True, exist_ok=True)
     if not plan.segments:
         raise ValueError("The edit plan has no segments.")
@@ -112,7 +116,7 @@ def render(
     for i, seg in enumerate(plan.segments, 1):
         log(f"segment {i}/{len(plan.segments)}: {seg.clip_id} {seg.start:.2f}-{seg.end:.2f} ({seg.role})")
         p = tmp / f"seg_{i:03d}.mp4"
-        render_segment(seg, index["clips"][seg.clip_id], p, tmp)
+        render_segment(seg, index["clips"][seg.clip_id], p, tmp, preview)
         parts.append(p)
 
     concat_list = tmp / "concat.txt"
@@ -120,7 +124,7 @@ def render(
     body = tmp / "body.mp4"
     media.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(body)])
 
-    ass = proj / "captions.ass"
+    ass = tmp / "captions.ass"
     build_ass(plan, index, ass, font=font)
     ass_arg = str(ass.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
@@ -140,10 +144,13 @@ def render(
         fc = f"[0:v]ass='{ass_arg}'[v];[0:a]loudnorm=I=-14:TP=-1.5:LRA=11[a]"
     cmd += [
         "-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-profile:v", "high", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "ultrafast" if preview else "medium", "-crf", "26" if preview else "18",
+        "-profile:v", "high", "-pix_fmt", "yuv420p",
         "-r", str(FPS), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_path),
     ]
     media.run(cmd)
+    if preview:
+        return out_path
 
     media.extract_frame(out_path, plan.cover_time, out_path.with_name(out_path.stem + "_cover.jpg"), box=1920)
     tags = " ".join(h if h.startswith("#") else f"#{h}" for h in plan.hashtags)
