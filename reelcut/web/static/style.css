@@ -198,6 +198,41 @@ summary { cursor: pointer; margin-top: 6px; }
 .phone { height: 100%; max-height: 100%; aspect-ratio: 9/16; max-width: 100%; background: #000; border-radius: 18px; overflow: hidden; border: 1px solid var(--line); position: relative; display: grid; place-items: center; }
 .phone video { width: 100%; height: 100%; object-fit: contain; }
 .phone .empty { color: var(--muted); text-align: center; padding: 18px; display: grid; gap: 10px; justify-items: center; font-size: 13px; }
+.phone.live { cursor: pointer; }
+.vrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: center; }
+.bigplay { position: absolute; left: 50%; top: 50%; width: 58px; height: 58px; margin: -29px 0 0 -29px; border-radius: 50%; background: rgba(14,15,18,.55); backdrop-filter: blur(4px);
+  display: grid; place-items: center; color: #fff; pointer-events: none; z-index: 2; }
+.bigplay .i { margin-left: 3px; }
+.livewait { position: absolute; inset: 0; z-index: 3; background: rgba(12,13,16,.86); display: grid; align-content: center; justify-items: center; gap: 8px; padding: 18px; text-align: center; font-size: 13px; cursor: default; }
+.livewait .progress { width: 70%; }
+.livewait[hidden], .bigplay[hidden] { display: none; }
+/* the live view (live.js): a canvas with the picture, and the texts over it in the 1080x1920 coordinates of the subtitle file */
+.lv { position: absolute; inset: 0; overflow: hidden; background: #000; }
+.lv canvas { width: 100%; height: 100%; display: block; }
+.lv.waiting::after { content: ""; position: absolute; left: 50%; top: 50%; width: 26px; height: 26px; margin: -13px; border-radius: 50%; border: 3px solid rgba(255,255,255,.25); border-top-color: #fff; animation: spin .8s linear infinite; }
+.lv-pool { position: fixed; left: 0; top: 0; width: 2px; height: 2px; overflow: hidden; opacity: .01; pointer-events: none; z-index: -1; }
+.lv-pool video { width: 2px; height: 2px; }
+.lv-txt { position: absolute; left: 0; top: 0; width: 1080px; height: 1920px; transform-origin: 0 0; pointer-events: none; direction: ltr; font-weight: 700; text-align: center; }
+.lv-cap, .lv-ov { position: absolute; left: 90px; right: 90px; }
+.lv-cap { white-space: nowrap; --o: 6px; }
+.lv-cap.at-bottom { bottom: 560px; } .lv-cap.at-top { top: 420px; } .lv-cap.at-center { top: 960px; transform: translateY(-50%); }
+.lv-cap .hi { color: var(--hi); }
+.lv-cap.boxed > span { background: rgba(0,0,0,.53); box-shadow: 0 0 0 14px rgba(0,0,0,.53); }
+/* an outline as libass draws it: round, outside the letters */
+.lv-cap:not(.boxed) > span, .lv-ov.ov-label span { text-shadow:
+  var(--o) 0 0 #000, calc(var(--o) * .92) calc(var(--o) * .38) 0 #000, calc(var(--o) * .71) calc(var(--o) * .71) 0 #000, calc(var(--o) * .38) calc(var(--o) * .92) 0 #000,
+  0 var(--o) 0 #000, calc(var(--o) * -.38) calc(var(--o) * .92) 0 #000, calc(var(--o) * -.71) calc(var(--o) * .71) 0 #000, calc(var(--o) * -.92) calc(var(--o) * .38) 0 #000,
+  calc(var(--o) * -1) 0 0 #000, calc(var(--o) * -.92) calc(var(--o) * -.38) 0 #000, calc(var(--o) * -.71) calc(var(--o) * -.71) 0 #000, calc(var(--o) * -.38) calc(var(--o) * -.92) 0 #000,
+  0 calc(var(--o) * -1) 0 #000, calc(var(--o) * .38) calc(var(--o) * -.92) 0 #000, calc(var(--o) * .71) calc(var(--o) * -.71) 0 #000, calc(var(--o) * .92) calc(var(--o) * -.38) 0 #000,
+  calc(var(--o) * .5) calc(var(--o) * .5) 0 #000, calc(var(--o) * -.5) calc(var(--o) * .5) 0 #000, calc(var(--o) * .5) calc(var(--o) * -.5) 0 #000, calc(var(--o) * -.5) calc(var(--o) * -.5) 0 #000; }
+.lv-ov { transform: translateY(var(--dy, 0px)) scale(var(--sc, 1)); text-wrap: balance; }
+.lv-ov[hidden] { display: none; }
+.lv-ov.at-top { top: 330px; transform-origin: 50% 0; } .lv-ov.at-bottom { bottom: 780px; transform-origin: 50% 100%; }
+.lv-ov.at-center { top: 960px; transform: translateY(calc(-50% + var(--dy, 0px))) scale(var(--sc, 1)); }
+.lv-ov span { -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.lv-ov.ov-hook { color: #fff; } .lv-ov.ov-hook span { background: #000; box-shadow: 0 0 0 18px #000; }
+.lv-ov.ov-label { color: #fff; --o: 5px; }
+.lv-ov.ov-cta { color: #000; } .lv-ov.ov-cta span { background: var(--hi); box-shadow: 0 0 0 18px var(--hi); }
 .stale { position: absolute; top: 8px; left: 8px; right: 8px; display: flex; justify-content: center; z-index: 2; }
 .stale button { background: rgba(14,15,18,.85); backdrop-filter: blur(6px); border: 1px solid var(--line); color: var(--warn); border-radius: 99px; padding: 4px 10px; font-size: 12px; cursor: pointer; font-weight: 600; }
 

@@ -10,22 +10,29 @@ import subprocess
 
 import pytest
 
-from reelcut.captions import output_words
-from reelcut.plan import EditPlan
+from typing import get_args
+
+from reelcut.captions import caption_events, clean_style, output_words
+from reelcut.plan import EditPlan, Segment, Transition
+from reelcut.render import LOOK_ORDER, crop_window
 
 from conftest import NODE, ROOT, make_index, needs_node, seg
 
 TIMING = ROOT / "reelcut" / "web" / "static" / "timing.js"
+LIVE = ROOT / "reelcut" / "web" / "static" / "live.js"
 SCRIPT = """
 const RC = require(process.argv[1]);
 const cases = JSON.parse(require("fs").readFileSync(0, "utf8"));
-console.log(JSON.stringify(cases.map(({ plan, clips }) => ({
+console.log(JSON.stringify(cases.map(({ plan, clips, styles }) => ({
   timeline: RC.timeline(plan).map((x) => [x.start, x.dur]),
   transitions: plan.segments.map((_, i) => RC.transAt(plan, i)),
   total: RC.totalDur(plan),
   words: RC.outputWords(plan, clips),
+  captions: styles.map((st) => RC.captionEvents(plan, clips, st)),
 }))));
 """
+# subtitle styles that lay the same words out differently: lines of one word and of many, big and small letters
+STYLES = [{}, {"max_words": 1, "size": 112, "punct": True, "lead": 0.12}, {"max_words": 5, "size": 60, "lead": 0}]
 TRANSITIONS = ["cut", "cut", "cut", "fade", "dissolve", "slideleft", "zoomin"]
 
 
@@ -51,12 +58,13 @@ def test_python_and_javascript_agree_on_timing(tmp_path):
              for cid, c in index["clips"].items()}
     plans = [random_plan(rng, index) for _ in range(300)]
     plans.append(EditPlan.model_validate({**plans[0].model_dump(), "segments": []}))
+    styles = [clean_style(s) for s in STYLES]
     out = subprocess.run([NODE, "-e", SCRIPT, str(TIMING)], input=json.dumps(
-        [{"plan": p.model_dump(), "clips": clips} for p in plans]), capture_output=True, text=True, timeout=120)
+        [{"plan": p.model_dump(), "clips": clips, "styles": styles} for p in plans]), capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr
     results = json.loads(out.stdout)
     assert len(results) == len(plans)
-    spoken = 0
+    spoken = shown = 0
     for p, js in zip(plans, results):
         assert [v for row in js["timeline"] for v in row] == pytest.approx([v for row in p.timeline() for v in row], abs=1e-9)
         assert js["transitions"] == pytest.approx([p.transition_at(i) for i in range(len(p.segments))], abs=1e-9)
@@ -66,11 +74,86 @@ def test_python_and_javascript_agree_on_timing(tmp_path):
         assert [w["start"] for w in js["words"]] == pytest.approx([w["start"] for w in py_words], abs=1e-9)
         assert [w["end"] for w in js["words"]] == pytest.approx([w["end"] for w in py_words], abs=1e-9)
         spoken += len(py_words)
+        # the subtitles of the live view are the subtitles of the video: same lines, same highlighted word, same moments
+        for st, js_events in zip(styles, js["captions"]):
+            py_events = caption_events(p, index, st)
+            assert [(e["words"], e["hi"]) for e in js_events] == [(e["words"], e["hi"]) for e in py_events]
+            assert [e["start"] for e in js_events] == pytest.approx([e["start"] for e in py_events], abs=1e-9)
+            assert [e["end"] for e in js_events] == pytest.approx([e["end"] for e in py_events], abs=1e-9)
+            shown += len(py_events)
     assert spoken > 300      # the comparison really covered words, not only empty lists
+    assert shown > 900
 
 
 @needs_node
 def test_editing_helpers():
     """Texts that follow their shots, silence removal, cutting on the beat (tests/js/timing.test.js)."""
     out = subprocess.run([NODE, str(ROOT / "tests" / "js" / "timing.test.js")], capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stdout + out.stderr
+
+
+LIVE_SCRIPT = """
+const L = require(process.argv[1]).math, RC = require(process.argv[2]);
+const { sizes, plans } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+console.log(JSON.stringify({
+  looks: L.LOOKS, kinds: L.KINDS,
+  windows: sizes.map(([w, h, reframe]) => L.cropWindow(w, h, reframe)),
+  follows: sizes.map(([w, h, reframe]) => L.followsSubject(w, h, reframe)),
+  layouts: plans.map(({ plan, times }) => { const tl = RC.timeline(plan); return times.map((t) => L.layout(plan, tl, t)); }),
+  slots: plans.map(({ plan }) => L.slots(plan)),
+}));
+"""
+
+
+@needs_node
+def test_the_live_view_frames_and_cuts_like_the_renderer(tmp_path):
+    """reelcut/web/static/live.js draws the edit in the browser. Where it repeats decisions of the
+    renderer (the 9:16 window, which pieces are on screen at a moment), both are compared."""
+    rng = random.Random(11)
+    index = make_index(tmp_path)
+    sizes = [(w, h, r) for w, h in [(1280, 720), (1920, 1080), (3840, 2160), (720, 1280), (1080, 1920), (1080, 1350),
+                                    (1440, 1080), (1000, 1000), (608, 1080), (1081, 1920), (640, 480)]
+             for r in ("auto", "center", "left", "right", "track")]
+    plans = []
+    for _ in range(80):
+        p = random_plan(rng, index)
+        plans.append({"plan": p.model_dump(), "times": [round(rng.uniform(0, p.duration()), 3) for _ in range(12)] + [0, p.duration()]})
+    out = subprocess.run([NODE, "-e", LIVE_SCRIPT, str(LIVE), str(TIMING)], input=json.dumps({"sizes": sizes, "plans": plans}),
+                         capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    js = json.loads(out.stdout)
+
+    # the looks are rows of the renderer's colour table, in its order; every transition of a plan can be drawn
+    assert js["looks"] == list(LOOK_ORDER)
+    assert set(js["kinds"]) == set(get_args(Transition)) - {"cut"} and len(set(js["kinds"].values())) == len(js["kinds"])
+
+    for (w, h, reframe), win, follows in zip(sizes, js["windows"], js["follows"]):
+        s = Segment.model_validate(seg("c1", 0, 1, reframe=reframe))
+        py = crop_window(w, h, s)
+        want = {"x": 0, "y": 0, "w": 1, "h": 1} if py is None else {"x": py["x"][0][1] / w, "y": py["y"] / h, "w": py["w"] / w, "h": py["h"] / h}
+        assert win == pytest.approx(want, abs=1e-9), (w, h, reframe)
+        # a window that follows a face or an item is asked from the server; the others are worked out in the browser
+        moving = crop_window(w, h, s, [(0.0, 0.2), (1.0, 0.8)])
+        assert follows == (moving is not None and len(moving["x"]) > 1), (w, h, reframe)
+
+    for case, layouts, slots in zip(plans, js["layouts"], js["slots"]):
+        p = EditPlan.model_validate(case["plan"])
+        tl = p.timeline()
+        for t, lay in zip(case["times"], layouts):
+            on = [i for i, (start, dur) in enumerate(tl) if start <= t < start + dur] or [len(tl) - 1]
+            if lay["b"] >= 0:      # two pieces: one leaving, one coming in, part of the way through
+                assert [lay["a"], lay["b"]] == on[-2:], (t, tl)
+                td = tl[lay["a"]][0] + tl[lay["a"]][1] - tl[lay["b"]][0]
+                assert lay["p"] == pytest.approx((t - tl[lay["b"]][0]) / td, abs=1e-6) and 0 <= lay["p"] <= 1
+            else:
+                assert lay["a"] == on[-1], (t, tl)
+        # two pieces next to each other never share a video element, even when they come from one clip
+        ids = [f"{s.clip_id}#{k}" for s, k in zip(p.segments, slots)]
+        assert all(a != b for a, b in zip(ids, ids[1:]))
+
+
+@needs_node
+def test_live_view_helpers():
+    """Zoom, fades, text animation and the lowering of the music (tests/js/live.test.js)."""
+    out = subprocess.run([NODE, str(ROOT / "tests" / "js" / "live.test.js")], capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stdout + out.stderr

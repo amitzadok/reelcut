@@ -1,10 +1,14 @@
-"""Shared fixtures: a small made-up project (no ffmpeg, no Claude, no transcription needed)."""
+"""Shared fixtures: a small made-up project (no ffmpeg, no Claude, no transcription needed), and
+two short real clips for the tests that do need ffmpeg."""
 from __future__ import annotations
 
 import json
+import math
 import shutil
+import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from reelcut.plan import EditPlan
@@ -22,6 +26,55 @@ SPEECH = [
     (0.5, 0.9, "שלום"), (1.05, 1.5, "לכולם,"), (1.6, 2.0, "היום"), (2.1, 2.3, "אה"), (2.4, 2.7, "אני"),
     (2.8, 3.2, "מראה"), (3.3, 3.6, "לכם"), (4.8, 5.1, "איך"), (5.2, 5.7, "עורכים"), (5.8, 6.3, "רילז"),
 ]
+
+
+# ------------------------------------------------------------------ real footage (needs ffmpeg)
+FW, FH, BOX, FLEN = 1280, 720, 90, 5.0
+
+
+def square_x(t: float) -> float:
+    """Centre of the red square of h.mp4 at clip time t, 0..1 of the width."""
+    return (100 + 900 * (0.5 - 0.5 * math.cos(1.5 * t)) + BOX / 2) / FW
+
+
+# the square as the creator would mark it on the frame at 0.4s
+TARGET = {"t": 0.4, "x": square_x(0.4) - BOX / 2 / FW, "y": 300 / FH, "w": BOX / FW, "h": BOX / FH}
+
+
+def ff(*args) -> None:
+    subprocess.run(["ffmpeg", "-y", "-v", "error", *args], check=True)
+
+
+def red_x(img):
+    """Where the red square is in a picture (0..1 of its width), or None when it is not in it."""
+    b, g, r = (img[:, :, k].astype(int) for k in range(3))
+    xs = np.where((r > 205) & (g < 70) & (b < 70))[1]   # the background's reds are washed out, the square is pure
+    return float(xs.mean() / img.shape[1]) if len(xs) > 40 else None
+
+
+@pytest.fixture(scope="session")
+def footage(tmp_path_factory) -> Path:
+    """h.mp4: 1280x720, 5s, a red square sliding over a blurred test picture, a 330 Hz tone.
+    v.mp4: 720x1280, 3s, no sound."""
+    d = tmp_path_factory.mktemp("footage")
+    ff("-f", "lavfi", "-i", f"testsrc2=s={FW}x{FH}:d={FLEN}:r=30", "-f", "lavfi", "-i", f"color=c=red:s={BOX}x{BOX}:d={FLEN}:r=30",
+       "-f", "lavfi", "-i", f"sine=frequency=330:duration={FLEN}",
+       "-filter_complex", "[0]boxblur=6,eq=saturation=0.5[bg];[bg][1]overlay=x='100+900*(0.5-0.5*cos(t*1.5))':y=300[v]",
+       "-map", "[v]", "-map", "2:a", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+       "-t", str(FLEN), str(d / "h.mp4"))
+    ff("-f", "lavfi", "-i", "testsrc=s=720x1280:d=3:r=30", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+       "-an", str(d / "v.mp4"))
+    return d
+
+
+def footage_clips(footage: Path) -> dict:
+    """The two clips as a project lists them."""
+    return {
+        "c1": {"path": str(footage / "h.mp4"), "duration": FLEN, "display_w": FW, "display_h": FH, "fps": 30.0,
+               "has_audio": True, "transfer": "bt709"},
+        "c2": {"path": str(footage / "v.mp4"), "duration": 3.0, "display_w": 720, "display_h": 1280, "fps": 30.0,
+               "has_audio": False, "transfer": "bt709"},
+    }
 
 
 def make_index(folder: Path) -> dict:

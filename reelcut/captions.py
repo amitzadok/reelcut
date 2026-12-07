@@ -200,26 +200,37 @@ def _shown(word: str, punct: bool) -> str:
     return word if punct else (SOFT_PUNCT.sub("", word) or word)
 
 
+def caption_events(plan: EditPlan, index: dict, st: dict) -> List[dict]:
+    """What the subtitles show, moment by moment: [{start, end, words, hi}], one entry for every
+    spoken word: the words of its line as they appear on screen, and which of them (`hi`) is
+    highlighted from `start` to `end`. `st` is a cleaned style. The editor's live preview
+    computes the same list in the browser (timing.js)."""
+    out = []
+    early = lambda t: max(0.0, t - st["lead"])  # noqa: E731
+    for line in caption_lines(plan, index, st["max_words"], max_chars_for(st["size"])):
+        chunk = line["words"]
+        shown = [_shown(x["word"], st["punct"]) for x in chunk]
+        for i, w in enumerate(chunk):
+            start = early(w["start"])
+            end = early(chunk[i + 1]["start"] if i + 1 < len(chunk) else line["end"])
+            if end > start:
+                out.append({"start": start, "end": end, "words": shown, "hi": i})
+    return out
+
+
 def build_ass(plan: EditPlan, index: dict, path: Path, font: str = "Arial", style: Optional[dict] = None) -> None:
     st = clean_style(style, font)
     hi, base = _ass_color(st["highlight"]), _ass_color(st["color"])
     lines = [_header(st)]
     if plan.captions:
-        early = lambda t: max(0.0, t - st["lead"])  # noqa: E731
-        for line in caption_lines(plan, index, st["max_words"], max_chars_for(st["size"])):
-            chunk = line["words"]
-            shown = [_esc(_shown(x["word"], st["punct"])) for x in chunk]
+        for ev in caption_events(plan, index, st):
+            shown = [_esc(x) for x in ev["words"]]
             # libass lays out every piece between style changes on its own. The mark at the start of
             # each piece makes all of them right-to-left, so a Hebrew line keeps its word order while
             # the highlight moves through it.
             m = _mark(" ".join(shown))
-            for i, w in enumerate(chunk):
-                start = early(w["start"])
-                end = early(chunk[i + 1]["start"] if i + 1 < len(chunk) else line["end"])
-                if end <= start:
-                    continue
-                parts = [(f"{{\\c{hi}&}}{m}{x}{{\\c{base}&}}{m}" if j == i else x) for j, x in enumerate(shown)]
-                lines.append(f"Dialogue: 0,{_ts(start)},{_ts(end)},Caption,,0,0,0,,{m}{' '.join(parts)}")
+            parts = [(f"{{\\c{hi}&}}{m}{x}{{\\c{base}&}}{m}" if j == ev["hi"] else x) for j, x in enumerate(shown)]
+            lines.append(f"Dialogue: 0,{_ts(ev['start'])},{_ts(ev['end'])},Caption,,0,0,0,,{m}{' '.join(parts)}")
     style_for = {"hook": "Hook", "label": "Label", "cta": "CTA"}
     anchor = {"top": (8, 330), "center": (5, 960), "bottom": (2, 1140)}
     for o in plan.overlays:

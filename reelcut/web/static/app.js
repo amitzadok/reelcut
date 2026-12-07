@@ -2,6 +2,7 @@
 /* reelcut web editor: vanilla JS, no build step.
 
    The screen is built around the cut itself:
+     viewer          the edit itself, played live from the footage (live.js); the finished file is a second view
      stage (#insp)   the story: which pieces of the raw footage made it in, or the piece being trimmed
      tools (#panel)  one equal entry per tool: Claude, raw footage, texts, subtitles, sound, look, transitions…
      timeline (#tl)  one lane per layer; the sound and music lanes carry their own level lines            */
@@ -143,9 +144,9 @@ const OSTYLE = { hook: "כותרת", label: "תווית", cta: "קריאה לפ�
 const ANIMS = { fade: "עמעום", pop: "קפיצה", slide: "החלקה", none: "ללא" };
 // what is running now (shown next to the spinner), and the same thing as a noun (when it did not finish)
 const JOBNAME = { analyze: "מנתח את החומר", plan: "Claude עורך", revise: "Claude עורך", review: "Claude בודק את התוצאה", hooks: "Claude מחפש פתיחות",
-  preview: "מכין תצוגה מקדימה", render: "מייצא את הסרטון", learn: "לומד את הסגנון", export: "מכין חבילת עריכה" };
+  preview: "מכין תצוגה מדויקת", render: "מייצא את הסרטון", learn: "לומד את הסגנון", export: "מכין חבילת עריכה" };
 const JOBNOUN = { analyze: "ניתוח החומר", plan: "העריכה", revise: "העריכה", review: "הבדיקה", hooks: "הצעת הפתיחות",
-  preview: "התצוגה המקדימה", render: "ייצוא הסרטון", learn: "הלמידה", export: "חבילת העריכה" };
+  preview: "התצוגה המדויקת", render: "ייצוא הסרטון", learn: "הלמידה", export: "חבילת העריכה" };
 const CLAUDE_EDITS = ["plan", "revise", "review"];  // jobs that replace the plan when they finish
 const CAP_PRESETS = [
   ["קלאסי", { size: 84, color: "#FFFFFF", highlight: "#FFE500", position: "bottom", box: false, max_words: 3 }],
@@ -174,7 +175,8 @@ function normalize(pl) {
 const S = {
   project: null, index: null, plan: null, sel: null, tool: "chat", allScope: false,
   hist: [], fut: [], manual: false, saveT: null, saving: false,
-  pps: null, playhead: 0, job: null, pollTimer: null, playerTab: null, showLog: false, showKeys: false,
+  pps: null, playhead: 0, job: null, pollTimer: null, showLog: false, showKeys: false,
+  view: "live", live: null, liveSrc: null, liveTimer: null,   // the viewer: the live edit (live.js) or the finished file
   renderKey: null,                                   // fingerprint of the saved edit; a render is fresh when it carries the same one
   draft: { chat: "", settings: null, perf: null },   // what the user typed and did not send/save yet
   music: null, peaks: {}, brand: null, csv: null, trk: null, preRevise: null, styleT: null,
@@ -189,6 +191,7 @@ function route() {
   clearInterval(S.pollTimer);
   const m = location.hash.match(/^#\/p\/(.+)$/);
   if (m) return openProject(decodeURIComponent(m[1]));
+  killLive();
   if (location.hash === "#/style") return renderStyle();
   renderHome();
 }
@@ -325,8 +328,9 @@ async function openProject(name) {
     S.index = p.analyzed ? await api("GET", `/api/projects/${encodeURIComponent(name)}/index`) : null;
     S.plan = p.plan ? normalize(clone(p.plan)) : null;
     if (switching) {  // nothing of the previous project may leak into this one
+      killLive();
       Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false,
-        playerTab: null, preRevise: null, draft: { chat: "", settings: null, perf: null }, music: null, peaks: {}, csv: null, trk: null,
+        view: "live", preRevise: null, draft: { chat: "", settings: null, perf: null }, music: null, peaks: {}, csv: null, trk: null,
         openMsgs: new Set(), openNotes: false, src: null, showKeys: false });
       api("GET", "/api/profile").then((prof) => { S.brand = prof.brand || null; }).catch(() => {});
     }
@@ -348,6 +352,7 @@ async function refreshMeta() {
   S.renderKey = p.render_key;
   renderTop(); renderViewer(); renderTools();
   loadMusic();
+  syncLive(); loadLive();
 }
 async function putSettings(body, msg) {
   try { const r = await api("PUT", `/api/projects/${enc()}/settings`, body); setRenderKey(r.render_key); if (msg) toast(msg); return r; }
@@ -409,6 +414,7 @@ function renderProject() {
         h("section", { class: "viewer", id: "viewer" }),
         h("section", { class: "insp", id: "insp" }),
         h("section", { class: "tlwrap", id: "tl" })));
+    startLive();
     renderViewer(); renderTools(); renderStage(); renderTimeline();
   }
   renderTop();
@@ -445,7 +451,6 @@ function renderTop() {
     h("span", { class: "muted" }, "/"), h("span", { class: "crumb" }, p.name),
     h("span", { class: "savestate", id: "savestate" }),
     h("div", { class: "grow" }), pill, h("div", { class: "grow" }),
-    has ? h("button", { class: "btn sm", id: "btnpreview", disabled: running(), onclick: () => doRender(true), title: "גרסה מהירה לצפייה, באיכות נמוכה" }, icon("play"), "תצוגה מקדימה") : null,
     has ? h("button", { class: "btn sm primary", id: "btnrender", disabled: running(), onclick: () => doRender(false), title: "הסרטון המוכן, באיכות מלאה" }, "ייצוא הסרטון") : null,
     o.final ? h("a", { class: "btn sm icon", href: o.final.url, download: `${p.name}.mp4`, title: "הורדת הסרטון" }, icon("down")) : null)));
   setSaveState();
@@ -459,34 +464,113 @@ function setSaveState(state) {
 }
 
 // ================================================================== viewer
-function isStale() {
-  const out = S.project.outputs[S.playerTab];
-  return !!out && !!S.renderKey && out.key !== S.renderKey;
+// The viewer shows the edit as it is right now, played straight from the footage. Once a file was
+// made (an export, or the quick exact preview), it can be watched in the second view.
+function fileOut() {
+  const o = S.project.outputs, k = ["preview", "final"].filter((x) => o[x]).sort((x, y) => o[y].mtime - o[x].mtime)[0];
+  return k ? { kind: k, ...o[k] } : null;
 }
+function isStale() { const out = fileOut(); return !!out && !!S.renderKey && out.key !== S.renderKey; }
 // the badge is toggled in place: redrawing the viewer would restart the video
 function updateStale() { const el = $("#stale"); if (el) el.hidden = !isStale(); }
 function setRenderKey(k) { if (k) { S.renderKey = k; updateStale(); } }
+
+// ---- the live view
+const liveData = () => ({ plan: S.plan, clips: S.index.clips, info: S.project.clip_info, style: S.project.style, targets: S.project.targets || {},
+  music: { on: useMusic(), volume: S.project.music_volume } });
+// after every change of the edit, of the subtitle style or of the music: the live view shows it at once
+function syncLive() { if (S.live && S.plan && S.index) S.live.setEdit(liveData()); }
+function startLive() {
+  if (!S.plan || !S.index) return;
+  if (!S.live) {
+    const name = encodeURIComponent(S.project.name);
+    S.live = RCLive.create({
+      onTime: (t) => { if (S.live) setPlayhead(t, false); },
+      onState: () => { if (S.live) updatePlayBtn(); },
+      framing: (q) => api("GET", `/api/projects/${name}/framing/${q.clip_id}?start=${q.start}&end=${q.end}&reframe=${q.reframe}`),
+    });
+    S.live.el.addEventListener("click", togglePlay);
+  }
+  syncLive();
+  S.live.seek(S.playhead);
+  loadLive();
+}
+function killLive() {
+  clearTimeout(S.liveTimer);
+  const l = S.live;
+  S.live = null; S.liveSrc = null;
+  if (l) l.destroy();
+}
+// The live view plays light copies of the footage. The server makes them once per file, in the
+// background; until the ones this edit uses are there, the viewer says how far it is.
+async function loadLive() {
+  clearTimeout(S.liveTimer);
+  const p = S.project;
+  if (!p || !S.live) return;
+  let d = null;
+  try { d = await api("GET", `/api/projects/${encodeURIComponent(p.name)}/live`); } catch { /* asked again below */ }
+  if (!S.project || S.project.name !== p.name || !S.live) return;
+  if (d) { S.liveSrc = d; S.live.setSources(d); paintLiveWait(); }
+  const pending = !d || Object.values(d.clips).some((c) => !c.ready && !c.error) || (!!p.music && !d.music && !d.music_error);
+  if (pending) S.liveTimer = setTimeout(loadLive, 1500);
+}
+// null when the live view can play; otherwise what it is waiting for
+function liveWait() {
+  if (!S.plan || !S.live) return null;
+  const d = S.liveSrc, used = [...new Set(S.plan.segments.map((s) => s.clip_id))];
+  if (!d) return { text: "טוען את התצוגה החיה…" };
+  const bad = used.find((c) => d.clips[c] && d.clips[c].error);
+  if (bad) return { text: `לא הצלחתי להכין את ${S.index.clips[bad].file} לתצוגה חיה`, sub: d.clips[bad].error, err: true };
+  const todo = used.filter((c) => !d.clips[c] || !d.clips[c].ready);
+  if (!todo.length) return null;
+  const done = used.length - todo.length, cur = Math.max(...todo.map((c) => (d.clips[c] || {}).progress || 0));
+  return { text: "מכין את חומר הגלם לתצוגה חיה", sub: used.length > 1 ? `קובץ ${done + 1} מתוך ${used.length} · ${pct(cur)}` : pct(cur),
+    frac: (done + cur) / used.length, note: "קורה פעם אחת לכל קובץ. אפשר להמשיך לערוך בינתיים." };
+}
+function paintLiveWait() {
+  const el = $("#livewait");
+  if (!el) return;
+  const w = liveWait();
+  el.hidden = !w;
+  if (w) fill(el, w.err ? icon("x", 22) : h("span", { class: "spinner" }), h("strong", {}, w.text), w.sub ? h("span", { class: "small" }, w.sub) : null,
+    w.frac != null ? h("div", { class: "progress" }, h("div", { style: { width: pct(w.frac) } })) : null, w.note ? h("span", { class: "small muted" }, w.note) : null);
+  updatePlayBtn();
+}
+function setView(v) {
+  S.view = v;
+  renderViewer();
+  if (v === "live" && S.live) S.live.seek(S.playhead);
+}
 function renderViewer() {
   const v = $("#viewer");
   if (!v) return;
-  const o = S.project.outputs;
-  const avail = ["preview", "final"].filter((k) => o[k]);
-  if (!S.playerTab || !o[S.playerTab]) S.playerTab = avail.sort((a, b) => o[b].mtime - o[a].mtime)[0] || null;
-  const out = S.playerTab ? o[S.playerTab] : null;
-  let video = null;
-  if (out) {
-    video = h("video", { id: "player", src: `${out.url}?v=${out.mtime}`, controls: true, playsinline: true });
-    video.addEventListener("timeupdate", () => { if (!S.scrubbing) setPlayhead(video.currentTime, false); });
-    video.addEventListener("play", () => { const tick = () => { if (video.paused) return; setPlayhead(video.currentTime, false); requestAnimationFrame(tick); }; tick(); updatePlayBtn(); });
-    video.addEventListener("pause", updatePlayBtn);
+  const out = fileOut();
+  const old = $("#player", v);
+  if (old && !old.paused) old.pause();   // a video taken off the page would go on sounding
+  let phone, under = null;
+  if (S.view === "file") {
+    if (S.live) S.live.pause();
+    if (out) {
+      phone = h("div", { class: "phone" },
+        h("div", { class: "stale", id: "stale", hidden: !isStale() }, h("button", { disabled: running(), onclick: () => doRender(true), title: "הקובץ הזה נוצר לפני השינויים האחרונים. לחיצה מכינה אותו מחדש, באיכות נמוכה." }, "העריכה השתנתה מאז · רענון")),
+        h("video", { id: "player", src: `${out.url}?v=${out.mtime}`, controls: true, playsinline: true }));
+      under = out.kind === "final" ? "הסרטון שיוצא, באיכות מלאה" : "תצוגה מדויקת, באיכות נמוכה";
+    } else {
+      phone = h("div", { class: "phone" }, h("div", { class: "empty" }, "כאן יופיע הסרטון אחרי הייצוא.",
+        h("button", { class: "btn sm primary", disabled: running(), onclick: () => doRender(false) }, "ייצוא הסרטון"),
+        h("button", { class: "btn sm ghost", id: "btnpreview", disabled: running(), onclick: () => doRender(true), title: "אותו סרטון באיכות נמוכה: מוכן מהר יותר, ומראה בדיוק איך ייראו הכתוביות ואיך יישמע הסאונד" }, "תצוגה מדויקת, מהירה יותר")));
+    }
+  } else {
+    phone = h("div", { class: "phone live", title: "לחיצה: ניגון ועצירה (רווח)" }, S.live ? S.live.el : null,
+      h("div", { class: "bigplay", id: "bigplay" }, icon("play", 26)),
+      h("div", { class: "livewait", id: "livewait", hidden: true, onclick: (e) => e.stopPropagation() }));
   }
-  fill(v,
-    h("div", { class: "phone" },
-      h("div", { class: "stale", id: "stale", hidden: !isStale() }, h("button", { disabled: running(), onclick: () => doRender(true), title: "מה שמוצג כאן הוא העריכה הקודמת" }, "יש שינויים שעוד לא כאן · רענון")),
-      video || h("div", { class: "empty" }, "עוד אין תצוגה מקדימה", h("button", { class: "btn sm", disabled: running(), onclick: () => doRender(true) }, icon("play"), "יצירת תצוגה מקדימה"))),
-    avail.length > 1 ? segc({ preview: "תצוגה מקדימה", final: "הסרטון המוכן" }, S.playerTab, (k) => { S.playerTab = k; renderViewer(); }) : null);
+  fill(v, phone,
+    h("div", { class: "vrow" },
+      segc([["live", "תצוגה חיה"], ["file", "הסרטון המוכן"]], S.view, setView),
+      under ? h("span", { class: "small muted" }, under) : null));
+  paintLiveWait();
 }
-const player = () => $("#player");
 
 // ================================================================== tools
 // Every tool gets the same button on the rail. null = a gap between the groups.
@@ -568,7 +652,7 @@ function chatTool() {
     h("div", { class: "composer" },
       h("div", { class: "sugg" },
         h("button", { class: "act", id: "askhooks", disabled: running(), title: "Claude יציע שלוש פתיחות אחרות מתוך החומר, לבחירתכם", onclick: () => startJob("hooks") }, icon("spark", 12), "הצעות לפתיחה"),
-        h("button", { class: "act", id: "askreview", disabled: running(), title: "Claude יצפה בתצוגה המקדימה ויתקן מה שלא עובד על המסך", onclick: () => startJob("review") }, icon("eye", 12), "בדיקת התוצאה"),
+        h("button", { class: "act", id: "askreview", disabled: running(), title: "Claude יצפה בסרטון ויתקן מה שלא עובד על המסך", onclick: () => startJob("review") }, icon("eye", 12), "בדיקת התוצאה"),
         msgs.length < 3 ? sugg.map((t) => h("button", { onclick: () => { input.value = S.draft.chat = t; input.focus(); grow(); } }, t)) : null),
       h("div", { class: "box" }, input, h("button", { class: "btn icon primary", onclick: send, title: "שליחה (Enter)" }, icon("send")))));
 }
@@ -598,7 +682,8 @@ async function applyHook(k) {
     await openProject(S.project.name);
     S.hist.push(pre); S.fut = [];  // Ctrl+Z brings the previous opening back
     select(null);
-    toast("הפתיחה הוחלפה. רעננו את התצוגה המקדימה כדי לראות אותה.");
+    setPlayhead(0);
+    toast("הפתיחה הוחלפה");
   } catch (e) { toast(e.message, true); }
 }
 
@@ -661,12 +746,12 @@ function capPreview(st) {
 }
 function saveStyle() {
   clearTimeout(S.styleT);
-  S.styleT = setTimeout(async () => { const r = await putSettings({ style: S.project.style }); if (r) S.project.style = r.style; }, 300);
+  S.styleT = setTimeout(async () => { const r = await putSettings({ style: S.project.style }); if (r) { S.project.style = r.style; syncLive(); } }, 300);
 }
 const leadText = (v) => (Math.abs(v) < 0.005 ? "בדיוק עם המילה" : v > 0 ? `${v.toFixed(2)} שנ׳ לפני המילה` : `${(-v).toFixed(2)} שנ׳ אחרי המילה`);
 function captionsTool() {
   const pl = S.plan, st = S.project.style;
-  const set = (patch) => { S.project.style = { ...S.project.style, ...patch }; saveStyle(); renderTools(); };
+  const set = (patch) => { S.project.style = { ...S.project.style, ...patch }; saveStyle(); renderTools(); syncLive(); };
   const i = selSeg(), idx = i == null ? pl.segments.map((_, k) => k) : [i];
   const groups = idx.map((k) => {
     const s = pl.segments[k];
@@ -713,7 +798,7 @@ function wordInput(cid, w) {
       if (w.orig === text) delete w.orig;
       el.value = text; paint(el);
       setRenderKey(r.render_key);
-      drawTracks(); renderStage();
+      drawTracks(); renderStage(); syncLive();
     } catch (e) { toast(e.message, true); el.value = w.word; }
   } });
   paint(el);
@@ -742,8 +827,8 @@ function soundTool() {
     p.music ? [
       h("div", { class: "row" }, h("span", { class: "chip one", title: p.music }, icon("music", 12), p.music),
         S.music && S.music.bpm ? h("span", { class: "chip", title: "קצב המוזיקה, בפעימות לדקה" }, `${Math.round(S.music.bpm)} BPM`) : null),
-      sw("להשמיע את המוזיקה", p.use_music !== false, async (v) => { if (await putSettings({ use_music: v })) { p.use_music = v; renderTimeline(); renderTools(); } }),
-      useMusic() ? slider("עוצמה", p.music_volume, { min: 0, max: 1, step: 0.05, k: "musvol" }, async (v) => { if (await putSettings({ music_volume: v })) { p.music_volume = v; renderTimeline(); renderTools(); } }) : null,
+      sw("להשמיע את המוזיקה", p.use_music !== false, async (v) => { if (await putSettings({ use_music: v })) { p.use_music = v; renderTimeline(); renderTools(); syncLive(); } }),
+      useMusic() ? slider("עוצמה", p.music_volume, { min: 0, max: 1, step: 0.05, k: "musvol" }, async (v) => { if (await putSettings({ music_volume: v })) { p.music_volume = v; renderTimeline(); renderTools(); syncLive(); } }) : null,
       useMusic() ? h("div", { class: "small muted" }, "כשמדברים, המוזיקה מונמכת מעצמה.") : null,
       h("div", { class: "row" },
         h("button", { class: "btn sm", id: "beatsnap", disabled: !hasBeats(), title: hasBeats() ? "כל חיתוך זז לפעימה הקרובה במוזיקה, בלי לחתוך מילים באמצע" : "צריך מוזיקה מושמעת עם קצב ברור", onclick: beatSnapCmd }, icon("beat", 13), "התאמת החיתוכים לקצב")),
@@ -893,6 +978,7 @@ function afterEdit(opts = {}) {
   S.manual = true;
   fixSel();
   scheduleSave();
+  syncLive();
   if (opts.tl !== false) renderTimeline();
   if (opts.stage !== false) renderStage();
   if (opts.tools !== false) renderTools();
@@ -928,7 +1014,7 @@ async function startJob(kind, body, onStart) {
     S.job = await api("POST", `/api/projects/${enc()}/${kind}`, body || {});
     if (onStart) onStart();
     S.showLog = false;
-    if (S.plan) { renderTop(); renderTools(); renderTimeline(); renderViewer(); } else renderProject();
+    if (S.plan) { if (S.live && CLAUDE_EDITS.includes(kind)) S.live.pause(); renderTop(); renderTools(); renderTimeline(); renderViewer(); } else renderProject();
     poll();
     return true;
   } catch (e) { toast(e.message, true); return false; }
@@ -954,7 +1040,6 @@ function poll() {
     if (j.status === "error") { toast(j.error || "משהו השתבש", true); }
     if (["analyze", ...CLAUDE_EDITS].includes(j.kind) || !S.plan) {
       if (j.kind !== "analyze") S.tool = "chat";
-      if (j.kind === "plan" || j.kind === "review") S.playerTab = "preview";  // the review leaves a fresh preview behind
       const pre = S.preRevise; S.preRevise = null;
       await openProject(name);
       // after Claude changes the edit, Ctrl+Z goes back to the plan before it
@@ -962,8 +1047,8 @@ function poll() {
       if (pre && j.status === "done" && last && last.version) { S.hist.push(pre); S.fut = []; renderTimeline(); }
     } else {
       if (j.status === "done") {
-        if (j.kind === "render") { S.playerTab = "final"; toast("הסרטון מוכן"); }
-        if (j.kind === "preview") S.playerTab = "preview";
+        if (j.kind === "render") { S.view = "file"; toast("הסרטון מוכן"); }
+        if (j.kind === "preview") S.view = "file";
         if (j.kind === "learn") toast(j.logs.some((l) => l.includes("כבר למדתי")) ? "כבר למדתי מהעריכה הזאת, אין מה לעדכן" : "״הסגנון שלי״ התעדכן");
         if (j.kind === "hooks") { S.tool = "chat"; toast("הפתיחות מחכות בשיחה עם Claude"); }
         if (j.kind === "export") { S.tool = "post"; toast("החבילה מוכנה להורדה"); }
@@ -1020,7 +1105,7 @@ async function setTarget(i, box) {
     S.trk = null;
     setRenderKey(r.render_key);
     if (S.plan.segments[i].reframe !== "track") edit((p) => (p.segments[i].reframe = "track"));
-    else renderStage();
+    else { renderStage(); syncLive(); }
     toast("הפריט סומן. המסגור יעקוב אחריו.");
   } catch (e) { toast(e.message, true); }
 }
@@ -1031,7 +1116,7 @@ async function clearTarget(cid) {
     S.trk = null;
     setRenderKey(r.render_key);
     if (S.plan.segments.some((x) => x.clip_id === cid && x.reframe === "track")) edit((p) => p.segments.forEach((x) => { if (x.clip_id === cid && x.reframe === "track") x.reframe = "auto"; }));
-    else renderStage();
+    else { renderStage(); syncLive(); }
   } catch (e) { toast(e.message, true); }
 }
 // where the item is during piece i: null while the server is still working on it
@@ -1050,12 +1135,13 @@ function trackFor(i) {
 function sourcePlayer(i) {
   const s = S.plan.segments[i], clip = S.index.clips[s.clip_id];
   if (!S.src || S.src.cid !== s.clip_id) {
-    const video = h("video", { src: clip.src, preload: "metadata", controls: true, playsinline: true });
+    const light = S.liveSrc && S.liveSrc.clips[s.clip_id] && S.liveSrc.clips[s.clip_id].src;
+    const video = h("video", { src: light || clip.src, preload: "metadata", controls: true, playsinline: true });
     const P = (S.src = { cid: s.clip_id, video, at: null, stopAt: null, shown: null, follow: () => {} });
     video.addEventListener("loadedmetadata", () => { if (P.at != null) { video.currentTime = P.at; P.at = null; } });
     video.addEventListener("timeupdate", () => { if (P.stopAt != null && video.currentTime >= P.stopAt) { video.pause(); P.stopAt = null; } P.follow(); });
     video.addEventListener("seeked", () => P.follow());
-    video.addEventListener("play", () => { const tick = () => { if (video.paused || !video.isConnected) return; P.follow(); requestAnimationFrame(tick); }; tick(); });
+    video.addEventListener("play", () => { if (S.live) S.live.pause(); const tick = () => { if (video.paused || !video.isConnected) return; P.follow(); requestAnimationFrame(tick); }; tick(); });
   }
   const P = S.src, key = `${i}:${s.start}`;
   if (P.shown !== key) {  // another piece, or a new in-point: show the frame it starts on
@@ -1186,7 +1272,7 @@ function renderTimeline() {
   if (!S.pps) S.pps = clamp(Math.max(300, (el.clientWidth || 900) - 160) / Math.max(total, 1), 12, 220);
   const lb = (ic, label, attrs) => h("button", { class: "btn sm ghost", ...attrs }, icon(ic, 14), label);
   const bar = h("div", { class: "tlbar" },
-    h("button", { class: "btn icon ghost", id: "playbtn", title: "ניגון ועצירה (רווח)", onclick: togglePlay }, icon(player() && !player().paused ? "pause" : "play")),
+    h("button", { class: "btn icon ghost", id: "playbtn", title: "ניגון ועצירה (רווח)", onclick: togglePlay }, icon(S.live && S.live.playing ? "pause" : "play")),
     h("span", { class: "time", id: "tltime" }, `${tc(S.playhead)} / ${tc(total)}`),
     h("span", { class: "sep" }),
     lb("cut", "חיתוך", { id: "cmd-split", title: "חיתוך הקטע במקום הסמן (S)", onclick: splitAtPlayhead }),
@@ -1216,7 +1302,7 @@ function renderTimeline() {
       () => edit((p) => p.segments.forEach((s) => { if (hasSound(s)) s.keep_audio = !anyOn; }))) : null),
     head("cc", "cc", "כתוביות", "captions", tog("tog-cc", pl.captions, "הסתרת הכתוביות", "הצגת כתוביות", () => edit((p) => (p.captions = !p.captions)))),
     head("music", "music", "מוזיקה", "sound", S.project.music ? tog("tog-music", useMusic(), "השתקת המוזיקה", "השמעת המוזיקה",
-      async () => { const v = !useMusic(); if (await putSettings({ use_music: v })) { S.project.use_music = v; renderTimeline(); renderTools(); } }) : null));
+      async () => { const v = !useMusic(); if (await putSettings({ use_music: v })) { S.project.use_music = v; renderTimeline(); renderTools(); syncLive(); } }) : null));
   fill(el, bar, h("div", { class: "tlbody" }, heads, h("div", { class: "tlscroll", id: "tlscroll" })),
     S.showKeys ? h("div", { class: "keys" }, KEYS.map(([k, d]) => h("div", {}, h("kbd", {}, k), h("span", {}, d)))) : null,
     claudeBusy() ? h("div", { class: "tlbusy" }, "Claude עורך…") : null);
@@ -1361,21 +1447,35 @@ function zoomBy(f) {
   const sc = $("#tlscroll"); if (sc) sc.scrollLeft = Math.max(0, 12 + S.playhead * S.pps - sc.clientWidth / 2);
 }
 
-function setPlayhead(t, seekPlayer = true) {
+// The playhead and the live view are one clock. seek = false: the live view is reporting where it is.
+function setPlayhead(t, seek = true) {
   const total = totalDur(S.plan);
   S.playhead = clamp(t, 0, total);
   const ph = $("#ph");
   if (ph) ph.style.left = (12 + S.playhead * S.pps) + "px";
   const tt = $("#tltime");
   if (tt) tt.textContent = `${tc(S.playhead)} / ${tc(total)}`;
-  const v = player();
-  if (seekPlayer && v && isFinite(v.duration)) v.currentTime = Math.min(S.playhead, v.duration - 0.01);
+  if (seek && S.live) { goLive(); S.live.seek(S.playhead); }
   // keep the playhead visible while playing
   const sc = $("#tlscroll");
-  if (sc && !seekPlayer) { const x = 12 + S.playhead * S.pps; if (x > sc.scrollLeft + sc.clientWidth - 40) sc.scrollLeft = x - 80; }
+  if (sc && !seek) { const x = 12 + S.playhead * S.pps; if (x > sc.scrollLeft + sc.clientWidth - 40 || x < sc.scrollLeft) sc.scrollLeft = Math.max(0, x - 80); }
 }
-function togglePlay() { const v = player(); if (!v) return toast("עוד אין תצוגה מקדימה. יוצרים אותה בכפתור שלמעלה."); v.paused ? v.play() : v.pause(); }
-function updatePlayBtn() { const b = $("#playbtn"); const v = player(); if (b) fill(b, icon(v && !v.paused ? "pause" : "play")); }
+// whatever is done on the timeline is about the edit: the viewer goes back to it
+function goLive() { if (S.view !== "live") { S.view = "live"; renderViewer(); } }
+function togglePlay() {
+  if (!S.live) return;
+  goLive();
+  if (liveWait()) return toast("התצוגה החיה עוד בהכנה. עוד רגע…");
+  if (S.src && !S.src.video.paused) S.src.video.pause();
+  S.live.toggle();
+}
+function updatePlayBtn() {
+  const on = !!S.live && S.live.playing;
+  const b = $("#playbtn");
+  if (b) fill(b, icon(on ? "pause" : "play"));
+  const big = $("#bigplay");
+  if (big) big.hidden = on || !!liveWait();
+}
 
 function scrubStart(e, ruler) {
   const at = (ev) => (ev.clientX - ruler.getBoundingClientRect().left - 12) / S.pps;
@@ -1429,6 +1529,10 @@ function clipPointer(e, i) {
     RC.reattach(S.plan, anchors);  // texts and the cover frame move with their picture
     S.sel = { kind: "seg", i };
     drawTracks();
+    // the viewer shows the frame the piece now starts or ends on
+    syncLive();
+    const now = timeline(S.plan)[i];
+    setPlayhead(mode === "trimL" ? now.start + 0.001 : now.start + now.dur - 0.04);
   };
   const onUp = () => {
     window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
@@ -1464,6 +1568,7 @@ function levelPointer(e, i) {
     S.plan.segments[i].volume = v;
     S.sel = { kind: "seg", i };
     drawTracks();
+    syncLive();
   };
   const onUp = () => {
     window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
@@ -1485,12 +1590,13 @@ function musicPointer(e) {
     moved = true;
     S.project.music_volume = Math.round(clamp(v0 - dy / H, 0, 1) * 20) / 20;
     drawTracks();
+    syncLive();
   };
   const onUp = async () => {
     window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
     if (!moved) return openTool("sound");
     if (!(await putSettings({ music_volume: S.project.music_volume }))) S.project.music_volume = v0;
-    drawTracks(); renderTools();
+    drawTracks(); renderTools(); syncLive();
   };
   window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
 }
@@ -1513,6 +1619,7 @@ function ovPointer(e, i) {
     else o.end = r2(clamp(o0.end + dt, o0.start + 0.3, total));
     S.sel = { kind: "ov", i }; S.tool = "text";
     drawTracks();
+    syncLive();
   };
   const onUp = () => {
     window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import statistics
+import subprocess
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -13,7 +14,7 @@ import numpy as np
 from . import media
 from .captions import build_ass
 from .track import Tracks
-from .plan import MUSIC_VOLUME, EditPlan, Segment
+from .plan import MUSIC_VOLUME, EditPlan, Segment, write_text_atomic
 
 W, H, FPS = 1080, 1920, 30
 _face = None
@@ -48,10 +49,19 @@ class FaceCache:
         self.dirty = True
 
     def save(self) -> None:
-        if self.dirty:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(self.data), encoding="utf-8")
-            self.dirty = False
+        """The editor's live preview and a render can both be adding to the file: keep what the
+        other one stored since this cache was read."""
+        if not self.dirty:
+            return
+        try:
+            disk = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
+        except (OSError, ValueError):
+            disk = {}
+        for cid, found in disk.items():
+            self.data[cid] = {**found, **self.data.get(cid, {})}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(self.path, json.dumps(self.data))
+        self.dirty = False
 
 
 def _detect_x(img_path: Path) -> Optional[float]:
@@ -114,27 +124,84 @@ def needs_side_crop(dw: int, dh: int) -> bool:
     return dw / dh > W / H + 0.01
 
 
-def _crop_filter(dw: int, dh: int, seg: Segment, track: Optional[List[Tuple[float, float]]] = None) -> str:
-    """Crop to 9:16. `track` = [(seconds from the segment start, subject x 0..1)]: the face for
-    reframe 'auto', the item the creator marked for reframe 'track'."""
+def crop_window(dw: int, dh: int, seg: Segment, track: Optional[List[Tuple[float, float]]] = None) -> Optional[dict]:
+    """The 9:16 window inside a dw x dh picture: {w, h, y, x}, in pixels; None when the picture
+    is 9:16 already. `x` is [(seconds from the segment start, left edge)]: one point for a window
+    that stands still, more when it follows the subject. `track` = [(seconds from the segment
+    start, subject x 0..1)]: the face for reframe 'auto', the marked item for reframe 'track'."""
     target = W / H
     if needs_side_crop(dw, dh):  # wider than 9:16: crop the sides
         cw = int(dh * target) // 2 * 2
         px = lambda fx: min(max(fx * dw - cw / 2, 0), dw - cw)  # noqa: E731
         fixed = {"left": 0.3, "right": 0.7, "center": 0.5}.get(seg.reframe)
         if fixed is not None or not track:
-            return f"crop={cw}:{dh}:{int(px(fixed if fixed is not None else 0.5))}:0,"
+            return {"w": cw, "h": dh, "y": 0, "x": [(0.0, float(int(px(fixed if fixed is not None else 0.5))))]}
         xs = [x for _, x in track]
         if max(xs) - min(xs) < 0.05:  # the subject barely moves: a steady frame looks better
-            return f"crop={cw}:{dh}:{int(px(statistics.median(xs)))}:0,"
+            return {"w": cw, "h": dh, "y": 0, "x": [(0.0, float(int(px(statistics.median(xs)))))]}
         pts = [(max(0.0, t), px(x)) for t, x in track]
         if len(pts) > 60:
             pts = pts[:: math.ceil(len(pts) / 60)] + [pts[-1]]
-        return f"crop={cw}:{dh}:x='{_piecewise(pts)}':y=0,"
+        return {"w": cw, "h": dh, "y": 0, "x": pts}
     if dw / dh < target - 0.01:  # taller than 9:16: crop top/bottom
         ch = int(dw / target) // 2 * 2
-        return f"crop={dw}:{ch}:0:{(dh - ch) // 2},"
-    return ""
+        return {"w": dw, "h": ch, "y": (dh - ch) // 2, "x": [(0.0, 0.0)]}
+    return None
+
+
+def _crop_filter(dw: int, dh: int, seg: Segment, track: Optional[List[Tuple[float, float]]] = None) -> str:
+    win = crop_window(dw, dh, seg, track)
+    if win is None:
+        return ""
+    if len(win["x"]) == 1:
+        return f"crop={win['w']}:{win['h']}:{int(win['x'][0][1])}:{win['y']},"
+    return f"crop={win['w']}:{win['h']}:x='{_piecewise(win['x'])}':y={win['y']},"
+
+
+def subject_track(seg: Segment, clip: dict, tmp: Path, faces: Optional[FaceCache] = None,
+                  tracks: Optional[Tracks] = None, cid: str = "", preview: bool = False,
+                  log: Callable[[str], None] = lambda m: None) -> Optional[List[Tuple[float, float]]]:
+    """Where the subject is during the shot: [(seconds from the segment start, x 0..1)], or None
+    when the crop does not follow anything (a fixed reframe, a picture that needs no side crop,
+    or nothing found to follow)."""
+    if seg.reframe not in ("auto", "track") or not needs_side_crop(clip["display_w"], clip["display_h"]):
+        return None
+    src = Path(clip["path"])
+    cid = cid or seg.clip_id
+    samples = None
+    if seg.reframe == "track" and tracks is not None and tracks.has(cid):
+        try:
+            samples = tracks.samples(cid, src, seg.start, seg.end)
+        except media.FFmpegError as e:
+            log(f"item tracking failed, following faces instead: {e}")
+        if samples and not any(x is not None for _, x in samples):
+            log(f"{cid}: the marked item was not found in this shot, following faces instead")
+            samples = None
+    if samples is None:  # 'auto', or 'track' without a usable item: follow the face
+        cache = faces or FaceCache(tmp / "faces.json")
+        samples = _face_samples(src, cid, seg, tmp, cache, step=2 if preview else 1)
+    smooth = _smooth_track(samples)
+    return [(t - seg.start, x) for t, x in smooth] if smooth else None
+
+
+def crop_path(seg: Segment, clip: dict, work: Path, targets: Optional[dict] = None) -> List[List[float]]:
+    """For the live preview in the editor: where the 9:16 window is during the shot, decided by
+    the same code as the render. -> [[second of the source clip, left edge of the window as a
+    part of the picture's width]]; one point = the window stands still."""
+    dw, dh = clip["display_w"], clip["display_h"]
+    tmp = work / "framing"
+    tmp.mkdir(parents=True, exist_ok=True)
+    faces = FaceCache(work / "faces.json")
+    try:
+        track = subject_track(seg, clip, tmp, faces, Tracks(work, targets))
+    finally:
+        for f in tmp.glob("ft_*.jpg"):  # the frames the face finder looked at
+            f.unlink(missing_ok=True)
+    faces.save()
+    win = crop_window(dw, dh, seg, track)
+    if win is None:
+        return [[round(seg.start, 3), 0.0]]
+    return [[round(seg.start + t, 3), round(x / dw, 5)] for t, x in win["x"]]
 
 
 # HDR (iPhone HLG / Dolby Vision, PQ) -> SDR. Without this the colours come out flat and grey.
@@ -182,6 +249,41 @@ LOOKS = {
     "cinematic": "eq=contrast=1.12:saturation=0.85,colorbalance=rs=-0.05:bs=0.06:rh=0.06:bh=-0.05",
     "vintage": "curves=preset=vintage,eq=saturation=0.9",
 }
+
+
+LUT_N = 16  # steps per colour channel in the table below
+LOOK_ORDER = ("none",) + tuple(LOOKS)
+
+
+def look_table() -> bytes:
+    """The looks as a colour table, for the live preview in the editor: a PNG with one strip per
+    look (in LOOK_ORDER), each LUT_N slices of LUT_N x LUT_N: red runs across a slice, green
+    down it, blue from slice to slice. Every strip is the neutral table put through the very
+    filters the renderer uses, so the preview shows the colours the video will have."""
+    n = LUT_N
+    ident = np.zeros((n, n * n, 3), np.uint8)
+    ramp = np.round(np.arange(n) * 255 / (n - 1)).astype(np.uint8)
+    for b in range(n):
+        ident[:, b * n:(b + 1) * n, 0] = ramp[None, :]  # red
+        ident[:, b * n:(b + 1) * n, 1] = ramp[:, None]  # green
+        ident[:, b * n:(b + 1) * n, 2] = ramp[b]        # blue
+    strips = [ident]
+    for name in LOOK_ORDER[1:]:
+        # 4:4:4 keeps every colour of the table apart (4:2:0 would blend neighbours); the rest is
+        # the renderer's own route: video colours in, the look, video colours out
+        vf = (f"scale=out_color_matrix=bt709,format=yuv444p,setparams=colorspace=bt709,{LOOKS[name]},"
+              "format=yuv444p,scale=in_color_matrix=bt709,format=rgb24")
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{n * n}x{n}", "-i", "pipe:0",
+             "-vf", vf, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+            input=ident.tobytes(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode != 0 or len(proc.stdout) != ident.size:
+            raise media.FFmpegError(f"look table for {name}: {proc.stderr.decode(errors='replace')[-400:]}")
+        strips.append(np.frombuffer(proc.stdout, np.uint8).reshape(ident.shape))
+    ok, png = cv2.imencode(".png", cv2.cvtColor(np.vstack(strips), cv2.COLOR_RGB2BGR))
+    if not ok:
+        raise RuntimeError("could not encode the look table")
+    return png.tobytes()
 
 
 def _zoom_filter(seg: Segment, w: int, h: int, frames: int) -> str:
@@ -232,23 +334,7 @@ def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool
     (AAC adds a few milliseconds at the start of every file, which would add up at every cut)."""
     src = Path(clip["path"])
     cid = cid or seg.clip_id
-    track = None
-    if seg.reframe in ("auto", "track") and needs_side_crop(clip["display_w"], clip["display_h"]):
-        samples = None
-        if seg.reframe == "track" and tracks is not None and tracks.has(cid):
-            try:
-                samples = tracks.samples(cid, src, seg.start, seg.end)
-            except media.FFmpegError as e:
-                log(f"item tracking failed, following faces instead: {e}")
-            if samples and not any(x is not None for _, x in samples):
-                log(f"{cid}: the marked item was not found in this shot, following faces instead")
-                samples = None
-        if samples is None:  # 'auto', or 'track' without a usable item: follow the face
-            cache = faces or FaceCache(tmp / "faces.json")
-            samples = _face_samples(src, cid, seg, tmp, cache, step=2 if preview else 1)
-        smooth = _smooth_track(samples)
-        if smooth:
-            track = [(t - seg.start, x) for t, x in smooth]
+    track = subject_track(seg, clip, tmp, faces, tracks, cid, preview, log)
     speed = seg.speed or 1.0
     if frames is None:
         frames = max(1, round((seg.end - seg.start) / speed * FPS))

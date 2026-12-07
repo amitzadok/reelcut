@@ -3,7 +3,6 @@
 The horizontal clip has a red square that glides from side to side: something to follow, and a
 way to tell what the 9:16 crop is looking at.
 """
-import math
 import subprocess
 import zipfile
 
@@ -18,55 +17,22 @@ from reelcut.captions import output_words
 from reelcut.render import FPS, frame_layout, render, render_segment
 from reelcut.track import STEP, Tracks, clean_target, track
 
-from conftest import SPEECH, make_plan, needs_ffmpeg, seg
+from conftest import FH, FLEN, FW, SPEECH, TARGET, ff, footage_clips, make_plan, needs_ffmpeg, red_x, seg, square_x
 
 pytestmark = needs_ffmpeg
 
-W, H, BOX, LEN = 1280, 720, 90, 5.0
-
-
-def square_x(t: float) -> float:
-    """Centre of the square at clip time t, 0..1 of the width."""
-    return (100 + 900 * (0.5 - 0.5 * math.cos(1.5 * t)) + BOX / 2) / W
-
-
-def ff(*args) -> None:
-    subprocess.run(["ffmpeg", "-y", "-v", "error", *args], check=True)
-
-
-def red_x(img) -> float:
-    """Where the red square is in a picture (0..1 of its width), or None when it is not in it."""
-    b, g, r = (img[:, :, k].astype(int) for k in range(3))
-    xs = np.where((r > 205) & (g < 70) & (b < 70))[1]   # the background's reds are washed out, the square is pure
-    return float(xs.mean() / img.shape[1]) if len(xs) > 40 else None
-
-
-@pytest.fixture(scope="module")
-def footage(tmp_path_factory):
-    d = tmp_path_factory.mktemp("footage")
-    ff("-f", "lavfi", "-i", f"testsrc2=s={W}x{H}:d={LEN}:r=30", "-f", "lavfi", "-i", f"color=c=red:s={BOX}x{BOX}:d={LEN}:r=30",
-       "-f", "lavfi", "-i", f"sine=frequency=330:duration={LEN}",
-       "-filter_complex", "[0]boxblur=6,eq=saturation=0.5[bg];[bg][1]overlay=x='100+900*(0.5-0.5*cos(t*1.5))':y=300[v]",
-       "-map", "[v]", "-map", "2:a", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac",
-       "-t", str(LEN), str(d / "h.mp4"))
-    ff("-f", "lavfi", "-i", "testsrc=s=720x1280:d=3:r=30", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-       "-an", str(d / "v.mp4"))
-    return d
+W, H, LEN = FW, FH, FLEN
 
 
 @pytest.fixture
 def index(footage):
     words = [{"start": a, "end": b, "word": w} for a, b, w in SPEECH if b < LEN]
-    base = {"scene_cuts": [], "silences": [], "frames": [], "sheets": [], "transfer": "bt709"}
+    base = {"scene_cuts": [], "silences": [], "frames": [], "sheets": []}
+    clips = footage_clips(footage)
     return {"language": "he", "clips": {
-        "c1": {**base, "path": str(footage / "h.mp4"), "duration": LEN, "display_w": W, "display_h": H, "fps": 30.0,
-               "has_audio": True, "transcript": [{"start": 0.5, "end": 3.6, "text": "", "words": words}]},
-        "c2": {**base, "path": str(footage / "v.mp4"), "duration": 3.0, "display_w": 720, "display_h": 1280, "fps": 30.0,
-               "has_audio": False, "transcript": []},
+        "c1": {**base, **clips["c1"], "transcript": [{"start": 0.5, "end": 3.6, "text": "", "words": words}]},
+        "c2": {**base, **clips["c2"], "transcript": []},
     }}
-
-
-TARGET = {"t": 0.4, "x": square_x(0.4) - BOX / 2 / W, "y": 300 / H, "w": BOX / W, "h": BOX / H}
 
 
 def test_probe(footage):

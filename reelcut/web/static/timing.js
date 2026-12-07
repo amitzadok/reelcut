@@ -48,6 +48,57 @@
     return out;
   }
 
+  // ------------------------------------------------------------------ mirrors captions.caption_events
+  const PUNCT = /[.,!?;:…]$/, SOFT_PUNCT = /[.,;:…]+$/;
+  const chars = (s) => Array.from(s).length;  // letters, as Python counts them
+  function phrases(words, maxGap) {
+    const out = [];
+    let cur = [];
+    for (const w of words) {
+      if (cur.length && (w.start - cur[cur.length - 1].end > maxGap || PUNCT.test(cur[cur.length - 1].word))) { out.push(cur); cur = []; }
+      cur.push(w);
+    }
+    if (cur.length) out.push(cur);
+    return out;
+  }
+  function chunks(words, maxWords, maxChars) {
+    const out = [];
+    for (const ph of phrases(words, 0.6)) {
+      const n = ph.length;
+      let k = Math.max(1, Math.ceil(n / Math.max(1, maxWords))), parts;
+      for (;;) {
+        parts = [];
+        for (let j = 0, i = 0; j < k; j++) { const size = Math.floor(n / k) + (j < n % k ? 1 : 0); parts.push(ph.slice(i, i + size)); i += size; }
+        if (k >= n || parts.every((p) => p.length === 1 || chars(p.map((w) => w.word).join(" ")) <= maxChars)) break;
+        k++;
+      }
+      out.push(...parts);
+    }
+    return out;
+  }
+  const maxCharsFor = (size) => Math.max(8, Math.floor((1080 - 180) / (0.55 * size)));
+  function captionLines(pl, clips, maxWords, maxChars, hold) {
+    const ch = chunks(outputWords(pl, clips), maxWords, maxChars);
+    return ch.map((c, n) => {
+      let end = c[c.length - 1].end + hold;
+      if (n + 1 < ch.length) end = Math.min(end, ch[n + 1][0].start);
+      return { start: c[0].start, end: Math.max(end, c[0].start + 0.05), words: c };
+    });
+  }
+  /* What the subtitles show, moment by moment: [{start, end, words, hi}]. `st` = the project's
+     subtitle style (size, max_words, lead, punct). */
+  function captionEvents(pl, clips, st) {
+    const out = [], early = (t) => Math.max(0, t - st.lead);
+    for (const line of captionLines(pl, clips, st.max_words, maxCharsFor(st.size), 0.4)) {
+      const c = line.words, shown = c.map((w) => (st.punct ? w.word : w.word.replace(SOFT_PUNCT, "") || w.word));
+      c.forEach((w, i) => {
+        const start = early(w.start), end = early(i + 1 < c.length ? c[i + 1].start : line.end);
+        if (end > start) out.push({ start, end, words: shown, hi: i });
+      });
+    }
+    return out;
+  }
+
   // ------------------------------------------------------------------ texts follow their shots
   // An anchor remembers which shot a moment of the reel belongs to and which moment of the source
   // clip it shows. After the shots change (trim, delete, reorder, insert...) the same picture is
@@ -208,6 +259,6 @@
     return { moved, skipped };
   }
 
-  return { r2, clamp, outDur, transAt, timeline, totalDur, outputWords, anchors, reattach,
+  return { r2, clamp, outDur, transAt, timeline, totalDur, outputWords, captionEvents, anchors, reattach,
     isFiller, cleanSilences, loopBeats, nearest, hurtsSpeech, snapToBeats };
 });

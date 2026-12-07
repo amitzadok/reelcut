@@ -29,6 +29,38 @@ const NAME = 'boker-bayam';
   const toastText = () => page.locator('#toast').innerText();
   const clips = () => page.locator('.tclip').count();
   const tool = (name) => page.click(`.rail button[data-tool="${name}"]`);
+  // ---- the live view (the edit played straight from the footage)
+  const live = () => page.evaluate(() => S.live.debug());
+  const liveReady = () => page.waitForFunction(() => S.live && !liveWait(), null, { timeout: 120000 });
+  const view = (name) => page.click(`.vrow .segc button:has-text("${name === 'live' ? 'תצוגה חיה' : 'הסרטון המוכן'}")`);
+  // puts the playhead on second t and waits until the live view shows that moment
+  const seek = async (t) => {
+    await page.evaluate((t) => setPlayhead(t), t);
+    await page.waitForFunction(() => { const d = S.live.debug(); return d.late.length > 0 && d.late.every((x) => x !== null && Math.abs(x) < 0.05); }, null, { timeout: 15000 });
+    await page.waitForTimeout(150);
+  };
+  /* How far the live picture is from a rendered file at second t: the mean difference, in levels
+     of 0..255, over a grid of points. Both are read in the browser, so both get the same colours.
+     The rows keep clear of the texts and the subtitles: in a file they are part of the picture,
+     in the live view they are laid over it. */
+  const GRID = [];
+  for (const y of [0.04, 0.09, 0.14, 0.28, 0.34, 0.4, 0.46, 0.78, 0.84, 0.9, 0.96]) for (let x = 0.1; x < 1; x += 0.2) GRID.push([x, y]);
+  const fileColours = (url, t) => page.evaluate(async ({ url, t, pts }) => {
+    const v = document.createElement('video');
+    v.muted = true; v.preload = 'auto'; v.src = url;
+    await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('cannot load ' + url)); });
+    await new Promise((res) => { v.onseeked = res; v.currentTime = t + 1 / 60; });   // the middle of a frame
+    await new Promise((res) => setTimeout(res, 120));
+    const c = document.createElement('canvas');
+    c.width = 270; c.height = 480;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(v, 0, 0, c.width, c.height);
+    return pts.map(([x, y]) => Array.from(g.getImageData(Math.floor(x * c.width), Math.floor(y * c.height), 1, 1).data.slice(0, 3)));
+  }, { url, t, pts: GRID });
+  const liveColours = () => page.evaluate((pts) => S.live.pixels(pts), GRID);
+  // second of the reel where piece i is alone on screen for the first time (after the transition into it)
+  const startOf = (i) => page.evaluate((i) => RC.timeline(S.plan)[i].start + (i > 0 ? RC.transAt(S.plan, i - 1) : 0), i);
+  const apart = (a, b) => a.reduce((s, c, i) => s + Math.abs(c[0] - b[i][0]) + Math.abs(c[1] - b[i][1]) + Math.abs(c[2] - b[i][2]), 0) / (a.length * 3);
 
   // ---------------------------------------------------------------- create, analyze, first edit (+ automatic review)
   await page.goto(BASE + '/');
@@ -49,7 +81,56 @@ const NAME = 'boker-bayam';
   check('review fix became its own version', p.versions.length === 2 && p.versions[1].label === 'תיקונים אחרי בדיקה', JSON.stringify(p.versions.map((v) => v.label)));
   check('review fix is in the plan', p.plan.segments[1].reframe === 'right' && p.plan.overlays[0].text === 'ככה עורכים רילז');
   check('a preview is ready and matches the edit', !!p.outputs.preview && p.outputs.preview.key === p.render_key);
+  // ---------------------------------------------------------------- the viewer: the edit, played live from the footage
+  await liveReady();
+  let lv = await live();
+  check('the viewer opens on the live view, drawn with the looks of the renderer',
+    (await page.evaluate(() => S.view)) === 'live' && (await page.locator('.phone.live canvas').count()) === 1 && lv.webgl && lv.looks, JSON.stringify([lv.webgl, lv.looks]));
+  await seek(0.3);
+  lv = await live();
+  check('the live view shows the subtitle line, right to left, with the spoken word marked',
+    !!lv.caption && lv.caption.words.join(' ') === 'שלום לכולם' && lv.caption.hi === 0 && lv.caption.dir === 'rtl', JSON.stringify(lv.caption));
+  const capWords = await page.locator('.lv-cap > span > span').evaluateAll((els) => els.map((el) => [el.textContent, el.className, Math.round(el.getBoundingClientRect().left)]));
+  check('the first word of a Hebrew line is on the right, in the highlight colour', capWords.length === 2 && capWords[0][0] === 'שלום' && capWords[0][1] === 'hi' && capWords[0][2] > capWords[1][2], JSON.stringify(capWords));
+  await seek(0.6);
+  lv = await live();
+  check('the highlight moves on with the speech', !!lv.caption && lv.caption.hi === 1, JSON.stringify(lv.caption));
+  check('the live view shows the opening text', lv.texts.join('|') === 'ככה עורכים רילז', JSON.stringify(lv.texts));
+  const hookBox = await page.locator('.lv-ov.ov-hook span').first().boundingBox(), phoneBox = await page.locator('.phone.live').boundingBox();
+  const hookMid = (hookBox.x + hookBox.width / 2 - phoneBox.x) / phoneBox.width;
+  check('the opening text sits in the middle of the frame, near the top', Math.abs(hookMid - 0.5) < 0.03 && (hookBox.y - phoneBox.y) / phoneBox.height < 0.3, hookMid.toFixed(3));
+  // the same moments of the rendered preview: a plain piece, and one that is reframed, zoomed and coloured
+  const prevUrl = `${p.outputs.preview.url}?v=${p.outputs.preview.mtime}`;
+  const plainFile = await fileColours(prevUrl, 0.6), lookFile = await fileColours(prevUrl, 6.5);
+  const plainLive = await liveColours();
+  await seek(6.5);
+  const lookLive = await liveColours();
+  check('the live picture is the picture of the rendered video', apart(plainLive, plainFile) < 6 && apart(plainLive, lookFile) > 30,
+    `${apart(plainLive, plainFile).toFixed(1)} levels apart (another piece: ${apart(plainLive, lookFile).toFixed(1)})`);
+  check('also with a reframe, a zoom and a look', apart(lookLive, lookFile) < 12 && apart(lookLive, plainFile) > 30,
+    `${apart(lookLive, lookFile).toFixed(1)} levels apart (another piece: ${apart(lookLive, plainFile).toFixed(1)})`);
+  // play: the clock runs with the piece's own sound; the next piece is waiting, silent
+  await seek(0.2);
+  await page.click('#playbtn');
+  await page.waitForFunction(() => S.live.time > 1.0, null, { timeout: 15000 });
+  lv = await live();
+  const c1 = lv.elements.find((e) => e.key === 'c1#0');
+  check('play runs the edit with the sound of the piece on screen', lv.playing && lv.audio === 'running' && !!c1 && !c1.paused && c1.level > 0.99
+    && Math.abs(c1.t - (p.plan.segments[0].start + lv.time)) < 0.08 && lv.elements.filter((e) => e.key !== 'c1#0').every((e) => e.level === 0),
+    JSON.stringify(lv.elements.map((e) => [e.key, +e.t.toFixed(2), e.level])));
+  check('the playhead of the timeline follows', Math.abs((await page.evaluate(() => S.playhead)) - lv.time) < 0.15);
+  await page.waitForFunction((t) => S.live.time > t, (await startOf(1)) + 0.3, { timeout: 15000 });
+  lv = await live();
+  check('a cut goes on to the next piece without a stop', lv.playing && !lv.waiting && lv.layout.a === 1 && Math.abs(lv.late[0]) < 0.08, JSON.stringify([lv.layout, lv.late]));
+  await page.keyboard.press('Space');
+  lv = await live();
+  check('Space stops, and every video with it', !lv.playing && lv.elements.every((e) => e.paused), JSON.stringify(lv.elements.map((e) => e.paused)));
+  await shot('02a-live');
+  // the rendered file has a view of its own
+  await view('file');
+  check('the other view plays the rendered file', (await page.locator('#player').count()) === 1 && (await page.locator('.phone.live').count()) === 0);
   check('no "edit changed" badge on a fresh preview', (await page.locator('#stale:visible').count()) === 0);
+  await view('live');
   // the main view is the cut itself: one row per piece; subtitles are one tool among the others
   check('the story lists every piece of the cut', (await page.locator('.story .srow').count()) === 3);
   const nb = await page.locator('.note').boundingBox();
@@ -91,7 +172,22 @@ const NAME = 'boker-bayam';
   await saved();
   p = await project();
   check('look, zoom and transition are saved', p.plan.segments[0].transition === 'fade' && p.plan.segments[1].look === 'vivid' && p.plan.segments[1].zoom === 'punch');
+  // nothing was rendered, and the viewer already shows it: half way through the fade both pieces are on screen
+  const mid = await page.evaluate(() => { const tl = RC.timeline(S.plan); return tl[1].start + RC.transAt(S.plan, 0) / 2; });
+  await seek(mid);
+  lv = await live();
+  check('the new transition is on screen at once', lv.layout.a === 0 && lv.layout.b === 1 && Math.abs(lv.layout.p - 0.5) < 0.05, JSON.stringify(lv.layout));
+  const mixed = await liveColours();
+  await seek(mid - 0.6);
+  const onlyA = await liveColours();
+  await seek(mid + 0.6);
+  const onlyB = await liveColours();
+  const half = onlyA.map((c, i) => c.map((v, k) => (v + onlyB[i][k]) / 2));
+  check('half way through a fade the picture is half of each piece', apart(mixed, half) < 12 && apart(mixed, onlyA) > 20 && apart(mixed, onlyB) > 20,
+    `${apart(mixed, half).toFixed(1)} from the mix, ${apart(mixed, onlyA).toFixed(1)} and ${apart(mixed, onlyB).toFixed(1)} from the pieces`);
+  await view('file');
   check('badge appears once the edit differs from the preview', (await page.locator('#stale:visible').count()) === 1);
+  await view('live');
   await shot('04-look-transition');
 
   // speed buttons are in order
@@ -103,7 +199,11 @@ const NAME = 'boker-bayam';
   const before = (await project()).plan;
   const c0 = await page.locator('.tclip').nth(0).boundingBox();
   await page.mouse.move(c0.x + c0.width - 3, c0.y + c0.height / 2);
-  await page.mouse.down(); await page.mouse.move(c0.x + c0.width - 43, c0.y + c0.height / 2, { steps: 6 }); await page.mouse.up();
+  await page.mouse.down(); await page.mouse.move(c0.x + c0.width - 43, c0.y + c0.height / 2, { steps: 6 });
+  await page.waitForTimeout(500);
+  const drag = await page.evaluate(() => ({ time: S.live.time, end: S.plan.segments[0].end, el: S.live.debug().elements.find((e) => e.key === 'c1#0').t }));
+  await page.mouse.up();
+  check('while an edge is dragged, the viewer shows the frame it is on', drag.end < before.segments[0].end - 0.2 && Math.abs(drag.el - drag.end) < 0.12, JSON.stringify(drag));
   await saved();
   const after = (await project()).plan;
   const cut = (before.segments[0].end - before.segments[0].start) - (after.segments[0].end - after.segments[0].start);
@@ -210,6 +310,17 @@ const NAME = 'boker-bayam';
   });
   check('cuts sit on beats of the music', beat.on >= 2, `${beat.on} of ${beat.cuts} cuts`);
   p = await project();
+  // the music in the live view: in step with the reel, at its level, lower while the piece speaks
+  await page.waitForFunction(() => S.liveSrc && S.liveSrc.music, null, { timeout: 30000 });
+  const voiced = p.plan.segments.findIndex((x) => x.keep_audio);
+  await seek((await startOf(voiced)) + 0.1);
+  const from = (await live()).time;
+  await page.keyboard.press('Space');
+  await page.waitForFunction((t) => S.live.time > t + 1.0, from, { timeout: 15000 });
+  lv = await live();
+  check('the music plays in step with the reel', !!lv.music && !lv.music.paused && Math.abs(lv.music.t - lv.time) < 0.08, JSON.stringify([lv.time, lv.music]));
+  check('and is lowered while the piece speaks', lv.music.duck < 0.8 && Math.abs(lv.music.level - p.music_volume * lv.music.duck) < 0.03, JSON.stringify(lv.music));
+  await page.keyboard.press('Space');
   await shot('07-music-beats');
 
   // ---------------------------------------------------------------- sound on the timeline: level lines and mute buttons
@@ -221,10 +332,25 @@ const NAME = 'boker-bayam';
   p = await project();
   check('dragging the level line down lowers the piece', p.plan.segments[ai].volume < 0.8 && p.plan.segments[ai].volume > 0.2, `volume ${p.plan.segments[ai].volume}`);
   check('the lane shows the new level', (await page.locator(`.aclip[data-i="${ai}"] .pct`).innerText()) === `${Math.round(p.plan.segments[ai].volume * 100)}%`);
+  // heard at once: the piece plays at its new level, and not at all once it is muted
+  const heard = async () => {
+    await seek((await startOf(ai)) + 0.1);
+    const t0 = (await live()).time;
+    await page.keyboard.press('Space');
+    await page.waitForFunction((t) => S.live.time > t + 0.5, t0, { timeout: 15000 });
+    const d = await live();
+    await page.keyboard.press('Space');
+    const el = d.elements.find((e) => !e.paused && e.key.startsWith(p.plan.segments[ai].clip_id + '#'));
+    return el ? el.level : null;
+  };
+  let level = await heard();
+  check('the live view plays the piece at its new level', Math.abs(level - p.plan.segments[ai].volume) < 0.02, `gain ${level}`);
   await page.locator(`.aclip[data-i="${ai}"] .spk`).click();
   await saved();
   p = await project();
   check('the speaker button mutes the piece', p.plan.segments[ai].keep_audio === false && (await page.locator(`.aclip.off[data-i="${ai}"]`).count()) === 1);
+  level = await heard();
+  check('and the live view plays it without its sound', level === 0, `gain ${level}`);
   await page.keyboard.press('Control+KeyZ');
   await page.keyboard.press('Control+KeyZ');
   await saved();
@@ -240,6 +366,11 @@ const NAME = 'boker-bayam';
   await page.click('#tog-music');
   await page.waitForTimeout(400);
   check('the music lane has its own mute', (await project()).use_music === false && (await page.locator('.mus.off').count()) === 1);
+  await page.keyboard.press('Space');
+  await page.waitForTimeout(700);
+  lv = await live();
+  check('muted music is not heard in the live view', lv.playing && (!lv.music || lv.music.paused || lv.music.level === 0), JSON.stringify(lv.music));
+  await page.keyboard.press('Space');
   await page.click('#tog-music');
   await page.waitForTimeout(400);
   await page.click('#tog-cc');
@@ -270,20 +401,42 @@ const NAME = 'boker-bayam';
   const worst = Math.max(...tr.points.map(([tm, x]) => Math.abs(x - trueX(tm))));
   check('the shot is set to follow the marked item', seg.reframe === 'track' && !!p.targets.c1, JSON.stringify(p.targets));
   check('the tracker follows the moving square', tr.found > 0.9 && worst < 0.06, `found ${Math.round(tr.found * 100)}%, worst error ${(worst * 100).toFixed(1)}% of the width`);
+  // the live view frames the piece the way the render will: the window is where the square is
+  await page.waitForFunction(() => S.live.debug().framing.some(([key, n]) => key.includes('|track|') && n > 1), null, { timeout: 30000 });
+  let off = 0;
+  const reelAt = (src) => page.evaluate(({ i, src }) => RC.timeline(S.plan)[i].start + (src - S.plan.segments[i].start) / (S.plan.segments[i].speed || 1), { i: hIdx, src });
+  for (const f of [0.4, 0.6, 0.8]) {
+    const at = seg.start + (seg.end - seg.start) * f;
+    await seek(await reelAt(at));
+    const win = (await live()).window;
+    const want = Math.min(Math.max(trueX(at), win.w / 2), 1 - win.w / 2);
+    off = Math.max(off, Math.abs(win.x + win.w / 2 - want));
+  }
+  check('the window of the live view follows the item too', off < 0.06, `worst ${(off * 100).toFixed(1)}% of the width`);
   await shot('08-tracking');
 
   // ---------------------------------------------------------------- preview; what is typed in the chat survives the job
   await tool('chat');
-  await page.click('#btnpreview');
+  await view('file');
+  await page.click('#stale button');   // the file is older than the edit: one click makes it again
   await page.fill('.composer textarea', 'טקסט שהתחלתי לכתוב');
   await page.keyboard.press('Enter');
   check('Enter during a job explains instead of doing nothing', (await toastText()).includes('עדיין בעבודה'), await toastText());
   await idle();
   await page.waitForTimeout(1200);
   check('the draft is still in the box after the job', (await page.locator('.composer textarea').inputValue()) === 'טקסט שהתחלתי לכתוב');
-  check('fresh preview: no badge', (await page.locator('#stale:visible').count()) === 0);
+  check('fresh preview: no badge, and the viewer shows the file', (await page.locator('#stale:visible').count()) === 0 && (await page.locator('#player').count()) === 1);
   await page.fill('.composer textarea', '');
   await shot('09-preview');
+  // the live view against the file that was just made, on the piece that follows the item
+  const fresh = (await project()).outputs.preview;
+  const trackAt = await reelAt(seg.start + (seg.end - seg.start) * 0.6);
+  const trackFile = await fileColours(`${fresh.url}?v=${fresh.mtime}`, trackAt);
+  await page.locator('.ruler').click({ position: { x: 14, y: 8 } });   // anything done on the timeline brings the live view back
+  check('a click on the timeline goes back to the live view', (await page.evaluate(() => S.view)) === 'live' && (await page.locator('#player').count()) === 0);
+  await seek(trackAt);
+  const trackLive = await liveColours();
+  check('the live picture matches the file on a piece that follows an item', apart(trackLive, trackFile) < 8, `${apart(trackLive, trackFile).toFixed(1)} levels apart`);
 
   // ---------------------------------------------------------------- chat: question, change, undo of Claude's change
   await page.fill('.composer textarea', 'מה אפשר לשפר?');
@@ -364,6 +517,7 @@ const NAME = 'boker-bayam';
   await page.waitForTimeout(800);
   p = await project();
   check('final render is ready and matches the edit', !!p.outputs.final && p.outputs.final.key === p.render_key && (await page.locator('a[download$=".mp4"]').count()) > 0);
+  check('the viewer shows the exported video', (await page.evaluate(() => S.view)) === 'file' && ((await page.locator('#player').getAttribute('src')) || '').includes(p.outputs.final.url));
   await shot('13-final');
 
   // ---------------------------------------------------------------- style page

@@ -18,14 +18,14 @@ from urllib.parse import urlsplit
 
 import anthropic
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .. import audio, media, perfcsv
+from .. import audio, media, perfcsv, proxy
 from .. import profile as style_profile
 from ..captions import clean_style
-from ..plan import EditPlan, HookOption
+from ..plan import EditPlan, HookOption, Segment
 from ..project import LABEL_FIRST, LABEL_REVIEW, Project, valid_name
 from ..track import Tracks, clean_target
 
@@ -520,6 +520,145 @@ def item_track(name: str, cid: str, start: float, end: float):
     return {"found": round(known / max(1, len(samples)), 3), "points": [[round(t, 3), round(x, 4)] for t, x in smooth]}
 
 
+# --------------------------------------------------------------------------- live preview
+# The editor plays the edit straight from light copies of the footage (see proxy.py). They are
+# made in the background, one file at a time, and are not a job: editing never waits for them.
+PROXY: Dict[str, dict] = {}            # project -> {"running": bool, "clips": {cid: {"progress", "error"}}}
+_proxy_lock = threading.Lock()
+_proxy_gate = threading.Semaphore(1)   # one ffmpeg at a time, whatever the number of open projects
+_framing_locks: Dict[str, threading.Lock] = {}
+_look_table: Optional[bytes] = None
+
+
+def start_proxies(p: Project) -> None:
+    """Make the proxies this project still lacks. Does nothing when they exist or are being made."""
+    m = p.meta()
+    work = p.dir / "work"
+    music = _music_file(m)
+    with _proxy_lock:
+        st = PROXY.setdefault(p.name, {"running": False, "clips": {}})
+        todo = [cid for cid, c in m["clips"].items()
+                if not proxy.is_ready(Path(c["path"]), proxy.proxy_path(work, cid)) and not st["clips"].get(cid, {}).get("error")]
+        try:
+            plan = p.plan()
+        except Exception:  # a plan that cannot be read is no reason to leave the footage without copies
+            plan = None
+        if plan is not None:  # the files the edit uses first: they are what the viewer is waiting for
+            used = {s.clip_id for s in plan.segments}
+            todo.sort(key=lambda cid: cid not in used)
+        need_music = music is not None and not proxy.is_ready(music, proxy.music_path(work, music)) and not st.get("music_error")
+        if st["running"] or not (todo or need_music):
+            return
+        st["running"] = True
+        for cid in todo:
+            st["clips"][cid] = {"progress": 0.0, "error": None}
+
+    def worker():
+        try:
+            if need_music:  # seconds of work, and the music is heard from the first moment
+                try:
+                    proxy.build_music(music, proxy.music_path(work, music))
+                except Exception as e:
+                    traceback.print_exc()
+                    st["music_error"] = friendly_error(e)
+            for cid in todo:
+                info = st["clips"][cid]
+                try:
+                    with _proxy_gate:
+                        proxy.build(m["clips"][cid], proxy.proxy_path(work, cid), lambda f: info.__setitem__("progress", f))
+                except Exception as e:
+                    traceback.print_exc()
+                    info["error"] = friendly_error(e)
+        finally:
+            with _proxy_lock:
+                st["running"] = False
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+@app.get("/api/projects/{name}/live")
+def live_sources(name: str):
+    """What the live preview plays from: the proxy of every clip (or how far it is), and the music."""
+    p = get_project(name)
+    start_proxies(p)
+    m = p.meta()
+    work = p.dir / "work"
+    st = PROXY.get(name) or {}
+    clips = {}
+    for cid, c in m["clips"].items():
+        path = proxy.proxy_path(work, cid)
+        ready = proxy.is_ready(Path(c["path"]), path)
+        info = (st.get("clips") or {}).get(cid) or {}
+        clips[cid] = {
+            "ready": ready, "progress": 1.0 if ready else round(info.get("progress") or 0.0, 3),
+            "error": None if ready else info.get("error"),
+            "src": f"/proxy/{name}/{cid}?v={int(path.stat().st_mtime)}" if ready else None,
+        }
+    music = _music_file(m)
+    mp = proxy.music_path(work, music) if music else None
+    return {"clips": clips,
+            "music": {"src": f"/music/{name}?v={int(mp.stat().st_mtime)}"} if mp and proxy.is_ready(music, mp) else None,
+            "music_error": st.get("music_error")}
+
+
+@app.get("/proxy/{name}/{cid}")
+def proxy_clip(name: str, cid: str):
+    p = get_project(name)
+    c = p.meta()["clips"].get(cid)
+    path = proxy.proxy_path(p.dir / "work", cid)
+    if not c or not path.is_file():
+        raise HTTPException(404)
+    return FileResponse(path, media_type="video/mp4")
+
+
+@app.get("/music/{name}")
+def proxy_music(name: str):
+    p = get_project(name)
+    music = _music_file(p.meta())
+    path = proxy.music_path(p.dir / "work", music) if music else None
+    if not path or not path.is_file():
+        raise HTTPException(404)
+    return FileResponse(path, media_type="audio/mp4")
+
+
+@app.get("/api/projects/{name}/framing/{cid}")
+def framing(name: str, cid: str, start: float, end: float, reframe: str = "auto"):
+    """Where the 9:16 window is while this part of the clip plays, decided by the renderer's own
+    code (faces for 'auto', the marked item for 'track'), so the live preview frames a shot the
+    way the video will. points: [[second of the clip, left edge of the window, 0..1 of the width]]."""
+    from ..render import crop_path
+
+    p = get_project(name)
+    c = _clip_meta(p, cid)
+    if reframe not in ("auto", "center", "left", "right", "track"):
+        raise HTTPException(400, "מסגור לא מוכר")
+    start = min(max(0.0, start), max(0.0, c["duration"] - 0.1))
+    end = min(c["duration"], max(end, start + 0.1))
+    seg = Segment(clip_id=cid, start=start, end=end, role="beat", reframe=reframe, keep_audio=False, speed=1.0, reason="")
+    with _proxy_lock:
+        lock = _framing_locks.setdefault(name, threading.Lock())
+    try:
+        with lock:  # the face finder keeps its frames in one work folder
+            points = crop_path(seg, c, p.dir / "work", p.meta().get("targets"))
+    except media.FFmpegError as e:
+        raise HTTPException(500, f"שגיאת ffmpeg: {e}")
+    return {"points": points}
+
+
+@app.get("/api/looks.png")
+def looks_png():
+    """The colour looks as a table the live preview applies (see render.look_table)."""
+    global _look_table
+    if _look_table is None:
+        from ..render import look_table
+
+        try:
+            _look_table = look_table()
+        except media.FFmpegError as e:
+            raise HTTPException(500, f"שגיאת ffmpeg: {e}")
+    return Response(_look_table, media_type="image/png", headers={"Cache-Control": "max-age=3600"})
+
+
 # --------------------------------------------------------------------------- jobs API
 @app.get("/api/projects/{name}/job")
 def job_status(name: str):
@@ -541,7 +680,7 @@ def run_analyze(name: str):
         analyze_project(p.dir, m["clips"], m.get("language", "he"), model, log=job.log)
         job.log("הניתוח הסתיים")
 
-    return start_job(name, "analyze", work).as_dict()
+    return start_job(name, "analyze", work, after=lambda: start_proxies(p)).as_dict()
 
 
 def _render(p: Project, job: Job, plan: EditPlan, preview: bool) -> None:
@@ -729,7 +868,7 @@ def run_render(name: str, body: RenderIn):
             m["use_music"] = body.use_music
 
     def work(job: Job):
-        job.log("מכין תצוגה מקדימה…" if body.preview else "מייצא את הסרטון…")
+        job.log("מכין תצוגה מדויקת…" if body.preview else "מייצא את הסרטון…")
         _render(p, job, plan, body.preview)
         job.log("הסרטון מוכן")
 
