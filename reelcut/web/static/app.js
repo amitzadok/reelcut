@@ -110,11 +110,12 @@ function keepFocus(el, draw) {
   n.focus();
   if (pos) { try { n.setSelectionRange(pos[0], pos[1]); } catch {} }
 }
-function interp(points, t) {
+// value number `j` of the points ([time, value, value…]) at time t: straight lines between them, flat outside
+function interp(points, t, j = 1) {
   if (!points.length) return 0.5;
-  if (t <= points[0][0]) return points[0][1];
-  for (let k = 1; k < points.length; k++) if (t <= points[k][0]) { const [t0, x0] = points[k - 1], [t1, x1] = points[k]; return x0 + (x1 - x0) * (t - t0) / Math.max(1e-6, t1 - t0); }
-  return points[points.length - 1][1];
+  if (t <= points[0][0]) return points[0][j];
+  for (let k = 1; k < points.length; k++) if (t <= points[k][0]) { const a = points[k - 1], b = points[k]; return a[j] + (b[j] - a[j]) * (t - a[0]) / Math.max(1e-6, b[0] - a[0]); }
+  return points[points.length - 1][j];
 }
 function sw(label, checked, onChange) {
   return h("label", { class: "switch" }, h("input", { type: "checkbox", checked, onchange: (e) => onChange(e.target.checked) }), h("span", { class: "knob" }), h("span", {}, label));
@@ -167,7 +168,7 @@ const KEYS = [
 // ================================================================== timing (timing.js mirrors plan.py)
 const { outDur, transAt, timeline, totalDur } = RC;
 function normalize(pl) {
-  for (const s of pl.segments) { s.transition ??= "cut"; s.transition_duration ??= 0.4; s.zoom ??= "none"; s.look ??= "none"; s.volume ??= 1; s.levels ??= []; }
+  for (const s of pl.segments) { s.transition ??= "cut"; s.transition_duration ??= 0.4; s.zoom ??= "none"; s.zoom_amount ??= 1.15; s.zoom_x ??= 0.5; s.zoom_y ??= 0.5; s.look ??= "none"; s.volume ??= 1; s.levels ??= []; }
   for (const o of pl.overlays) o.animation ??= "fade";
   pl.fade_in ??= false; pl.fade_out ??= false;
   return pl;
@@ -918,7 +919,52 @@ function lookTool() {
       f ? h("img", { src: f, style: { filter: css } }) : null, l))),
     h("h3", {}, "זום"),
     segc(ZOOMS, zoom, (v) => setSegs(idx, "zoom", v)),
-    h("div", { class: "small muted" }, "קירוב: התמונה קרובה יותר לאורך כל הקטע. התקרבות והתרחקות: תנועה איטית במהלכו."));
+    h("div", { class: "small muted" }, "קירוב: התמונה קרובה יותר לאורך כל הקטע. התקרבות והתרחקות: תנועה איטית במהלכו."),
+    zoom !== "none" ? zoomControls(idx) : null);
+}
+// how soft a zoom makes piece `s`: every pixel of its footage becomes `x` pixels of the video
+function zoomSharpness(s, amount = s.zoom_amount) {
+  const c = S.index.clips[s.clip_id], M = RCLive.math;
+  const x = M.stretch(c.display_w, M.cropWindow(c.display_w, c.display_h, s.reframe), amount);
+  return { x, level: x <= 1.3 ? "ok" : x <= 2 ? "mid" : "soft" };
+}
+const SHARP = { ok: "חד", mid: "מעט רך", soft: "רך" };
+// the pieces of `idx` that are zoomed, and the one a slider shows: the selected piece when it is among them
+function zoomedOf(idx) { return idx.filter((k) => S.plan.segments[k].zoom !== "none"); }
+function zoomControls(idx) {
+  const zi = zoomedOf(idx), one = idx.length === 1 ? S.plan.segments[idx[0]] : null;
+  const amount = () => Math.max(...zi.map((k) => S.plan.segments[k].zoom_amount));
+  const lab = h("span", {}), meter = h("div", { class: "sharp", id: "sharp" }), live = h("div", { class: "small muted" });
+  const show = (a) => {
+    // the softest of the zoomed pieces is the one to worry about
+    const worst = zi.map((k) => zoomSharpness(S.plan.segments[k], a)).sort((p, q) => q.x - p.x)[0];
+    lab.textContent = `עוצמת הזום · ${pct(a)}`;
+    meter.className = "sharp " + worst.level;
+    fill(meter, h("b", {}, `חדות: ${SHARP[worst.level]}`),
+      h("span", {}, worst.x <= 1.02 ? "הזום נחתך מהצילום המקורי, בלי לאבד חדות." : `כל פיקסל בצילום נמתח פי ${worst.x.toFixed(1)}.`),
+      h("span", {}, `על המסך: ${Math.round(100 / (a * a))}% מהתמונה.`));
+    live.textContent = a > 1.5 ? "בתצוגה החיה זום חזק נראה רך יותר מאשר בסרטון המוכן." : "";
+  };
+  show(amount());
+  let grabbed = false;
+  const range = h("input", { type: "range", min: 1.05, max: 3, step: 0.05, value: amount(), "data-k": "zoomamt", id: "zoomamt",
+    oninput: (e) => {  // the picture answers while the thumb moves; the tools are redrawn only on release
+      if (claudeBusy()) return;
+      if (!grabbed) { snap(); grabbed = true; }
+      const a = +e.target.value;
+      zi.forEach((k) => (S.plan.segments[k].zoom_amount = a));
+      show(a); syncLive(); renderStage();
+    },
+    onchange: () => { if (claudeBusy()) { renderTools(); return toast(BUSY, true); } grabbed = false; afterEdit({ tl: false }); } });
+  const following = one && one.reframe === "track" && (S.project.targets || {})[one.clip_id];
+  return [
+    h("div", { class: "field" }, lab, range),
+    meter, live,
+    h("div", { class: "small muted", id: "zoomhint" }, !one ? "כדי לבחור במה הזום מתמקד, בוחרים קטע אחד." :
+      following ? "הזום עוקב אחרי הפריט שסימנתם בקטע הזה." :
+        ["במה הזום מתמקד: גוררים את המסגרת שעל התמונה של הקטע. ",
+          one.zoom_x !== 0.5 || one.zoom_y !== 0.5 ? h("a", { href: "#", id: "zoomcenter", onclick: (e) => { e.preventDefault(); edit((p) => zi.forEach((k) => Object.assign(p.segments[k], { zoom_x: 0.5, zoom_y: 0.5 }))); } }, "חזרה למרכז") : null]),
+  ];
 }
 
 // ---- transitions between pieces, and the fades at both ends
@@ -1163,7 +1209,7 @@ function storyView() {
   ];
 }
 
-// ---- item tracking: the creator marks an item on the source clip, the 9:16 crop follows it
+// ---- item tracking: the creator marks an item on the source clip; the 9:16 crop and a zoom follow it
 async function setTarget(i, box) {
   const cid = S.plan.segments[i].clip_id;
   try {
@@ -1173,7 +1219,8 @@ async function setTarget(i, box) {
     setRenderKey(r.render_key);
     if (S.plan.segments[i].reframe !== "track") edit((p) => (p.segments[i].reframe = "track"));
     else { renderStage(); syncLive(); }
-    toast("הפריט סומן. המסגור יעקוב אחריו.");
+    const c = S.index.clips[cid], wide = c.display_w / c.display_h > 9 / 16 + 0.01;
+    toast(wide ? "הפריט סומן. המסגור יעקוב אחריו, וגם זום בקטע." : "הפריט סומן. זום בקטע הזה יעקוב אחריו.");
   } catch (e) { toast(e.message, true); }
 }
 async function clearTarget(cid) {
@@ -1226,20 +1273,67 @@ function pieceView(i) {
   const set = (k, v, opts) => edit((p) => (p.segments[i][k] = v), opts);
   const ratio = (9 / 16) / (clip.display_w / clip.display_h), side = ratio < 0.99;  // side: the sides get cropped
   const target = (S.project.targets || {})[s.clip_id];
-  const P = sourcePlayer(i), video = P.video;
-  const following = side && s.reframe === "track" && target;
+  const P = sourcePlayer(i), video = P.video, M = RCLive.math;
+  const zoomOn = s.zoom !== "none";
+  const tracked = s.reframe === "track" && !!target;   // the piece follows the marked item: with its 9:16 window (a wide picture) and with its zoom
+  const following = tracked && (side || zoomOn);
   const trk = following ? trackFor(i) : null;
   const cropLeft = (fx) => `${clamp(fx - ratio / 2, 0, 1 - ratio) * 100}%`;
   const crop = side ? h("div", { class: "cropbox" + (["auto", "track"].includes(s.reframe) ? " auto" : ""),
     style: { left: cropLeft({ left: 0.3, right: 0.7 }[s.reframe] ?? 0.5), width: `${ratio * 100}%` } }) : null;
   const tbox = target ? h("div", { class: "tbox", hidden: true, style: { left: `${target.x * 100}%`, top: `${target.y * 100}%`, width: `${target.w * 100}%`, height: `${target.h * 100}%` } }) : null;
-  P.follow = () => {  // the crop frame moves with the tracked item while the source plays
+  // the 9:16 window at the moment the source player shows, as parts of the picture
+  const baseNow = () => {
+    const b = M.cropWindow(clip.display_w, clip.display_h, s.reframe);
+    if (side && tracked && trk && trk.points.length) b.x = clamp(interp(trk.points, video.currentTime) - b.w / 2, 0, 1 - b.w);
+    return b;
+  };
+  // the zoom frame: the part of the picture that fills the screen when the zoom is all the way in
+  const zbox = zoomOn ? h("div", { class: "zoombox" + (tracked ? " auto" : ""), id: "zoombox", title: tracked ? "הזום עוקב אחרי הפריט המסומן" : "גוררים כדי לבחור במה הזום מתמקד" },
+    h("span", {}, pct(s.zoom_amount))) : null;
+  const placeZoom = () => {
+    if (!zbox) return;
+    const seg = S.plan.segments[i], b = baseNow();
+    const item = tracked && trk && trk.points.length ? { x: interp(trk.points, video.currentTime), y: interp(trk.points, video.currentTime, 2) } : null;
+    const r = M.zoomRect(b, M.zoomFocus(seg, b, item), seg.zoom_amount, seg.zoom_amount);
+    Object.assign(zbox.style, { left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%` });
+  };
+  P.follow = () => {  // the frames move with the tracked item while the source plays
     if (tbox) tbox.hidden = Math.abs(video.currentTime - target.t) > 0.12;
     if (crop && trk && trk.points.length) crop.style.left = cropLeft(interp(trk.points, video.currentTime));
+    placeZoom();
   };
   P.follow();
   const layer = h("div", { class: "marklayer", hidden: true });
-  const srcBox = h("div", { class: "src" }, video, crop, tbox, layer);
+  const srcBox = h("div", { class: "src" }, video, crop, zbox, tbox, layer);
+  if (zbox && !tracked) zbox.addEventListener("pointerdown", (e) => {  // dragging the frame chooses what the zoom closes in on
+    if (e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation();
+    if (claudeBusy()) return toast(BUSY, true);
+    const seg = S.plan.segments[i], rc = srcBox.getBoundingClientRect(), b = baseNow(), x0 = e.clientX, y0 = e.clientY;
+    const lim = 1 / (2 * seg.zoom_amount);  // how near the edge of the 9:16 window the frame's centre can get
+    const c0 = { x: clamp(seg.zoom_x, lim, 1 - lim), y: clamp(seg.zoom_y, lim, 1 - lim) };
+    let moved = false;
+    const onMove = (ev) => {
+      if (!moved && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 3) return;
+      if (!moved) { snap(); moved = true; zbox.classList.add("drag"); }
+      const to = (c, d) => {
+        const v = clamp(c + d, lim, 1 - lim);
+        if (v <= lim + 1e-6) return 0;          // against the edge: it stays there when the zoom gets stronger
+        if (v >= 1 - lim - 1e-6) return 1;
+        return !ev.altKey && Math.abs(v - 0.5) < 0.025 ? 0.5 : Math.round(v * 1000) / 1000;   // the middle holds on a little; Alt = free
+      };
+      seg.zoom_x = to(c0.x, (ev.clientX - x0) / (rc.width * b.w));
+      seg.zoom_y = to(c0.y, (ev.clientY - y0) / (rc.height * b.h));
+      placeZoom(); syncLive();
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
+      zbox.classList.remove("drag");
+      if (moved) afterEdit({ tl: false });
+    };
+    window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
+  });
   layer.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     const rc = layer.getBoundingClientRect(), x0 = e.clientX - rc.left, y0 = e.clientY - rc.top;
@@ -1262,11 +1356,14 @@ function pieceView(i) {
   });
   const startMark = () => { video.pause(); video.controls = false; layer.hidden = false; srcBox.classList.add("marking"); toast("עצרו על פריים שבו הפריט נראה היטב, וגררו סביבו מלבן"); };
   const found = trk ? Math.round(trk.found * 100) : 0;
-  const trackNote = !side ? null : following ? h("div", { class: "small " + (trk && found < 60 ? "warnt" : "muted") },
+  const act = (label, fn, id) => h("a", { href: "#", id, onclick: (e) => { e.preventDefault(); fn(); } }, label);
+  const letGo = side ? null : [" ", act("לא לעקוב בקטע הזה", () => set("reframe", "auto"), "untrack")];  // a wide picture has the framing buttons for that
+  const trackNote = following ? h("div", { class: "small " + (trk && found < 60 ? "warnt" : "muted"), id: "tracknote" },
     !trk ? "מחשב את המעקב…" : trk.error ? `המעקב לא הצליח: ${trk.error}` :
       found < 60 ? `הפריט זוהה רק ב-${found}% מהקטע. כדאי לסמן אותו שוב, במלבן הדוק, בפריים מתוך הקטע הזה.` :
-        `המסגור עוקב אחרי הפריט (זוהה ב-${found}% מהקטע). נגנו את הקטע כדי לראות.`) :
-    target ? h("div", { class: "small muted" }, "בקובץ הזה כבר סומן פריט. ", h("a", { href: "#", onclick: (e) => { e.preventDefault(); set("reframe", "track"); } }, "לעקוב אחריו גם בקטע הזה")) : null;
+        `${!side ? "הזום עוקב" : zoomOn ? "המסגור והזום עוקבים" : "המסגור עוקב"} אחרי הפריט (זוהה ב-${found}% מהקטע). נגנו את הקטע כדי לראות.`, letGo) :
+    tracked ? h("div", { class: "small muted", id: "tracknote" }, "הפריט מסומן. התמונה תעקוב אחריו כשיהיה בקטע זום: ", act("לכלי ״מראה״", () => openTool("look")), ".", letGo) :
+      target ? h("div", { class: "small muted", id: "tracknote" }, "בקובץ הזה כבר סומן פריט. ", act("לעקוב אחריו גם בקטע הזה", () => set("reframe", "track"), "retrack")) : null;
   const num = (k, step, min, max) => h("input", { type: "number", step, min, max, value: Number(s[k]).toFixed(2), onchange: (e) => set(k, clamp(parseFloat(e.target.value) || 0, min, max)) });
   const words = clip.words.filter((w) => w.end > s.start - 2 && w.start < s.end + 2 && w.word);
   const inSeg = (w) => w.start >= s.start - 0.02 && w.end <= s.end + 0.05;
@@ -1286,10 +1383,11 @@ function pieceView(i) {
           h("button", { class: "btn sm", onclick: () => { video.currentTime = s.start; P.stopAt = s.end; video.play(); } }, icon("play", 12), "ניגון הקטע"),
           h("button", { class: "btn sm", title: "הקטע יתחיל במקום שבו הנגן עומד", onclick: () => set("start", Math.min(r2(video.currentTime), s.end - 0.1)) }, "התחלה כאן"),
           h("button", { class: "btn sm", title: "הקטע יסתיים במקום שבו הנגן עומד", onclick: () => set("end", Math.max(r2(video.currentTime), s.start + 0.1)) }, "סיום כאן")),
-        side ? h("div", { class: "row" },
-          h("button", { class: "btn sm", id: "marktarget", title: "מסמנים מלבן סביב פריט (מוצר, כדור, אדם…), והמסגור האנכי עוקב אחריו", onclick: startMark }, icon("target", 12), target ? "סימון מחדש" : "סימון פריט למעקב"),
+        h("div", { class: "row" },
+          h("button", { class: "btn sm", id: "marktarget", title: side ? "מסמנים מלבן סביב פריט (מוצר, כדור, אדם…). המסגור האנכי עוקב אחריו, וגם זום בקטע" : "מסמנים מלבן סביב פריט (מוצר, כדור, אדם…), וזום בקטע עוקב אחריו",
+            onclick: startMark }, icon("target", 12), target ? "סימון מחדש" : "סימון פריט למעקב"),
           target ? h("button", { class: "btn sm ghost", title: "מעבר לפריים שבו סומן הפריט", onclick: () => { video.pause(); video.currentTime = target.t; } }, `סומן בשנייה ${fmt(target.t)}`) : null,
-          target ? h("button", { class: "btn sm ghost danger", title: "הפסקת המעקב בקובץ הזה", onclick: () => clearTarget(s.clip_id) }, "ביטול המעקב") : null) : null,
+          target ? h("button", { class: "btn sm ghost danger", title: "הפסקת המעקב בקובץ הזה", onclick: () => clearTarget(s.clip_id) }, "ביטול המעקב") : null),
         trackNote),
       h("div", { class: "stack" },
         h("div", { class: "grid2" },
@@ -1308,7 +1406,7 @@ function pieceView(i) {
         h("div", { class: "field" }, "עוד על הקטע הזה",
           h("div", { class: "sugg" },
             hasSound(s) ? link("sound", "sound", s.keep_audio ? "vol" : "mute", s.keep_audio ? `סאונד ${pct(s.volume)}` : "סאונד מושתק") : null,
-            link("look", "look", "look", `צבע: ${LOOKS[s.look][0]} · זום: ${ZOOMS[s.zoom]}`),
+            link("look", "look", "look", `צבע: ${LOOKS[s.look][0]} · זום: ${ZOOMS[s.zoom]}${zoomOn ? " " + pct(s.zoom_amount) : ""}`),
             last ? null : link("trans", "trans", "trans", `מעבר: ${TRANS[s.transition][1]}`),
             s.keep_audio && spoken(s) ? link("captions", "captions", "cc", "תיקון מילים בכתוביות") : null)))),
   ];
@@ -1865,7 +1963,7 @@ function insertAtPlayhead(cid, start, end) {
   const at = i < 0 ? S.plan.segments.length : i + 1;
   edit((p) => {
     p.segments.splice(at, 0, { clip_id: cid, start: r2(start), end: r2(Math.min(c.duration, end)), role: "beat", reframe: "auto", keep_audio: c.has_audio,
-      speed: 1, reason: "נוסף ידנית", transition: "cut", transition_duration: 0.4, zoom: "none", look: "none", volume: 1, levels: [] });
+      speed: 1, reason: "נוסף ידנית", transition: "cut", transition_duration: 0.4, zoom: "none", zoom_amount: 1.15, zoom_x: 0.5, zoom_y: 0.5, look: "none", volume: 1, levels: [] });
     S.sel = { kind: "seg", i: at };
   });
   toast(`נוסף לסרטון, כקטע ${at + 1}`);
@@ -1892,12 +1990,15 @@ function beatSnapCmd() {
 
 function onKey(e) {
   if (!S.plan || !$("#tl")) return;
-  const tag = (e.target.tagName || "").toLowerCase();
+  const tag = (e.target.tagName || "").toLowerCase(), kind = tag === "input" ? (e.target.type || "").toLowerCase() : "";
+  const mod = e.metaKey || e.ctrlKey;
   if (["input", "textarea", "select"].includes(tag) || e.target.isContentEditable) {
     if (e.code === "Escape") e.target.blur();  // first Esc leaves the field, the next one deselects
-    return;
+    // a slider or a switch that was just used keeps the focus, and nothing is typed into it: undo
+    // and play still work from there. Its other keys stay its own.
+    const free = ["range", "checkbox"].includes(kind) && ((mod && ["KeyZ", "KeyY"].includes(e.code)) || (kind === "range" && !mod && e.code === "Space"));
+    if (!free) return;
   }
-  const mod = e.metaKey || e.ctrlKey;
   if (mod && e.code === "KeyZ") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && e.code === "KeyY") { e.preventDefault(); redo(); return; }
   if (mod) return;

@@ -50,15 +50,30 @@
     }
     return points[points.length - 1][1];
   }
-  // how far a piece is zoomed in when `u` (0..1) of it has played (render._zoom_filter)
-  function zoomAt(zoom, u) {
-    if (zoom === "punch") return 1.15;
-    if (zoom === "in") return 1 + 0.12 * clamp(u, 0, 1);
-    if (zoom === "out") return 1.12 - 0.12 * clamp(u, 0, 1);
+  // how far piece `s` is zoomed in when `u` (0..1) of it has played (plan.Segment.zoom_at)
+  function zoomAt(s, u) {
+    const a = s.zoom_amount ?? 1.15;
+    if (s.zoom === "punch") return a;
+    if (s.zoom === "in") return Math.pow(a, clamp(u, 0, 1));
+    if (s.zoom === "out") return Math.pow(a, 1 - clamp(u, 0, 1));
     return 1;
   }
-  // the window after zooming in by z around its centre
-  const zoomed = (r, z) => ({ x: r.x + r.w * (1 - 1 / z) / 2, y: r.y + r.h * (1 - 1 / z) / 2, w: r.w / z, h: r.h / z });
+  /* The window `base` ({x, y, w, h}) zoomed in `z` times, on the way to `amount` times at the
+     point `focus` ({x, y}). At `amount` the focus is in the middle of the window, as far as the
+     window can go without leaving `base` (render.zoom_rect). */
+  function zoomRect(base, focus, amount, z) {
+    z = clamp(z, 1, Math.max(amount, 1));
+    if (amount <= 1 || z <= 1) return { x: base.x, y: base.y, w: base.w, h: base.h };
+    const k = (1 - 1 / z) / (1 - 1 / amount), hx = base.w / (2 * amount), hy = base.h / (2 * amount);
+    const cx = clamp(focus.x, base.x + hx, base.x + base.w - hx), cy = clamp(focus.y, base.y + hy, base.y + base.h - hy);
+    const mx = base.x + base.w / 2 + (cx - base.x - base.w / 2) * k, my = base.y + base.h / 2 + (cy - base.y - base.h / 2) * k;
+    return { x: mx - base.w / z / 2, y: my - base.h / z / 2, w: base.w / z, h: base.h / z };
+  }
+  // the point a zoom closes in on: the followed item (`item` = {x, y}, parts of the picture) or the point chosen in the 9:16 window
+  const zoomFocus = (s, base, item) => item || { x: base.x + (s.zoom_x ?? 0.5) * base.w, y: base.y + (s.zoom_y ?? 0.5) * base.h };
+  /* How many pixels of the 1080-wide video one pixel of the footage becomes: 1 or less = as sharp
+     as the footage, 2 = every pixel doubled. dw: width of the picture; base: its 9:16 window. */
+  const stretch = (dw, base, amount) => W * amount / (base.w * dw);
   /* Which pieces are on screen at second t: {a, b, p}. a = the piece that is leaving (or the only
      one), b = the piece coming in during a transition (-1 otherwise), p = how far the transition is. */
   function layout(pl, tl, t) {
@@ -95,7 +110,7 @@
     pl.segments.forEach((s, i) => out.push(i > 0 && pl.segments[i - 1].clip_id === s.clip_id ? 1 - out[i - 1] : 0));
     return out;
   }
-  const math = { cropWindow, followsSubject, along, zoomAt, zoomed, layout, fades, duck, pose, slots, KINDS, LOOKS };
+  const math = { cropWindow, followsSubject, along, zoomAt, zoomRect, zoomFocus, stretch, layout, fades, duck, pose, slots, KINDS, LOOKS };
 
   // ================================================================== the shader
   const VERT = "attribute vec2 pos; varying vec2 v; void main() { v = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5); gl_Position = vec4(pos, 0.0, 1.0); }";
@@ -187,7 +202,7 @@ void main() {
     const pool = new Map();   // "clip#slot" -> {el, tex, texT, gain, ...}
     let mus = null;           // the music: {el, gain, src}
     let ac, master = null, voice = null, analyser = null, abuf = null, duckNow = 1;
-    const frames = new Map(); // where the 9:16 window is, per piece: key -> {points} (null while the server works)
+    const frames = new Map(); // how a piece is framed: key -> {done, points, focus} (null while the server works)
     let frameTimer = 0, frameBusy = 0;
 
     // ---------------------------------------------------------------- drawing surface
@@ -338,18 +353,32 @@ void main() {
 
     // ---------------------------------------------------------------- where the 9:16 window is
     const frameKey = (s) => [s.clip_id, s.reframe, s.start, s.end, s.reframe === "track" ? JSON.stringify(targets[s.clip_id] || null) : ""].join("|");
+    // does the server have to say how piece `s` is framed? (a window that follows a face or an item, a zoom that follows an item)
+    const asksServer = (s, c) => followsSubject(c.display_w, c.display_h, s.reframe) || (s.reframe === "track" && s.zoom !== "none" && !!targets[s.clip_id]);
+    function pathOf(s, k) {
+      const hit = frames.get(frameKey(s));
+      if (hit && hit.done) return hit[k];
+      // the server is still looking: meanwhile, what it found for the same clip before the piece changed
+      const pre = `${s.clip_id}|${s.reframe}|`;
+      let found = null;
+      for (const [key, f] of frames) if (f && f[k] && key.startsWith(pre)) found = f[k];
+      return found;
+    }
     function windowOf(i, tSrc) {
       const s = pl.segments[i], c = info[s.clip_id] || { display_w: 9, display_h: 16 };
       const r = cropWindow(c.display_w, c.display_h, s.reframe);
       if (!followsSubject(c.display_w, c.display_h, s.reframe)) return r;
-      const hit = frames.get(frameKey(s));
-      let pts = hit && hit.points;
-      if (!pts) {  // the server is still looking: meanwhile, what it found for the same clip before the piece changed
-        const pre = `${s.clip_id}|${s.reframe}|`;
-        for (const [key, f] of frames) if (f && f.points && key.startsWith(pre)) pts = f.points;
-      }
+      const pts = pathOf(s, "points");
       if (pts && pts.length) r.x = clamp(along(pts, tSrc), 0, 1 - r.w);
       return r;
+    }
+    // what fills the screen: the 9:16 window, zoomed in as far as the piece is at `u` (0..1) of its length
+    function shownOf(i, tSrc, u) {
+      const s = pl.segments[i], base = windowOf(i, tSrc);
+      if (s.zoom === "none") return base;
+      const pts = s.reframe === "track" ? pathOf(s, "focus") : null;
+      const item = pts && pts.length ? { x: along(pts, tSrc), y: along(pts.map((q) => [q[0], q[2]]), tSrc) } : null;
+      return zoomRect(base, zoomFocus(s, base, item), s.zoom_amount ?? 1.15, zoomAt(s, u));
     }
     function askFraming() {
       clearTimeout(frameTimer);
@@ -357,7 +386,7 @@ void main() {
       frameTimer = setTimeout(() => {
         if (dead || !pl) return;
         const cur = layout(pl, tl, T).a;
-        const want = pl.segments.map((s, i) => [s, i]).filter(([s]) => { const c = info[s.clip_id]; return c && followsSubject(c.display_w, c.display_h, s.reframe) && !frames.has(frameKey(s)); })
+        const want = pl.segments.map((s, i) => [s, i]).filter(([s]) => { const c = info[s.clip_id]; return c && asksServer(s, c) && !frames.has(frameKey(s)); })
           .sort((x, y) => Math.abs(x[1] - cur) - Math.abs(y[1] - cur));
         const next = () => {
           if (dead || frameBusy >= 2 || !want.length) return;
@@ -366,8 +395,8 @@ void main() {
           frames.set(key, null);
           frameBusy++;
           Promise.resolve(opts.framing({ clip_id: s.clip_id, start: s.start, end: s.end, reframe: s.reframe }))
-            .then((r) => { frames.set(key, r && r.points && r.points.length ? { points: r.points } : { points: null }); queueDraw(); })
-            .catch(() => frames.set(key, { points: null }))
+            .then((r) => { frames.set(key, { done: true, points: r && r.points && r.points.length ? r.points : null, focus: r && r.focus && r.focus.length ? r.focus : null }); queueDraw(); })
+            .catch(() => frames.set(key, { done: true, points: null, focus: null }))
             .finally(() => { frameBusy--; next(); });
           next();
         };
@@ -465,7 +494,7 @@ void main() {
       }
       if (Math.abs(e.texT - want) > 0.3) return null;
       const u = tl[i].dur > 0 ? (T - tl[i].start) / tl[i].dur : 0;
-      return { e, rect: zoomed(windowOf(i, want), zoomAt(s.zoom, u)), look: Math.max(0, LOOKS.indexOf(s.look)) };
+      return { e, rect: shownOf(i, want, u), look: Math.max(0, LOOKS.indexOf(s.look)) };
     }
     function draw() {
       drawQueued = false;
@@ -721,9 +750,11 @@ void main() {
         caption: evShown >= 0 ? { words: events[evShown].words, hi: events[evShown].hi, dir: capEl.dir, shift: events[evShown].shift || 0 } : null,
         texts: ovEls.filter((o) => !o.el.hidden).map((o) => o.o.text),
         window: lay ? windowOf(lay.a, srcTime(lay.a, T)) : null,
+        // the part of the picture that fills the screen (the window, zoomed), as parts of the picture
+        shown: lay ? shownOf(lay.a, srcTime(lay.a, T), tl[lay.a].dur > 0 ? (T - tl[lay.a].start) / tl[lay.a].dur : 0) : null,
         // how far the picture on screen is from the moment it should show, in seconds, per piece on screen
         late: lay ? [lay.a, lay.b].filter((i) => i >= 0).map((i) => { const e = pool.get(`${pl.segments[i].clip_id}#${slot[i]}`); return e ? e.texT - srcTime(i, T) : null; }) : [],
-        framing: [...frames.entries()].map(([key, f]) => [key, f ? (f.points ? f.points.length : 0) : null]),
+        framing: [...frames.entries()].map(([key, f]) => [key, f ? (f.points ? f.points.length : 0) : null, f && f.focus ? f.focus.length : 0]),
       };
     }
     fit();

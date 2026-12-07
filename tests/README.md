@@ -23,8 +23,8 @@ pytest
 | `test_export.py` | the Final Cut 7 XML timeline (frame numbers, audio items, file references) |
 | `test_server.py` | the HTTP API: requests from other sites are refused, settings, word fixes, one job at a time, Claude's jobs with fixed answers, marking an item, brand kit, the music level, progress lines shown in Hebrew |
 | `test_live.py` | what the live view in the editor is made of. The light copies of the footage (`proxy.py`): H.264 at 720p and 30 fps with a key frame every half second, the same picture at the same second as the original, small footage left alone, nothing left behind by a broken file; the music copy. **The colour table equals the render**: a card of 48 colours is rendered with every look and compared with what the table gives. The 9:16 window the editor is told about is the crop of the render, also when it follows a marked item. The endpoints that serve all this (`/live`, `/proxy` with byte ranges, `/music`, `/framing`, `/api/looks.png`), and footage that cannot be read being reported once. Needs `ffmpeg`. |
-| `test_js.py` | **Python and JavaScript agree on time**: 300 random plans go through `reelcut/web/static/timing.js` and through `plan.py` / `captions.py`, and every shot start, transition, total length and subtitle word must match, and so must the subtitle lines the live view shows (which words, which one is highlighted, from when to when, how far a line moves out of the way of an on-screen text, in three caption styles), and the level points of every shot (the same points after tidying, the same level at the same moments). `live.js` is compared with the renderer too: the 9:16 window for many picture sizes, which pieces are on screen at a moment, the list of looks and of transitions. Also runs `js/timing.test.js` (texts that follow their shots, silence removal, cutting on the beat) and `js/live.test.js` (zoom, fades, text animation, lowering the music under speech). Needs `node`; skipped without it. |
-| `test_media.py` | runs ffmpeg on small synthetic clips: frame sampling is on time, the item tracker follows a moving square, the 9:16 crop follows it, a small reel renders (preview and full quality, with music), picture and sound stay in step over many cuts, the music is as loud as the creator set it, **a dip drawn with level points is in the finished video as drawn** (also at double speed, next to a lowered shot) while the whole reel lands on -14 LUFS under the peak ceiling, a reel without sound stays silent, the export bundle, and a synthetic HLG (iPhone-style HDR) clip is tone-mapped to BT.709. Needs `ffmpeg`; skipped without it. |
+| `test_js.py` | **Python and JavaScript agree on time**: 300 random plans go through `reelcut/web/static/timing.js` and through `plan.py` / `captions.py`, and every shot start, transition, total length and subtitle word must match, and so must the subtitle lines the live view shows (which words, which one is highlighted, from when to when, how far a line moves out of the way of an on-screen text, in three caption styles), and the level points of every shot (the same points after tidying, the same level at the same moments). `live.js` is compared with the renderer too: the 9:16 window for many picture sizes, **the window of a zoom** (how far in at a moment of the shot, and on which part of the 9:16 window, for 300 random zooms with a chosen focus or a followed item), which pieces are on screen at a moment, the list of looks and of transitions. Also runs `js/timing.test.js` (texts that follow their shots, silence removal, cutting on the beat) and `js/live.test.js` (zoom, fades, text animation, lowering the music under speech). Needs `node`; skipped without it. |
+| `test_media.py` | runs ffmpeg on small synthetic clips: frame sampling is on time, the item tracker follows a moving square (across the picture, and on an upright clip down it as well), the 9:16 crop follows it, **a zoom is cut from the footage at full size** (stripes two pixels wide stay stripes at twice as close, where enlarging the reduced picture leaves grey), **a zoom shows what the plan says** (a marker lands where the zoom window puts it, to 0.6% of the frame, for a punch-in, a push-in and a pull-out at changed speed) and **follows a marked item across and down the picture**, a small reel renders (preview and full quality, with music), picture and sound stay in step over many cuts, the music is as loud as the creator set it, **a dip drawn with level points is in the finished video as drawn** (also at double speed, next to a lowered shot) while the whole reel lands on -14 LUFS under the peak ceiling, a reel without sound stays silent, the export bundle, and a synthetic HLG (iPhone-style HDR) clip is tone-mapped to BT.709, zoomed shots included. Needs `ffmpeg`; skipped without it. |
 
 The JavaScript helper tests also run on their own:
 
@@ -41,11 +41,13 @@ node tests/js/live.test.js
 Drives the real editor in Chromium against a fake Claude (`e2e/mock_claude.py`, port 8799) and a
 fake transcription (`e2e/launch.py`), on synthetic footage. It walks through the whole product:
 new project, analysis, first edit with the automatic review, the live view (see below), the story
-view and the one-line note, shortening pauses, look / zoom / transition, trimming with texts that follow, split / undo / redo /
+view and the one-line note, shortening pauses, look / zoom / transition, the zoom controls (the amount slider moves the
+picture and the zoom frame while it is dragged, the sharpness meter, dragging the frame to choose the focus, undo from the
+slider), trimming with texts that follow, split / undo / redo /
 reorder, text overlays, zoom slider, fixing a subtitle word, caption style and brand kit, sound on
 the timeline (dragging a piece's level, muting it, lane toggles), level points (add, drag, cut
 through, remove, the fade buttons), music with waveform, level line
-and beat snapping, marking an item to follow, the exact preview, chat (question with a folded long answer,
+and beat snapping, marking an item to follow, a zoom that stays on that item, the exact preview, chat (question with a folded long answer,
 change, undo), openings, review on request, versions, CSV import, learning, export, final render,
 the style page, resizing the windows (the timeline grows and its lanes with it, the sizes are
 remembered, a double click resets them), a text at the bottom with the subtitle moving clear of
@@ -53,7 +55,7 @@ it, and the refusal of requests from another website.
 
 The live view is checked as it runs in the browser: its subtitle line (words, highlighted word,
 right-to-left) and texts; its picture against the rendered file at the same second (a plain piece,
-a piece with reframe + zoom + look, a piece that follows a marked item); play, a cut and stop; a
+a piece with reframe + zoom + look, a piece that follows a marked item zoomed in on it twice as close); play, a cut and stop; a
 fade seen half way the moment it is chosen; the frame under an edge while it is dragged; the gain
 of a piece after its level line is dragged, along a dip made with a level point, and after it is
 muted; the music in step with the reel,

@@ -1,4 +1,4 @@
-"""Follow an item the creator marked on a clip, so the 9:16 crop can stay on it.
+"""Follow an item the creator marked on a clip, so the 9:16 crop and a zoom can stay on it.
 
 The creator draws a box around the item on one frame of the source clip. From that moment we
 walk forwards and backwards through the clip in small steps, each time looking for the item
@@ -67,9 +67,12 @@ def _find(frame: np.ndarray, tmpl: np.ndarray, region: Optional[Tuple[int, int, 
     return best
 
 
-def _walk(frames: List[Optional[np.ndarray]], order: List[int], tmpl0: np.ndarray, box0: Tuple[int, int, int, int]) -> Dict[int, Optional[float]]:
-    """Track through `frames` in the given order of indexes. -> {index: centre x in pixels, or None when lost}"""
-    out: Dict[int, Optional[float]] = {}
+Point = Tuple[float, float]  # the item's centre: (x, y)
+
+
+def _walk(frames: List[Optional[np.ndarray]], order: List[int], tmpl0: np.ndarray, box0: Tuple[int, int, int, int]) -> Dict[int, Optional[Point]]:
+    """Track through `frames` in the given order of indexes. -> {index: the item's centre in pixels, or None when lost}"""
+    out: Dict[int, Optional[Point]] = {}
     tmpl, (bx, by, bw, bh) = tmpl0.copy(), box0
     misses = 0
     for n in order:
@@ -91,17 +94,18 @@ def _walk(frames: List[Optional[np.ndarray]], order: List[int], tmpl0: np.ndarra
                 continue
         misses = 0
         bx, by, bw, bh = x, y, w, h
-        out[n] = bx + bw / 2
+        out[n] = (bx + bw / 2, by + bh / 2)
         if score >= LEARN:  # adapt slowly; a fast-changing template drifts off the item
             crop = cv2.resize(frame[by:by + bh, bx:bx + bw], (tmpl.shape[1], tmpl.shape[0]))
             tmpl = cv2.addWeighted(tmpl, 0.9, crop, 0.1, 0)
     return out
 
 
-def track(src: Path, target: dict, start: float, end: float, tmp: Path) -> Tuple[int, List[Optional[float]]]:
+def track(src: Path, target: dict, start: float, end: float, tmp: Path) -> Tuple[int, List[Optional[List[float]]]]:
     """Track the item over [start, end] of the clip (and from the marked moment to that range).
 
-    -> (k0, xs): xs[i] is the item's centre x (0..1) at clip time (k0 + i) * STEP, None where lost."""
+    -> (k0, pts): pts[i] is the item's centre [x, y] (0..1, from the top-left corner of the picture)
+    at clip time (k0 + i) * STEP, None where it was lost."""
     target = clean_target(target)
     k0 = max(0, _floor(min(start, target["t"])))
     k1 = max(k0 + 1, _ceil(max(end, target["t"])))
@@ -133,7 +137,7 @@ def track(src: Path, target: dict, start: float, end: float, tmp: Path) -> Tuple
     tmpl = ref[by:by + bh, bx:bx + bw].copy()
     found = _walk(frames, list(range(n_ref, len(frames))), tmpl, (bx, by, bw, bh))
     found.update(_walk(frames, list(range(n_ref - 1, -1, -1)), tmpl, (bx, by, bw, bh)))
-    return k0, [None if found.get(n) is None else round(found[n] / fw, 4) for n in range(len(frames))]
+    return k0, [None if found.get(n) is None else [round(found[n][0] / fw, 4), round(found[n][1] / fh, 4)] for n in range(len(frames))]
 
 
 class Tracks:
@@ -146,8 +150,8 @@ class Tracks:
     def has(self, cid: str) -> bool:
         return cid in self.targets
 
-    def samples(self, cid: str, src: Path, start: float, end: float) -> Optional[List[Tuple[float, Optional[float]]]]:
-        """[(clip time, x 0..1 or None)] covering [start, end]; None when the clip has no marked item."""
+    def samples(self, cid: str, src: Path, start: float, end: float) -> Optional[List[Tuple[float, Optional[Point]]]]:
+        """[(clip time, (x, y) 0..1 or None)] covering [start, end]; None when the clip has no marked item."""
         target = self.targets.get(cid)
         if not target:
             return None
@@ -160,16 +164,19 @@ class Tracks:
                 data = json.loads(cache.read_text(encoding="utf-8"))
             except ValueError:
                 data = None
-        if not data or data.get("key") != key or data["k0"] > ka or data["k0"] + len(data["xs"]) - 1 < kb:
+        if not isinstance(data, dict) or data.get("key") != key or not isinstance(data.get("pts"), list):
+            data = None  # another item, or a file from before the item's height was kept
+        if not data or data["k0"] > ka or data["k0"] + len(data["pts"]) - 1 < kb:
             lo, hi = start, end
-            if data and data.get("key") == key:  # widen what we already have instead of forgetting it
-                lo, hi = min(lo, data["k0"] * STEP), max(hi, (data["k0"] + len(data["xs"]) - 1) * STEP)
-            k0, xs = track(src, target, lo, hi, self.work / "track_tmp")
-            data = {"key": key, "k0": k0, "xs": xs}
+            if data:  # widen what we already have instead of forgetting it
+                lo, hi = min(lo, data["k0"] * STEP), max(hi, (data["k0"] + len(data["pts"]) - 1) * STEP)
+            k0, pts = track(src, target, lo, hi, self.work / "track_tmp")
+            data = {"key": key, "k0": k0, "pts": pts}
             self.work.mkdir(parents=True, exist_ok=True)
             cache.write_text(json.dumps(data), encoding="utf-8")
         out = []
         for k in range(ka, kb + 1):
             i = k - data["k0"]
-            out.append((k * STEP, data["xs"][i] if 0 <= i < len(data["xs"]) else None))
+            pt = data["pts"][i] if 0 <= i < len(data["pts"]) else None
+            out.append((k * STEP, (pt[0], pt[1]) if pt else None))
         return out

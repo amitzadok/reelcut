@@ -46,7 +46,13 @@ Editing tools (use with taste; restraint looks professional):
   energetic ones (slide*, wipe*, zoomin, hblur) only when the brief's tone is playful/energetic.
   Keep `transition_duration` 0.2-0.5s unless a slow mood calls for more.
 - `zoom`: "punch" to emphasise a key line, "in" for a slow push on an emotional or reveal moment,
-  "out" for an ending. Most shots: "none".
+  "out" for an ending. Most shots: "none". `zoom_amount` says how close it gets, from 1.05 up to 3.0 (three times
+  closer): 1.1-1.3 for emphasis, 1.5-3.0 to show a detail. The picture is cut from the original footage, so a
+  strong zoom stays sharp on 4K footage and turns soft on smaller footage; subtitles and texts are never zoomed.
+  `zoom_x` / `zoom_y` are the point the zoom closes in on, inside the vertical frame (0,0 = top-left, 1,1 =
+  bottom-right): aim them at the subject you see in the contact sheets, since a strong zoom on the middle can cut a
+  face off. When the creator placed that point or the amount by hand, keep theirs unless they ask for a change.
+  On a shot with reframe "track", the zoom follows the marked item by itself and the point is ignored.
 - `look`: one consistent look for the whole reel (or "none"); do not mix looks without a reason.
 - `volume`: lower (e.g. 0.3) for ambient sound under speech or music; 1.0 otherwise.
 - `levels`: points the creator drew on a shot's sound in the editor. Return them exactly as they are on
@@ -194,6 +200,8 @@ Above are frames from the RENDERED preview of the current edit plan: exactly wha
 
 Check the edit like a senior editor before it goes to the creator:
 - Framing: is the subject cut off or off-centre after the crop? Fix with `reframe` (left/center/right/auto).
+  On a zoomed shot, a subject that the zoom cuts off is fixed by moving `zoom_x` / `zoom_y` onto it or by a smaller
+  `zoom_amount`.
 - Texts: unreadable, too long, covering a face or the subtitles, or shown over the wrong shot? Move, shorten or retime them.
 - Shots: blurry, dark, or a weak opening frame? Trim or replace them using the footage index.
 - Rhythm and story: does the first second hook, does anything drag, does the ending land?
@@ -305,6 +313,21 @@ def _carry_levels(plan: EditPlan, keep: EditPlan) -> None:
             seg.levels = drawn
 
 
+def _carry_zoom(plan: EditPlan, keep: EditPlan) -> None:
+    """A revision that zooms a shot without saying how close or where keeps what the shot had on
+    that footage, so the frame the creator placed by hand is not lost to a default."""
+    for seg in plan.segments:
+        if seg.zoom == "none":
+            continue
+        olds = [o for o in keep.segments if o.clip_id == seg.clip_id and o.zoom != "none" and o.start < seg.end and seg.start < o.end]
+        if not olds:
+            continue
+        old = max(olds, key=lambda o: min(o.end, seg.end) - max(o.start, seg.start))
+        for field in ("zoom_amount", "zoom_x", "zoom_y"):
+            if field not in seg.model_fields_set:
+                setattr(seg, field, getattr(old, field))
+
+
 def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[EditPlan] = None) -> EditPlan:
     """Fix what can be slightly wrong: unknown clips, out-of-range values, and (snap=True, for
     Claude's plans) cuts that fall in the middle of a word. Manual edits use snap=False.
@@ -314,6 +337,7 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
     clips = index["clips"]
     if keep:
         _carry_levels(plan, keep)
+        _carry_zoom(plan, keep)
     kept_in = {(s.clip_id, round(s.start, 2)) for s in keep.segments} if keep else set()
     kept_out = {(s.clip_id, round(s.end, 2)) for s in keep.segments} if keep else set()
     good = []
@@ -327,6 +351,7 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
         seg.transition_duration = min(1.5, max(0.1, seg.transition_duration or 0.4))
         seg.volume = min(2.0, max(0.0, seg.volume if seg.volume is not None else 1.0))
         seg.tidy_levels()
+        seg.tidy_zoom()
         if snap and seg.keep_audio:
             snap_in = (seg.clip_id, round(seg.start, 2)) not in kept_in
             snap_out = (seg.clip_id, round(seg.end, 2)) not in kept_out

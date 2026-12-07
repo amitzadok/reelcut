@@ -166,6 +166,53 @@ const NAME = 'boker-bayam';
   await tool('look');
   await page.click('.look[data-look="vivid"]');
   await page.click('.tbody .segc button:has-text("קירוב")');
+  // ---- the zoom: how close it gets, how sharp it stays, and what it closes in on
+  await page.waitForSelector('#zoomamt');
+  await seek((await startOf(1)) + 0.3);
+  const pic = await page.locator('.src').boundingBox();
+  // the piece's 9:16 window, as parts of its picture (the whole picture when the clip is upright)
+  const zw = await page.evaluate(() => { const s = S.plan.segments[1], c = S.index.clips[s.clip_id]; return { ...RCLive.math.cropWindow(c.display_w, c.display_h, s.reframe), dw: c.display_w }; });
+  let zb = await page.locator('#zoombox').boundingBox();
+  check('a zoomed piece shows its zoom frame on its picture, in the middle of its 9:16 window',
+    Math.abs(zb.width - pic.width * zw.w / 1.15) < 2.5 && Math.abs(zb.x + zb.width / 2 - pic.x - pic.width * (zw.x + zw.w / 2)) < 2.5, JSON.stringify([zb, pic, zw]));
+  check('an item can be marked on any piece, for its zoom to follow', (await page.locator('#marktarget').count()) === 1);
+  const zs = await page.locator('#zoomamt').boundingBox();
+  const zAt = (v) => zs.x + zs.width * (1 - (v - 1.05) / 1.95);   // the page reads right to left: the weak end is on the right
+  await page.mouse.move(zAt(1.15), zs.y + zs.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(zAt(1.6), zs.y + zs.height / 2, { steps: 4 });
+  const during = await page.evaluate(() => [S.plan.segments[1].zoom_amount, S.live.debug().shown.w, document.querySelector('#zoombox').getBoundingClientRect().width]);
+  check('the picture and the frame answer while the slider moves', during[0] > 1.3 && during[0] < 1.9 && Math.abs(during[1] - zw.w / during[0]) < 0.005
+    && Math.abs(during[2] - pic.width * zw.w / during[0]) < 2.5, JSON.stringify(during));
+  await page.mouse.move(zAt(2.0), zs.y + zs.height / 2, { steps: 4 });
+  await page.mouse.up();
+  const amt = await page.evaluate(() => S.plan.segments[1].zoom_amount);
+  check('the slider sets how close the zoom gets', amt > 1.8 && amt < 2.2, String(amt));
+  const sharp = await page.locator('#sharp').innerText(), sharpCls = await page.locator('#sharp').getAttribute('class');
+  // the test footage is small: twice as close, every pixel of it becomes about three pixels of the video
+  const stretch = 1080 * amt / (zw.w * zw.dw);
+  check('the sharpness meter says what the zoom costs', stretch > 2 && sharpCls.includes('soft') && sharp.includes(`פי ${stretch.toFixed(1)}`) && sharp.includes(`${Math.round(100 / (amt * amt))}%`),
+    `${sharpCls}: ${sharp.replace(/\n/g, ' / ')}`);
+  zb = await page.locator('#zoombox').boundingBox();
+  await page.mouse.move(zb.x + zb.width / 2, zb.y + zb.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(zb.x + zb.width / 2 - pic.width * zw.w * 0.1, zb.y + zb.height / 2 + pic.height * zw.h * 0.15, { steps: 5 });
+  await page.mouse.up();
+  const zf = await page.evaluate(() => { const s = S.plan.segments[1], d = S.live.debug(); return [s.zoom_x, s.zoom_y, d.shown, d.window]; });
+  // a tenth of the window to the left, 15% of it down; the live view shows that spot in the middle
+  check('dragging the frame chooses what the zoom closes in on', Math.abs(zf[0] - 0.4) < 0.02 && Math.abs(zf[1] - 0.65) < 0.02
+    && Math.abs(zf[2].x + zf[2].w / 2 - (zf[3].x + zf[0] * zf[3].w)) < 0.005 && Math.abs(zf[2].y + zf[2].h / 2 - (zf[3].y + zf[1] * zf[3].h)) < 0.005
+    && Math.abs(zf[2].w - zf[3].w / amt) < 0.005, JSON.stringify(zf));
+  await saved();
+  p = await project();
+  check('the zoom is saved with its amount and its focus', p.plan.segments[1].zoom_amount === amt && p.plan.segments[1].zoom_x === zf[0] && p.plan.segments[1].zoom_y === zf[1]);
+  await shot('04a-zoom');
+  // the slider still has the focus: undo works from there (twice: the frame, then the amount)
+  await page.focus('#zoomamt');
+  await page.keyboard.press('Control+KeyZ');
+  await page.keyboard.press('Control+KeyZ');
+  const zback = await page.evaluate(() => { const s = S.plan.segments[1]; return [s.zoom, s.zoom_amount, s.zoom_x, s.zoom_y]; });
+  check('two undos bring back the gentle zoom on the middle', JSON.stringify(zback) === JSON.stringify(['punch', 1.15, 0.5, 0.5]), JSON.stringify(zback));
   await page.locator('.trb').first().click();
   check('the mark between two pieces opens the transitions tool', (await page.locator('.rail button.on[data-tool="trans"]').count()) === 1);
   await page.click('.tr-tile[data-tr="fade"]');
@@ -477,6 +524,20 @@ const NAME = 'boker-bayam';
     off = Math.max(off, Math.abs(win.x + win.w / 2 - want));
   }
   check('the window of the live view follows the item too', off < 0.06, `worst ${(off * 100).toFixed(1)}% of the width`);
+  // a zoom on a piece that follows an item closes in on the item itself, across the picture and down it
+  await page.evaluate((i) => edit((p) => Object.assign(p.segments[i], { zoom: 'punch', zoom_amount: 2 })), hIdx);
+  await page.waitForFunction(() => S.live.debug().framing.some(([key, n, f]) => key.includes('|track|') && f > 1), null, { timeout: 30000 });
+  let zoff = 0;
+  for (const f of [0.4, 0.6, 0.8]) {
+    const at = seg.start + (seg.end - seg.start) * f;
+    await seek(await reelAt(at));
+    const sh = (await live()).shown;
+    zoff = Math.max(zoff, Math.abs(sh.x + sh.w / 2 - trueX(at)), Math.abs(sh.y + sh.h / 2 - 345 / 720));
+  }
+  check('a zoom on that piece stays on the item', zoff < 0.05, `worst ${(zoff * 100).toFixed(1)}% of the picture`);
+  check('its zoom frame is not dragged by hand: it follows the item', (await page.locator('#zoombox.auto').count()) === 1
+    && (await page.locator('#tracknote').innerText()).includes('המסגור והזום עוקבים'), await page.locator('#tracknote').innerText());
+  await saved();
   await shot('08-tracking');
 
   // ---------------------------------------------------------------- preview; what is typed in the chat survives the job
@@ -500,7 +561,7 @@ const NAME = 'boker-bayam';
   check('a click on the timeline goes back to the live view', (await page.evaluate(() => S.view)) === 'live' && (await page.locator('#player').count()) === 0);
   await seek(trackAt);
   const trackLive = await liveColours();
-  check('the live picture matches the file on a piece that follows an item', apart(trackLive, trackFile) < 8, `${apart(trackLive, trackFile).toFixed(1)} levels apart`);
+  check('the live picture matches the file on a piece that follows an item, zoomed in on it', apart(trackLive, trackFile) < 8, `${apart(trackLive, trackFile).toFixed(1)} levels apart`);
 
   // ---------------------------------------------------------------- chat: question, change, undo of Claude's change
   await page.fill('.composer textarea', 'מה אפשר לשפר?');

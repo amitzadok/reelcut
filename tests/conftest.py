@@ -1,5 +1,5 @@
 """Shared fixtures: a small made-up project (no ffmpeg, no Claude, no transcription needed), and
-two short real clips for the tests that do need ffmpeg."""
+three short real clips for the tests that do need ffmpeg."""
 from __future__ import annotations
 
 import json
@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
@@ -41,6 +42,36 @@ def square_x(t: float) -> float:
 TARGET = {"t": 0.4, "x": square_x(0.4) - BOX / 2 / FW, "y": 300 / FH, "w": BOX / FW, "h": BOX / FH}
 
 
+# ---- z.mp4, an upright clip for the zoom: a red square that wanders across and down the picture,
+# a green square that stays put, and a patch of stripes two pixels wide that only survive when
+# the zoom is cut from the picture at its full size
+ZW, ZH, ZLEN, ZBOX = 1080, 1920, 3.0, 120
+GREEN = (800, 1190, 80)             # centre x, centre y, side
+STRIPES = (700, 1300, 200, 200)     # x, y, w, h
+
+
+def item_xy(t: float):
+    """Centre of the red square of z.mp4 at clip time t, as parts of the picture: (x, y)."""
+    return ((150 + 350 * (0.5 - 0.5 * math.cos(1.3 * t)) + ZBOX / 2) / ZW,
+            (300 + 800 * (0.5 - 0.5 * math.cos(1.0 * t)) + ZBOX / 2) / ZH)
+
+
+def _item_target(t: float, pad: int = 12) -> dict:
+    x, y = item_xy(t)
+    return {"t": t, "x": x - (ZBOX / 2 + pad) / ZW, "y": y - (ZBOX / 2 + pad) / ZH, "w": (ZBOX + 2 * pad) / ZW, "h": (ZBOX + 2 * pad) / ZH}
+
+
+ITEM = _item_target(0.3)   # the red square as the creator would mark it, with a little room around it
+
+
+def colour_xy(img, colour: str):
+    """Centre of the pure red or pure green square in a picture, as parts of it: (x, y), or None."""
+    b, g, r = (img[:, :, k].astype(int) for k in range(3))
+    hit = (r > 200) & (g < 80) & (b < 80) if colour == "red" else (g > 180) & (r < 90) & (b < 90)
+    ys, xs = np.where(hit)
+    return (float(xs.mean() / img.shape[1]), float(ys.mean() / img.shape[0])) if len(xs) > 40 else None
+
+
 def ff(*args) -> None:
     subprocess.run(["ffmpeg", "-y", "-v", "error", *args], check=True)
 
@@ -55,7 +86,8 @@ def red_x(img):
 @pytest.fixture(scope="session")
 def footage(tmp_path_factory) -> Path:
     """h.mp4: 1280x720, 5s, a red square sliding over a blurred test picture, a 330 Hz tone.
-    v.mp4: 720x1280, 3s, no sound."""
+    v.mp4: 720x1280, 3s, no sound.
+    z.mp4: 1080x1920, 3s, no sound: see item_xy, GREEN and STRIPES."""
     d = tmp_path_factory.mktemp("footage")
     ff("-f", "lavfi", "-i", f"testsrc2=s={FW}x{FH}:d={FLEN}:r=30", "-f", "lavfi", "-i", f"color=c=red:s={BOX}x{BOX}:d={FLEN}:r=30",
        "-f", "lavfi", "-i", f"sine=frequency=330:duration={FLEN}",
@@ -64,6 +96,16 @@ def footage(tmp_path_factory) -> Path:
        "-t", str(FLEN), str(d / "h.mp4"))
     ff("-f", "lavfi", "-i", "testsrc=s=720x1280:d=3:r=30", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
        "-an", str(d / "v.mp4"))
+    rng = np.random.default_rng(7)
+    soft = cv2.resize(rng.integers(90, 150, (ZH // 40, ZW // 40, 3), dtype=np.uint8), (ZW, ZH), interpolation=cv2.INTER_CUBIC)
+    gx, gy, gs = GREEN
+    soft[gy - gs // 2:gy + gs // 2, gx - gs // 2:gx + gs // 2] = (0, 255, 0)
+    sx, sy, sw, sh = STRIPES
+    soft[sy:sy + sh, sx:sx + sw] = np.where(np.isin(np.arange(sx, sx + sw) % 4, (1, 2)), 255, 0)[None, :, None]
+    cv2.imwrite(str(d / "z.png"), soft)
+    ff("-loop", "1", "-framerate", "30", "-i", str(d / "z.png"), "-f", "lavfi", "-i", f"color=c=red:s={ZBOX}x{ZBOX}:d={ZLEN}:r=30",
+       "-filter_complex", "[0][1]overlay=x='150+350*(0.5-0.5*cos(t*1.3))':y='300+800*(0.5-0.5*cos(t*1.0))'[v]",
+       "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-pix_fmt", "yuv420p", "-an", "-t", str(ZLEN), str(d / "z.mp4"))
     return d
 
 
@@ -73,6 +115,8 @@ def footage_clips(footage: Path) -> dict:
         "c1": {"path": str(footage / "h.mp4"), "duration": FLEN, "display_w": FW, "display_h": FH, "fps": 30.0,
                "has_audio": True, "transfer": "bt709"},
         "c2": {"path": str(footage / "v.mp4"), "duration": 3.0, "display_w": 720, "display_h": 1280, "fps": 30.0,
+               "has_audio": False, "transfer": "bt709"},
+        "c3": {"path": str(footage / "z.mp4"), "duration": ZLEN, "display_w": ZW, "display_h": ZH, "fps": 30.0,
                "has_audio": False, "transfer": "bt709"},
     }
 

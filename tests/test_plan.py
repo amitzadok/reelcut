@@ -69,6 +69,28 @@ def test_a_revision_keeps_the_level_points_it_does_not_mention(index):
     assert points(redrawn.segments[0]) == pytest.approx([5.0, 0.5])
 
 
+def test_a_zoom_keeps_within_its_limits_and_keeps_what_the_creator_set(index):
+    zoom = lambda s: (s.zoom, s.zoom_amount, s.zoom_x, s.zoom_y)  # noqa: E731
+    # a plan from before zooms had an amount and a focus: the same gentle zoom on the middle as then
+    old = make_plan([seg(start=0.4, end=2.05, zoom="punch")], [])
+    assert zoom(old.segments[0]) == ("punch", 1.15, 0.5, 0.5)
+    wild = make_plan([seg(start=0.4, end=2.05, zoom="in", zoom_amount=9, zoom_x=-2, zoom_y=1.5),
+                      seg(start=4.7, end=6.4, zoom="punch", zoom_amount=0.2, zoom_x=float("nan"), zoom_y=0.25)], [])
+    p = sanitize(wild, index)
+    assert zoom(p.segments[0]) == ("in", 3.0, 0.0, 1.0) and zoom(p.segments[1]) == ("punch", 1.05, 0.5, 0.25)
+    # the creator dragged the frame of the second shot; Claude trims the shot and zooms without saying where or how far
+    mine = make_plan([seg(start=0.4, end=2.05), seg(start=4.7, end=6.4, zoom="punch", zoom_amount=2.2, zoom_x=0.3, zoom_y=0.8)], [])
+    silent = sanitize(make_plan([seg(start=0.4, end=2.05, zoom="punch"), seg(start=4.7, end=6.0, zoom="in")], []), index, keep=mine)
+    assert zoom(silent.segments[1]) == ("in", 2.2, 0.3, 0.8)
+    assert zoom(silent.segments[0]) == ("punch", 1.15, 0.5, 0.5)       # a shot that had no zoom gets the default
+    # what the revision does say is what counts
+    said = sanitize(make_plan([seg(start=4.7, end=6.0, zoom="punch", zoom_amount=1.4, zoom_y=0.5)], []), index, keep=mine)
+    assert zoom(said.segments[0]) == ("punch", 1.4, 0.3, 0.5)
+    # and a shot whose zoom was taken away stays without one
+    off = sanitize(make_plan([seg(start=4.7, end=6.0)], []), index, keep=mine)
+    assert off.segments[0].zoom == "none"
+
+
 def test_sanitize_moves_cuts_out_of_words(index):
     p = sanitize(make_plan([seg(start=0.7, end=1.3)], []), index)  # both cuts are inside a word
     assert p.segments[0].start == pytest.approx(0.45)   # before "שלום" (0.5)

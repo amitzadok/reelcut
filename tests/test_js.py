@@ -14,7 +14,7 @@ from typing import get_args
 
 from reelcut.captions import caption_events, clean_style, output_words
 from reelcut.plan import EditPlan, Segment, Transition
-from reelcut.render import LOOK_ORDER, crop_window
+from reelcut.render import LOOK_ORDER, crop_window, zoom_rect
 
 from conftest import NODE, ROOT, make_index, needs_node, seg
 
@@ -119,9 +119,13 @@ def test_editing_helpers():
 
 LIVE_SCRIPT = """
 const L = require(process.argv[1]).math, RC = require(process.argv[2]);
-const { sizes, plans } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const { sizes, plans, zooms } = JSON.parse(require("fs").readFileSync(0, "utf8"));
 console.log(JSON.stringify({
   looks: L.LOOKS, kinds: L.KINDS,
+  zooms: zooms.map(({ seg, base, focus, us }) => us.map((u) => {
+    const b = { x: base[0], y: base[1], w: base[2], h: base[3] }, z = L.zoomAt(seg, u);
+    return [z, L.zoomRect(b, L.zoomFocus(seg, b, focus && { x: focus[0], y: focus[1] }), seg.zoom_amount, z)];
+  })),
   windows: sizes.map(([w, h, reframe]) => L.cropWindow(w, h, reframe)),
   follows: sizes.map(([w, h, reframe]) => L.followsSubject(w, h, reframe)),
   layouts: plans.map(({ plan, times }) => { const tl = RC.timeline(plan); return times.map((t) => L.layout(plan, tl, t)); }),
@@ -143,7 +147,18 @@ def test_the_live_view_frames_and_cuts_like_the_renderer(tmp_path):
     for _ in range(80):
         p = random_plan(rng, index)
         plans.append({"plan": p.model_dump(), "times": [round(rng.uniform(0, p.duration()), 3) for _ in range(12)] + [0, p.duration()]})
-    out = subprocess.run([NODE, "-e", LIVE_SCRIPT, str(LIVE), str(TIMING)], input=json.dumps({"sizes": sizes, "plans": plans}),
+    # zooms: how far in, and on what part of the window, at moments along the shot
+    zooms = []
+    for _ in range(300):
+        base = [round(rng.uniform(0, 0.6), 4), round(rng.uniform(0, 0.3), 4), round(rng.uniform(0.2, 0.4), 4), round(rng.uniform(0.4, 0.7), 4)]
+        zooms.append({
+            "seg": seg("c1", 0, 2, zoom=rng.choice(["none", "punch", "in", "out"]), zoom_amount=round(rng.uniform(1.05, 3.0), 3),
+                       zoom_x=round(rng.choice([0, 1, 0.5, rng.random(), rng.random()]), 4), zoom_y=round(rng.choice([0, 1, 0.5, rng.random()]), 4)),
+            "base": base, "us": [0, 1] + [round(rng.random(), 3) for _ in range(4)],
+            # an item that is followed can be anywhere in the picture, also outside the 9:16 window
+            "focus": rng.choice([None, [round(rng.uniform(-0.1, 1.1), 4), round(rng.uniform(-0.1, 1.1), 4)]]),
+        })
+    out = subprocess.run([NODE, "-e", LIVE_SCRIPT, str(LIVE), str(TIMING)], input=json.dumps({"sizes": sizes, "plans": plans, "zooms": zooms}),
                          capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr
     js = json.loads(out.stdout)
@@ -160,6 +175,19 @@ def test_the_live_view_frames_and_cuts_like_the_renderer(tmp_path):
         # a window that follows a face or an item is asked from the server; the others are worked out in the browser
         moving = crop_window(w, h, s, [(0.0, 0.2), (1.0, 0.8)])
         assert follows == (moving is not None and len(moving["x"]) > 1), (w, h, reframe)
+
+    moved = 0
+    for case, got in zip(zooms, js["zooms"]):
+        s = Segment.model_validate(case["seg"])
+        bx, by, bw, bh = case["base"]
+        focus = case["focus"] or (bx + s.zoom_x * bw, by + s.zoom_y * bh)
+        for u, (z, r) in zip(case["us"], got):
+            assert z == pytest.approx(s.zoom_at(u), abs=1e-9)
+            want = zoom_rect((bx, by, bw, bh), focus, s.zoom_amount, s.zoom_at(u))
+            assert [r["x"], r["y"], r["w"], r["h"]] == pytest.approx(list(want), abs=1e-9), case
+            assert r["x"] >= bx - 1e-9 and r["y"] >= by - 1e-9 and r["x"] + r["w"] <= bx + bw + 1e-9 and r["y"] + r["h"] <= by + bh + 1e-9
+            moved += r["w"] < bw - 1e-6
+    assert moved > 600
 
     for case, layouts, slots in zip(plans, js["layouts"], js["slots"]):
         p = EditPlan.model_validate(case["plan"])

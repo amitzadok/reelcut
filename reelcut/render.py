@@ -111,16 +111,24 @@ def _smooth_track(samples: List[Tuple[float, Optional[float]]]) -> Optional[List
     return list(zip(ts, [float(x) for x in xs]))
 
 
-def _piecewise(points: List[Tuple[float, float]], digits: int = 1) -> str:
-    """ffmpeg expression in `t`: linear between the points, held flat before and after.
+def smooth_item(samples) -> Optional[List[Tuple[float, float, float]]]:
+    """[(time, (x, y) or None)] of a tracked item -> [(time, x, y)], gaps filled and smoothed like
+    a face track. None when the item was not found at all."""
+    xs = _smooth_track([(t, p[0] if p else None) for t, p in samples])
+    ys = _smooth_track([(t, p[1] if p else None) for t, p in samples])
+    return [(t, x, y) for (t, x), (_, y) in zip(xs, ys)] if xs and ys else None
+
+
+def _piecewise(points: List[Tuple[float, float]], digits: int = 1, var: str = "t") -> str:
+    """ffmpeg expression in `var`: linear between the points, held flat before and after.
     `digits`: decimals of the values (pixels need one, sound levels more)."""
     d = digits
     expr = f"{points[-1][1]:.{d}f}"
     for (t0, p0), (t1, p1) in reversed(list(zip(points, points[1:]))):
         if t1 - t0 < 1e-3:
             continue
-        expr = f"if(lt(t,{t1:.3f}),{p0:.{d}f}+({p1 - p0:.{d}f})*(t-{t0:.3f})/{t1 - t0:.3f},{expr})"
-    return f"if(lt(t,{points[0][0]:.3f}),{points[0][1]:.{d}f},{expr})"
+        expr = f"if(lt({var},{t1:.3f}),{p0:.{d}f}+({p1 - p0:.{d}f})*({var}-{t0:.3f})/{t1 - t0:.3f},{expr})"
+    return f"if(lt({var},{points[0][0]:.3f}),{points[0][1]:.{d}f},{expr})"
 
 
 def needs_side_crop(dw: int, dh: int) -> bool:
@@ -161,50 +169,136 @@ def _crop_filter(dw: int, dh: int, seg: Segment, track: Optional[List[Tuple[floa
     return f"crop={win['w']}:{win['h']}:x='{_piecewise(win['x'])}':y={win['y']},"
 
 
-def subject_track(seg: Segment, clip: dict, tmp: Path, faces: Optional[FaceCache] = None,
-                  tracks: Optional[Tracks] = None, cid: str = "", preview: bool = False,
-                  log: Callable[[str], None] = lambda m: None) -> Optional[List[Tuple[float, float]]]:
-    """Where the subject is during the shot: [(seconds from the segment start, x 0..1)], or None
-    when the crop does not follow anything (a fixed reframe, a picture that needs no side crop,
-    or nothing found to follow)."""
-    if seg.reframe not in ("auto", "track") or not needs_side_crop(clip["display_w"], clip["display_h"]):
-        return None
+def subject_path(seg: Segment, clip: dict, tmp: Path, faces: Optional[FaceCache] = None,
+                 tracks: Optional[Tracks] = None, cid: str = "", preview: bool = False,
+                 log: Callable[[str], None] = lambda m: None):
+    """Where the subject is during the shot -> (track, item).
+
+    track: [(seconds from the segment start, x 0..1)], what the 9:16 window follows across a wide
+    picture: the marked item for reframe 'track', faces otherwise. None when the window does not
+    follow anything (a fixed reframe, a picture that needs no side crop, nothing found to follow).
+    item: [(seconds from the segment start, x, y)], the marked item on a shot with reframe 'track':
+    the point a zoom closes in on. None when no item is followed."""
+    side = needs_side_crop(clip["display_w"], clip["display_h"])
     src = Path(clip["path"])
     cid = cid or seg.clip_id
-    samples = None
-    if seg.reframe == "track" and tracks is not None and tracks.has(cid):
+    item = None
+    if seg.reframe == "track" and tracks is not None and tracks.has(cid) and (side or seg.zoom != "none"):
+        instead = ", following faces instead" if side else ""
+        samples = None
         try:
             samples = tracks.samples(cid, src, seg.start, seg.end)
         except media.FFmpegError as e:
-            log(f"item tracking failed, following faces instead: {e}")
-        if samples and not any(x is not None for _, x in samples):
-            log(f"{cid}: the marked item was not found in this shot, following faces instead")
+            log(f"item tracking failed{instead}: {e}")
+        if samples and not any(pt is not None for _, pt in samples):
+            log(f"{cid}: the marked item was not found in this shot{instead}")
             samples = None
-    if samples is None:  # 'auto', or 'track' without a usable item: follow the face
+        item = smooth_item(samples) if samples else None
+    track = None
+    if item and side:
+        track = [(t - seg.start, x) for t, x, _ in item]
+    elif side and seg.reframe in ("auto", "track"):  # 'auto', or 'track' without a usable item: follow the face
         cache = faces or FaceCache(tmp / "faces.json")
-        samples = _face_samples(src, cid, seg, tmp, cache, step=2 if preview else 1)
-    smooth = _smooth_track(samples)
-    return [(t - seg.start, x) for t, x in smooth] if smooth else None
+        smooth = _smooth_track(_face_samples(src, cid, seg, tmp, cache, step=2 if preview else 1))
+        track = [(t - seg.start, x) for t, x in smooth] if smooth else None
+    return track, ([(t - seg.start, x, y) for t, x, y in item] if item else None)
 
 
-def crop_path(seg: Segment, clip: dict, work: Path, targets: Optional[dict] = None) -> List[List[float]]:
-    """For the live preview in the editor: where the 9:16 window is during the shot, decided by
-    the same code as the render. -> [[second of the source clip, left edge of the window as a
-    part of the picture's width]]; one point = the window stands still."""
+def zoom_rect(base, focus, amount: float, z: float):
+    """`base` = (x, y, w, h), zoomed in `z` times on the way to `amount` times at the point `focus`
+    = (x, y). At `amount` the focus is in the middle of the window, as far as the window can go
+    without leaving `base`; on the way there the window closes in on one fixed point of the
+    picture, the way a camera zooms. live.js (zoomRect) is the same arithmetic."""
+    bx, by, bw, bh = base
+    z = min(max(z, 1.0), max(amount, 1.0))
+    if amount <= 1.0 or z <= 1.0:
+        return (bx, by, bw, bh)
+    k = (1 - 1 / z) / (1 - 1 / amount)
+    hx, hy = bw / (2 * amount), bh / (2 * amount)
+    cx = min(max(focus[0], bx + hx), bx + bw - hx)
+    cy = min(max(focus[1], by + hy), by + bh - hy)
+    mx, my = bx + bw / 2 + (cx - bx - bw / 2) * k, by + bh / 2 + (cy - by - bh / 2) * k
+    return (mx - bw / z / 2, my - bh / z / 2, bw / z, bh / z)
+
+
+STILL_ITEM = 0.03   # an item that moves less than this part of the frame's width gets a zoom that stands still
+PATH_POINTS = 60    # a path keeps at most this many points
+
+
+def _thin(pts: list) -> list:
+    return pts if len(pts) <= PATH_POINTS else pts[:: math.ceil(len(pts) / PATH_POINTS)] + [pts[-1]]
+
+
+class Framing:
+    """What part of a dw x dh picture is on screen during a shot: the 9:16 window (see crop_window),
+    and inside it the window of the zoom. Everything is in pixels of the picture; times are
+    seconds of the source from the start of the shot."""
+
+    def __init__(self, dw: int, dh: int, seg: Segment, track=None, item=None):
+        self.seg = seg
+        win = crop_window(dw, dh, seg, track) or {"w": dw, "h": dh, "y": 0, "x": [(0.0, 0.0)]}
+        self.w, self.h, self.y, self.xs = win["w"], win["h"], win["y"], win["x"]
+        self.item = None  # [(time, x, y)] of the followed item; one point when it barely moves
+        if item:
+            pts = [(max(0.0, t), x * dw, y * dh) for t, x, y in item]
+            xs, ys = [q[1] for q in pts], [q[2] for q in pts]
+            if max(max(xs) - min(xs), max(ys) - min(ys)) < STILL_ITEM * self.w:
+                pts = [(0.0, statistics.median(xs), statistics.median(ys))]
+            self.item = _thin(pts)
+
+    @staticmethod
+    def _along(pts, t: float, k: int) -> float:
+        return pts[0][k] if len(pts) == 1 else float(np.interp(t, [q[0] for q in pts], [q[k] for q in pts]))
+
+    def moves(self) -> bool:
+        """Does the zoom window change while the shot plays?"""
+        return self.seg.zoom in ("in", "out") or len(self.xs) > 1 or bool(self.item and len(self.item) > 1)
+
+    def base(self, tau: float):
+        return (self._along(self.xs, tau, 1), float(self.y), float(self.w), float(self.h))
+
+    def window(self, tau: float, u: float, full: bool = False):
+        """(x, y, w, h) of what fills the screen `tau` seconds into the shot, when `u` (0..1) of it
+        has played. `full`: with the zoom all the way in, whatever the moment."""
+        base = self.base(tau)
+        seg = self.seg
+        if seg.zoom == "none":
+            return base
+        if self.item:
+            focus = (self._along(self.item, tau, 1), self._along(self.item, tau, 2))
+        else:
+            focus = (base[0] + seg.zoom_x * base[2], base[1] + seg.zoom_y * base[3])
+        return zoom_rect(base, focus, seg.zoom_amount, seg.zoom_amount if full else seg.zoom_at(u))
+
+
+def framing_path(seg: Segment, clip: dict, work: Path, targets: Optional[dict] = None) -> dict:
+    """For the live preview in the editor: where the picture is framed during the shot, decided by
+    the same code as the render.
+    points: [[second of the source clip, left edge of the 9:16 window as a part of the picture's
+    width]]; one point = the window stands still.
+    focus: [[second of the clip, x, y]] (parts of the picture), the followed item a zoom closes in
+    on; one point = it stands still; None when the shot follows no item."""
     dw, dh = clip["display_w"], clip["display_h"]
     tmp = work / "framing"
     tmp.mkdir(parents=True, exist_ok=True)
     faces = FaceCache(work / "faces.json")
     try:
-        track = subject_track(seg, clip, tmp, faces, Tracks(work, targets))
+        track, item = subject_path(seg, clip, tmp, faces, Tracks(work, targets))
     finally:
         for f in tmp.glob("ft_*.jpg"):  # the frames the face finder looked at
             f.unlink(missing_ok=True)
     faces.save()
-    win = crop_window(dw, dh, seg, track)
-    if win is None:
-        return [[round(seg.start, 3), 0.0]]
-    return [[round(seg.start + t, 3), round(x / dw, 5)] for t, x in win["x"]]
+    fr = Framing(dw, dh, seg, track, item)
+    side = needs_side_crop(dw, dh)
+    return {
+        "points": [[round(seg.start + t, 3), round(x / dw, 5) if side else 0.0] for t, x in (fr.xs if side else fr.xs[:1])],
+        "focus": [[round(seg.start + t, 3), round(x / dw, 5), round(y / dh, 5)] for t, x, y in fr.item] if fr.item else None,
+    }
+
+
+def crop_path(seg: Segment, clip: dict, work: Path, targets: Optional[dict] = None) -> List[List[float]]:
+    """Where the 9:16 window is during the shot (the `points` of framing_path)."""
+    return framing_path(seg, clip, work, targets)["points"]
 
 
 # HDR (iPhone HLG / Dolby Vision, PQ) -> SDR. Without this the colours come out flat and grey.
@@ -300,16 +394,56 @@ def look_table() -> bytes:
     return png.tobytes()
 
 
-def _zoom_filter(seg: Segment, w: int, h: int, frames: int) -> str:
-    if seg.zoom == "punch":
-        return f",scale=iw*1.15:-2,crop={w}:{h}"
-    if seg.zoom in ("in", "out"):
-        n = max(frames - 1, 1)
-        z = f"1+0.12*on/{n}" if seg.zoom == "in" else f"1.12-0.12*on/{n}"
-        # upscale first: zoompan positions are whole pixels, a bigger canvas hides the jitter
-        return (f",scale={w * 2}:{h * 2},zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-                f":d=1:s={w}x{h}:fps={FPS}")
-    return ""
+ZOOM_KEYS = 60               # a zoom window that moves is drawn as up to this many straight moves
+MAX_CANVAS = 3840 * 2160     # the largest picture a moving zoom window is cut from, in pixels
+
+
+def _even(v: float) -> int:
+    return int(round(v / 2)) * 2
+
+
+def _zoom_head(fr: Framing, dw: int, dh: int, frames: int, speed: float, w: int, h: int, flags: str, tone: str,
+               log: Callable[[str], None] = lambda m: None) -> str:
+    """Start of the filter chain of a zoomed shot: the zoom window, cut from the source picture
+    itself (so a zoom uses every pixel the footage has), brought to w x h at the output's pace.
+
+    A window that stands still is one crop. A window that moves (a push-in, a pull-out, a zoom on
+    a subject that is followed) is taken from the part of the picture it passes over with ffmpeg's
+    `perspective` filter, which places it to a fraction of a pixel on every frame; whole-pixel
+    steps would show as a tremble in a slow zoom."""
+    pace = f"setpts=PTS/{speed:.4f},fps={FPS}:start_time=0,tpad=stop_mode=clone:stop_duration=2"
+    last = max(frames - 1, 1)
+    first = media.perspective_first_frame() if fr.moves() else None
+    if fr.moves() and first is None:
+        log("this ffmpeg cannot move a zoom window (its 'perspective' filter is missing): the zoom stands still")
+    if first is None:
+        x, y, rw, rh = fr.window(last / 2 / FPS * speed, 0.5, full=fr.moves())
+        cw, ch = min(dw // 2 * 2, max(2, _even(rw))), min(dh // 2 * 2, max(2, _even(rh)))
+        x, y = min(max(0, int(round(x))), dw - cw), min(max(0, int(round(y))), dh - ch)
+        return f"crop={cw}:{ch}:{x}:{y},scale={w}:{h}:flags={flags},setsar=1{tone},{pace}"
+    n_keys = min(last, ZOOM_KEYS)
+    keys = [(n, fr.window(n / FPS * speed, n / last)) for n in (last * k / n_keys for k in range(n_keys + 1))]
+    # the part of the picture the window passes over, and how large it has to be kept: large
+    # enough that the tightest window still has a source pixel for every pixel of the output
+    x0 = max(0, math.floor(min(r[0] for _, r in keys) / 2) * 2)
+    y0 = max(0, math.floor(min(r[1] for _, r in keys) / 2) * 2)
+    x1 = min(dw // 2 * 2, math.ceil(max(r[0] + r[2] for _, r in keys) / 2) * 2)
+    y1 = min(dh // 2 * 2, math.ceil(max(r[1] + r[3] for _, r in keys) / 2) * 2)
+    uw, uh = max(2, x1 - x0), max(2, y1 - y0)
+    tight = min(r[2] for _, r in keys)
+    f = min(1.0, w / tight, math.sqrt(MAX_CANVAS / (uw * uh)))
+    cw, ch = (uw, uh) if f > 0.999 else (max(2, _even(uw * f)), max(2, _even(uh * f)))
+    sx, sy = cw / uw, ch / uh
+    # the filter maps the centre of its first pixel to the corner it is given, hence the half pixels
+    left = [(n + first, (r[0] - x0) * sx + 0.5 * r[2] * sx / cw - 0.5) for n, r in keys]
+    top = [(n + first, (r[1] - y0) * sy + 0.5 * r[3] * sy / ch - 0.5) for n, r in keys]
+    right = [(n, v + r[2] * sx) for (n, v), (_, r) in zip(left, keys)]
+    bottom = [(n, v + r[3] * sy) for (n, v), (_, r) in zip(top, keys)]
+    xa, xb, ya, yb = (_piecewise(pts, 3, "in") for pts in (left, right, top, bottom))
+    smooth = "cubic" if tight * sx < w - 1 else "linear"  # cubic when the picture is being enlarged: it keeps more detail
+    return (f"crop={uw}:{uh}:{x0}:{y0},{pace}," + (f"scale={cw}:{ch}:flags={flags}," if (cw, ch) != (uw, uh) else "")
+            + f"setsar=1{tone},perspective=x0='{xa}':y0='{ya}':x1='{xb}':y1='{ya}':x2='{xa}':y2='{yb}':x3='{xb}':y3='{yb}'"
+            + f":interpolation={smooth}:sense=source:eval=frame,scale={w}:{h}:flags={flags}")
 
 
 SAMPLES_PER_FRAME = 48000 // FPS  # 1600: at 48 kHz every video frame is a whole number of audio samples
@@ -348,7 +482,7 @@ def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool
     (AAC adds a few milliseconds at the start of every file, which would add up at every cut)."""
     src = Path(clip["path"])
     cid = cid or seg.clip_id
-    track = subject_track(seg, clip, tmp, faces, tracks, cid, preview, log)
+    track, item = subject_path(seg, clip, tmp, faces, tracks, cid, preview, log)
     speed = seg.speed or 1.0
     if frames is None:
         frames = max(1, round((seg.end - seg.start) / speed * FPS))
@@ -358,15 +492,14 @@ def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool
     if hdr and not media.has_filter("zscale"):
         log("HDR footage, but this ffmpeg has no zscale filter: colours may look flat (install ffmpeg-full)")
         hdr = False
-    vf = (
-        _crop_filter(clip["display_w"], clip["display_h"], seg, track)
-        + f"scale={w}:{h}:flags={'bilinear' if preview else 'lanczos'},setsar=1"
-        + (f",{TONEMAP}" if hdr else "")
-        + f",setpts=PTS/{speed:.4f},fps={FPS}:start_time=0,tpad=stop_mode=clone:stop_duration=2"
-        + _zoom_filter(seg, w, h, frames)
-        + (f",{LOOKS[seg.look]}" if seg.look in LOOKS else "")
-        + ",setsar=1,format=yuv420p"
-    )
+    dw, dh = clip["display_w"], clip["display_h"]
+    flags, tone = "bilinear" if preview else "lanczos", f",{TONEMAP}" if hdr else ""
+    if seg.zoom == "none":
+        head = (_crop_filter(dw, dh, seg, track) + f"scale={w}:{h}:flags={flags},setsar=1{tone}"
+                + f",setpts=PTS/{speed:.4f},fps={FPS}:start_time=0,tpad=stop_mode=clone:stop_duration=2")
+    else:
+        head = _zoom_head(Framing(dw, dh, seg, track, item), dw, dh, frames, speed, w, h, flags, tone, log)
+    vf = head + (f",{LOOKS[seg.look]}" if seg.look in LOOKS else "") + ",setsar=1,format=yuv420p"
     # the picture and the sound are both cut to the same exact length; the source is read a little
     # past the out-point, because whole frames can need a fraction more than the plan's time
     exact = f"aformat=sample_fmts=s16:channel_layouts=stereo,apad,atrim=end_sample={frames * SAMPLES_PER_FRAME}"

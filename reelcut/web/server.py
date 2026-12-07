@@ -502,8 +502,9 @@ def remove_target(name: str, cid: str):
 @app.get("/api/projects/{name}/track/{cid}")
 def item_track(name: str, cid: str, start: float, end: float):
     """Where the marked item is between `start` and `end` of the clip, so the editor can show
-    the crop following it before anything is rendered. x is the item's centre, 0..1; null = lost."""
-    from ..render import _smooth_track
+    the frame following it before anything is rendered.
+    points: [[second of the clip, x, y]], the item's centre as parts of the picture."""
+    from ..render import smooth_item
 
     p = get_project(name)
     c = _clip_meta(p, cid)
@@ -515,9 +516,10 @@ def item_track(name: str, cid: str, start: float, end: float):
         samples = Tracks(p.dir / "work", targets).samples(cid, Path(c["path"]), start, end)
     except media.FFmpegError as e:
         raise HTTPException(500, f"שגיאת ffmpeg: {e}")
-    known = sum(1 for _, x in samples if x is not None)
-    smooth = _smooth_track(samples) or []
-    return {"found": round(known / max(1, len(samples)), 3), "points": [[round(t, 3), round(x, 4)] for t, x in smooth]}
+    known = sum(1 for _, pt in samples if pt is not None)
+    smooth = smooth_item(samples) or []
+    return {"found": round(known / max(1, len(samples)), 3),
+            "points": [[round(t, 3), round(x, 4), round(y, 4)] for t, x, y in smooth]}
 
 
 # --------------------------------------------------------------------------- live preview
@@ -623,10 +625,11 @@ def proxy_music(name: str):
 
 @app.get("/api/projects/{name}/framing/{cid}")
 def framing(name: str, cid: str, start: float, end: float, reframe: str = "auto"):
-    """Where the 9:16 window is while this part of the clip plays, decided by the renderer's own
-    code (faces for 'auto', the marked item for 'track'), so the live preview frames a shot the
-    way the video will. points: [[second of the clip, left edge of the window, 0..1 of the width]]."""
-    from ..render import crop_path
+    """How this part of the clip is framed while it plays, decided by the renderer's own code
+    (faces for 'auto', the marked item for 'track'), so the live preview frames a shot the way
+    the video will. points: [[second of the clip, left edge of the 9:16 window, 0..1 of the
+    width]]. focus: [[second of the clip, x, y]], the followed item a zoom closes in on, or null."""
+    from ..render import framing_path
 
     p = get_project(name)
     c = _clip_meta(p, cid)
@@ -634,15 +637,17 @@ def framing(name: str, cid: str, start: float, end: float, reframe: str = "auto"
         raise HTTPException(400, "מסגור לא מוכר")
     start = min(max(0.0, start), max(0.0, c["duration"] - 0.1))
     end = min(c["duration"], max(end, start + 0.1))
-    seg = Segment(clip_id=cid, start=start, end=end, role="beat", reframe=reframe, keep_audio=False, speed=1.0, reason="")
+    # zoomed, so that the item is looked for in an upright clip too (there only a zoom follows it)
+    seg = Segment(clip_id=cid, start=start, end=end, role="beat", reframe=reframe, keep_audio=False, speed=1.0, reason="",
+                  zoom="punch" if reframe == "track" else "none")
     with _proxy_lock:
         lock = _framing_locks.setdefault(name, threading.Lock())
     try:
         with lock:  # the face finder keeps its frames in one work folder
-            points = crop_path(seg, c, p.dir / "work", p.meta().get("targets"))
+            path = framing_path(seg, c, p.dir / "work", p.meta().get("targets"))
     except media.FFmpegError as e:
         raise HTTPException(500, f"שגיאת ffmpeg: {e}")
-    return {"points": points}
+    return path
 
 
 @app.get("/api/looks.png")

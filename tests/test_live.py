@@ -21,7 +21,7 @@ from reelcut.project import LABEL_FIRST, Project
 from reelcut.render import LOOK_ORDER, LUT_N, crop_path, crop_window, look_table, render_segment
 from reelcut.web import server
 
-from conftest import FH, FLEN, FW, TARGET, ff, footage_clips, make_plan, needs_ffmpeg, red_x, seg, square_x
+from conftest import FH, FLEN, FW, ITEM, TARGET, ff, footage_clips, item_xy, make_plan, needs_ffmpeg, red_x, seg, square_x
 
 pytestmark = needs_ffmpeg
 API = "/api/projects/demo"
@@ -207,7 +207,7 @@ def live_when_done(client, timeout=60.0) -> dict:
 
 def test_the_editor_is_given_its_light_copies(client, footage):
     first = client.get(API + "/live").json()                                # asking for them starts the work
-    assert set(first["clips"]) == {"c1", "c2"} and first["music"] is None
+    assert set(first["clips"]) == {"c1", "c2", "c3"} and first["music"] is None
     d = live_when_done(client)
     assert all(c["ready"] and c["progress"] == 1.0 and c["error"] is None for c in d["clips"].values())
     src = d["clips"]["c1"]["src"]
@@ -226,7 +226,7 @@ def test_the_editor_is_given_its_light_copies(client, footage):
     song = client.get(d["music"]["src"])
     assert song.status_code == 200 and song.headers["content-type"] == "audio/mp4" and len(song.content) > 5_000
     made = sorted(f.name for f in (Project("demo").dir / "work" / "proxy").iterdir())
-    assert len(made) == 3 and made[:2] == ["c1.mp4", "c2.mp4"] and made[2].startswith("music_")
+    assert len(made) == 4 and made[:3] == ["c1.mp4", "c2.mp4", "c3.mp4"] and made[3].startswith("music_")
     stamp = {f.name: f.stat().st_mtime_ns for f in (Project("demo").dir / "work" / "proxy").iterdir()}
     live_when_done(client)                                                  # asking again makes nothing again
     assert {f.name: f.stat().st_mtime_ns for f in (Project("demo").dir / "work" / "proxy").iterdir()} == stamp
@@ -243,7 +243,7 @@ def test_the_files_of_the_edit_are_copied_first(client, monkeypatch):
     monkeypatch.setattr(proxy, "build", fake)
     Project("demo").store_plan(make_plan([seg("c2", 0.5, 2.0, keep_audio=False)], []), "only the upright clip")
     live_when_done(client)
-    assert order == ["c2", "c1"]
+    assert order == ["c2", "c1", "c3"]
 
 
 def test_footage_that_cannot_be_read_is_reported_once(client, tmp_path):
@@ -265,10 +265,25 @@ def test_the_editor_is_told_where_the_window_is(client):
     (t, x), = r.json()["points"]
     assert t == 0.4 and x + width / 2 == pytest.approx(0.7, abs=0.003)
     assert client.put(API + "/targets/c1", json=TARGET).status_code == 200
-    pts = client.get(API + "/framing/c1", params={"start": 0.4, "end": 2.4, "reframe": "track"}).json()["points"]
+    assert r.json()["focus"] is None                                        # no item is followed: a zoom goes where the plan says
+    path = client.get(API + "/framing/c1", params={"start": 0.4, "end": 2.4, "reframe": "track"}).json()
+    pts = path["points"]
     assert len(pts) > 4
     for t, x in pts:
         assert x + width / 2 == pytest.approx(min(max(square_x(t), width / 2), 1 - width / 2), abs=0.05), t
+    # and the item itself, for a zoom that closes in on it: across the picture and down it
+    assert len(path["focus"]) > 4
+    for t, x, y in path["focus"]:
+        assert x == pytest.approx(square_x(t), abs=0.05) and y == pytest.approx(345 / FH, abs=0.03), t
+    # an upright clip has no window to move, but a zoom still has the item to follow
+    assert client.put(API + "/targets/c3", json=ITEM).status_code == 200
+    path = client.get(API + "/framing/c3", params={"start": 0.8, "end": 2.6, "reframe": "track"}).json()
+    assert path["points"] == [[0.8, 0.0]] and len(path["focus"]) > 4
+    for t, x, y in path["focus"]:
+        assert (x, y) == pytest.approx(item_xy(t), abs=0.04), t
+    trk = client.get(API + "/track/c3", params={"start": 0.8, "end": 2.6}).json()
+    assert trk["found"] > 0.9 and all(len(q) == 3 for q in trk["points"])
+    assert trk["points"][3][1:] == pytest.approx(item_xy(trk["points"][3][0]), abs=0.04)
     assert client.get(API + "/framing/c1", params={"start": 0, "end": 1, "reframe": "sideways"}).status_code == 400
     assert client.get(API + "/framing/c9", params={"start": 0, "end": 1}).status_code == 404
 

@@ -1,7 +1,9 @@
 """Tests that run ffmpeg for real, on small synthetic footage (skipped when ffmpeg is not installed).
 
 The horizontal clip has a red square that glides from side to side: something to follow, and a
-way to tell what the 9:16 crop is looking at.
+way to tell what the 9:16 crop is looking at. The upright clip z.mp4 is for the zoom: its red
+square also moves down the picture, a green square stands still, and a patch of fine stripes
+tells whether the zoom was cut from the picture at full size.
 """
 import subprocess
 import zipfile
@@ -14,10 +16,11 @@ from reelcut import media
 from reelcut.export import export_bundle
 from reelcut.plan import Segment
 from reelcut.captions import output_words
-from reelcut.render import FPS, frame_layout, render, render_segment
+from reelcut.render import FPS, Framing, frame_layout, render, render_segment, zoom_rect
 from reelcut.track import STEP, Tracks, clean_target, track
 
-from conftest import FH, FLEN, FW, SPEECH, TARGET, ff, footage_clips, make_plan, needs_ffmpeg, red_x, seg, square_x
+from conftest import (FH, FLEN, FW, GREEN, ITEM, SPEECH, STRIPES, TARGET, ZH, ZW, colour_xy, ff, footage_clips, item_xy,
+                      make_plan, needs_ffmpeg, red_x, seg, square_x)
 
 pytestmark = needs_ffmpeg
 
@@ -32,6 +35,7 @@ def index(footage):
     return {"language": "he", "clips": {
         "c1": {**base, **clips["c1"], "transcript": [{"start": 0.5, "end": 3.6, "text": "", "words": words}]},
         "c2": {**base, **clips["c2"], "transcript": []},
+        "c3": {**base, **clips["c3"], "transcript": []},
     }}
 
 
@@ -55,26 +59,37 @@ def test_sampled_frames_show_the_moment_they_are_named_for(footage, tmp_path):
 
 
 def test_the_tracker_follows_the_marked_item(footage, tmp_path):
-    k0, xs = track(footage / "h.mp4", TARGET, 0.0, 4.8, tmp_path / "tk")
-    assert k0 == 0 and len(xs) >= 24
-    found = [(k * STEP, x) for k, x in enumerate(xs) if x is not None and k * STEP <= 4.8]
+    k0, pts = track(footage / "h.mp4", TARGET, 0.0, 4.8, tmp_path / "tk")
+    assert k0 == 0 and len(pts) >= 24
+    found = [(k * STEP, pt) for k, pt in enumerate(pts) if pt is not None and k * STEP <= 4.8]
     assert len(found) >= 0.95 * 24
-    errors = [abs(x - square_x(t)) for t, x in found]
+    errors = [abs(pt[0] - square_x(t)) for t, pt in found]
     assert sum(errors) / len(errors) < 0.015 and max(errors) < 0.05, (sum(errors) / len(errors), max(errors))
+    assert all(abs(pt[1] - 345 / FH) < 0.03 for _, pt in found)   # the square stays at one height
     assert not list((tmp_path / "tk").glob("*.jpg"))            # no frames left behind
+
+
+def test_the_tracker_follows_an_item_up_and_down_too(footage, tmp_path):
+    k0, pts = track(footage / "z.mp4", ITEM, 0.0, 2.8, tmp_path / "tk")
+    found = [(k * STEP, pt) for k, pt in enumerate(pts) if pt is not None and k * STEP <= 2.8]
+    assert k0 == 0 and len(found) >= 13
+    errors = [max(abs(pt[0] - item_xy(t)[0]), abs(pt[1] - item_xy(t)[1])) for t, pt in found]
+    assert sum(errors) / len(errors) < 0.012 and max(errors) < 0.04, (sum(errors) / len(errors), max(errors))
 
 
 def test_tracks_are_cached_and_widened(footage, tmp_path):
     tr = Tracks(tmp_path, {"c1": TARGET})
     assert tr.has("c1") and not tr.has("c2") and tr.samples("c2", footage / "v.mp4", 0, 1) is None
     a = tr.samples("c1", footage / "h.mp4", 1.0, 2.0)
-    assert [round(t, 1) for t, _ in a] == [1.0, 1.2, 1.4, 1.6, 1.8, 2.0] and all(x is not None for _, x in a)
+    assert [round(t, 1) for t, _ in a] == [1.0, 1.2, 1.4, 1.6, 1.8, 2.0] and all(pt is not None and len(pt) == 2 for _, pt in a)
     cache = tmp_path / "track_c1.json"
     stamp = cache.stat().st_mtime_ns
     assert tr.samples("c1", footage / "h.mp4", 1.2, 1.8) == a[1:5] and cache.stat().st_mtime_ns == stamp   # from the cache
     b = tr.samples("c1", footage / "h.mp4", 3.0, 4.0)          # outside what was tracked: tracked on demand
     assert all(x is not None for _, x in b)
     assert tr.samples("c1", footage / "h.mp4", 1.0, 2.0) == a  # and the earlier part is still there
+    cache.write_text('{"key": "%s", "k0": 0, "xs": [0.5, 0.5]}' % __import__("json").loads(cache.read_text())["key"])
+    assert tr.samples("c1", footage / "h.mp4", 1.0, 2.0) == a  # a file from before the height was kept is made again
     moved = Tracks(tmp_path, {"c1": {**TARGET, "x": 0.5}})     # another item: the old track is not reused
     assert moved.samples("c1", footage / "h.mp4", 1.0, 2.0) != a
     assert clean_target({"t": -1, "x": 2, "y": 0.5, "w": 0, "h": 9}) == {"t": 0.0, "x": 0.98, "y": 0.5, "w": 0.02, "h": 0.5}
@@ -91,6 +106,117 @@ def test_the_crop_follows_the_item(footage, index, tmp_path):
         out[mode] = red_x(cv2.imread(str(tmp_path / f"{mode}.jpg")))
     assert out["center"] is None
     assert out["track"] == pytest.approx(0.5, abs=0.12)
+
+
+# ------------------------------------------------------------------ zoom
+def shot(index, tmp_path, name, cid="c3", tracks=None, preview=True, **kw):
+    """Render one shot and return its frames (BGR)."""
+    s = Segment.model_validate(seg(cid, kw.pop("start", 0.3), kw.pop("end", 1.8), keep_audio=False, **kw))
+    f = tmp_path / f"{name}.mp4"
+    logs = []
+    render_segment(s, index["clips"][cid], f, tmp_path, preview=preview, tracks=tracks, log=logs.append)
+    assert not logs, logs
+    cap, frames = cv2.VideoCapture(str(f)), []
+    while True:
+        ok, img = cap.read()
+        if not ok:
+            break
+        frames.append(img)
+    return s, frames
+
+
+def stripes_contrast(img) -> float:
+    """How well the fine stripes can be told apart in a frame that shows them at their own size:
+    the spread of the columns' brightness in the middle of the patch (0 = one grey, ~120 = crisp)."""
+    h, w = img.shape[:2]
+    patch = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)[h // 2 - 60:h // 2 + 60, w // 2 - 60:w // 2 + 60].astype(float)
+    return float(patch.mean(axis=0).std())
+
+
+def test_zoom_window_closes_in_on_the_focus():
+    base = (100.0, 0.0, 400.0, 720.0)
+    assert zoom_rect(base, (300, 360), 2.0, 1.0) == base                              # not zoomed yet: the whole window
+    assert zoom_rect(base, (300, 360), 2.0, 2.0) == pytest.approx((200, 180, 200, 360))   # all the way in: the focus in the middle
+    assert zoom_rect(base, (100, 0), 2.0, 2.0) == pytest.approx((100, 0, 200, 360))       # a focus in the corner: the corner, not beyond it
+    assert zoom_rect(base, (999, 999), 3.0, 3.0) == pytest.approx((100 + 400 * 2 / 3, 480, 400 / 3, 240))
+    # on the way in, the window closes in on one point of the picture: that point keeps its place on the screen
+    for focus in ((180.0, 600.0), (300.0, 360.0), (480.0, 90.0)):
+        full = zoom_rect(base, focus, 2.5, 2.5)
+        ax = (full[0] - base[0]) / (base[2] - full[2]) if base[2] != full[2] else 0.5   # the still point, as a part of the window
+        for z in (1.2, 1.7, 2.2):
+            x, y, w, h = zoom_rect(base, focus, 2.5, z)
+            assert w == pytest.approx(400 / z) and h == pytest.approx(720 / z)
+            assert x >= base[0] - 1e-9 and x + w <= base[0] + base[2] + 1e-9 and y >= -1e-9 and y + h <= 720 + 1e-9
+            assert x + ax * w == pytest.approx(base[0] + ax * base[2])
+    s = Segment.model_validate(seg("c1", 0, 2, zoom="in", zoom_amount=3.0))
+    assert [round(s.zoom_at(u), 3) for u in (0, 0.5, 1, 7)] == [1.0, 1.732, 3.0, 3.0]
+    s.zoom = "out"
+    assert [round(s.zoom_at(u), 3) for u in (0, 0.5, 1)] == [3.0, 1.732, 1.0]
+    s.zoom = "punch"
+    assert s.zoom_at(0.3) == 3.0
+    s.zoom = "none"
+    assert s.zoom_at(0.3) == 1.0
+
+
+def test_a_zoom_is_cut_from_the_footage_at_full_size(footage, index, tmp_path):
+    # twice as close on the stripes: in the half-size preview that is one pixel of footage per pixel of
+    # video, so stripes two pixels wide stay stripes. Enlarging a picture that was already reduced
+    # to the video's size (the way the zoom used to work) turns them into grey.
+    sx, sy, sw, sh = STRIPES
+    at = {"zoom_x": (sx + sw / 2) / ZW, "zoom_y": (sy + sh / 2) / ZH}
+    _, plain = shot(index, tmp_path, "plain")
+    _, punch = shot(index, tmp_path, "punch", zoom="punch", zoom_amount=2.0, **at)
+    assert len(punch) == len(plain) == 45 and punch[0].shape == (960, 540, 3)
+    assert stripes_contrast(punch[20]) > 90, stripes_contrast(punch[20])
+    px, py = round((sx + sw / 2) / ZW * 540), round((sy + sh / 2) / ZH * 960)     # the patch in the picture that is not zoomed
+    old_way = cv2.resize(plain[20], (1080, 1920), interpolation=cv2.INTER_CUBIC)[py * 2 - 480:py * 2 + 480, px * 2 - 270:px * 2 + 270]
+    assert stripes_contrast(old_way) < 10, stripes_contrast(old_way)
+    # a slow push-in ends just as close, and is as sharp when it gets there
+    _, push = shot(index, tmp_path, "push", zoom="in", zoom_amount=2.0, **at)
+    assert stripes_contrast(push[-1]) > 45, stripes_contrast(push[-1])
+
+
+def test_a_zoom_shows_what_the_plan_says(footage, index, tmp_path):
+    gx, gy, _ = GREEN
+
+    def expected(s, n, frames):   # where the green square should be on the screen in frame n
+        x, y, w, h = Framing(ZW, ZH, s).window(n / FPS * s.speed, n / (frames - 1))
+        return ((gx - x) / w, (gy - y) / h)
+
+    for name, kw in {
+        "punch": dict(zoom="punch", zoom_amount=1.6, zoom_x=0.8, zoom_y=0.55),
+        "in": dict(zoom="in", zoom_amount=2.0, zoom_x=0.74, zoom_y=0.62),
+        "out": dict(zoom="out", zoom_amount=2.4, zoom_x=0.9, zoom_y=0.7, speed=1.5),
+    }.items():
+        s, frames = shot(index, tmp_path, name, **kw)
+        for n in (0, len(frames) // 3, len(frames) // 2, len(frames) - 1):
+            want, got = expected(s, n, len(frames)), colour_xy(frames[n], "green")
+            assert got == pytest.approx(want, abs=0.006), (name, n, got, want)
+    # the push-in starts on the whole picture and ends twice as close; the pull-out does the opposite
+    s, frames = shot(index, tmp_path, "in2", zoom="in", zoom_amount=2.0, zoom_x=0.74, zoom_y=0.62)
+    assert colour_xy(frames[0], "green") == pytest.approx((gx / ZW, gy / ZH), abs=0.006)
+    assert colour_xy(frames[-1], "green") == pytest.approx((0.5, 0.5), abs=0.006)
+
+
+def test_a_zoom_follows_the_marked_item_across_and_down(footage, index, tmp_path):
+    tracks = Tracks(tmp_path, {"c3": ITEM})
+    # without following, a zoom on the middle loses the square; with it, the square stays in the middle
+    _, still = shot(index, tmp_path, "still", start=0.8, end=2.6, zoom="punch", zoom_amount=2.0)
+    assert colour_xy(still[0], "red") is None or abs(colour_xy(still[0], "red")[0] - 0.5) > 0.2
+    for name, kw in {"punch": dict(zoom="punch"), "in": dict(zoom="in")}.items():
+        s, frames = shot(index, tmp_path, name, start=0.8, end=2.6, tracks=tracks, reframe="track", zoom_amount=2.0, **kw)
+        last = len(frames) - 1
+        for n in (last // 2, last * 3 // 4, last):
+            got = colour_xy(frames[n], "red")
+            if kw["zoom"] == "in":   # on the way in the square heads for the middle: where it is in the picture, seen through the window
+                x, y, w, h = zoom_rect((0, 0, ZW, ZH), (item_xy(0.8 + n / FPS)[0] * ZW, item_xy(0.8 + n / FPS)[1] * ZH), 2.0, s.zoom_at(n / last))
+                want = ((item_xy(0.8 + n / FPS)[0] * ZW - x) / w, (item_xy(0.8 + n / FPS)[1] * ZH - y) / h)
+            else:
+                want = (0.5, 0.5)
+            assert got == pytest.approx(want, abs=0.04), (name, n, got, want)
+    # a shot that follows the item but is not zoomed is the plain picture: an upright clip has nothing to follow with
+    _, plain = shot(index, tmp_path, "plain", start=0.8, end=1.4, tracks=tracks, reframe="track")
+    assert colour_xy(plain[0], "red") == pytest.approx(item_xy(0.8), abs=0.01)
 
 
 def test_a_small_reel_renders(footage, index, tmp_path):
@@ -302,3 +428,18 @@ def test_hdr_footage_comes_out_as_normal_video(tmp_path):
     media.extract_frame(out, 0.5, tmp_path / "f.jpg", box=320)
     img = cv2.imread(str(tmp_path / "f.jpg"))
     assert img.std() > 30                                       # a real picture with contrast, not a grey wash
+    # zoomed shots take another road through ffmpeg (a window that stands still, a window that moves):
+    # the same colours come out of it. A zoom on the middle shows the middle of the plain picture.
+    small = lambda im: cv2.resize(im, (18, 32), interpolation=cv2.INTER_AREA).astype(float)  # noqa: E731
+    for zoom, z in (("punch", 1.5), ("in", 1.5 ** (15 / 29))):   # how far in the frame at half a second is
+        f = tmp_path / f"{zoom}.mp4"
+        render_segment(Segment.model_validate(seg("c1", 0, 1, reframe="center", keep_audio=False, zoom=zoom, zoom_amount=1.5)),
+                       clip, f, tmp_path, preview=True, log=logs.append)
+        res = media.probe(f)
+        assert not res.hdr and res.transfer == "bt709" and logs == []
+        media.extract_frame(f, 0.5, tmp_path / f"{zoom}.jpg", box=320)
+        h, w = img.shape[:2]
+        ch, cw = round(h / z / 2), round(w / z / 2)
+        part = img[h // 2 - ch:h // 2 + ch, w // 2 - cw:w // 2 + cw]
+        diff = np.abs(small(cv2.imread(str(tmp_path / f"{zoom}.jpg"))) - small(part)).mean()
+        assert diff < 9, (zoom, diff)

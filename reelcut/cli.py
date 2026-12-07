@@ -300,7 +300,7 @@ def _print_plan(pl: EditPlan) -> None:
         t.add_column(col)
     for i, s in enumerate(pl.segments, 1):
         fx = [x for x in (
-            f"{s.speed:g}x" if s.speed != 1 else "", f"zoom {s.zoom}" if s.zoom != "none" else "",
+            f"{s.speed:g}x" if s.speed != 1 else "", f"zoom {s.zoom} {s.zoom_amount:g}x" if s.zoom != "none" else "",
             s.look if s.look != "none" else "",
             f"→ {s.transition}" if s.transition != "cut" and i < len(pl.segments) else "",
         ) if x]

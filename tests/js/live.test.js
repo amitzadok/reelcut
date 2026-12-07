@@ -31,14 +31,31 @@ const tests = {
     near(L.along([[1, 0.4]], 5), 0.4);
   },
 
-  "zoom: a punch-in is steady, in and out move through the piece"() {
-    near(L.zoomAt("none", 0.5), 1); near(L.zoomAt("punch", 0), 1.15); near(L.zoomAt("punch", 1), 1.15);
-    near(L.zoomAt("in", 0), 1); near(L.zoomAt("in", 1), 1.12); near(L.zoomAt("out", 0), 1.12); near(L.zoomAt("out", 1), 1);
-    near(L.zoomAt("in", 7), 1.12);
-    // zooming keeps the middle of the window where it was
-    const r = L.zoomed({ x: 0.2, y: 0, w: 0.4, h: 1 }, 2);
+  "zoom: a punch-in is steady, in and out move through the piece, as far as the piece says"() {
+    const z = (zoom, amount) => seg("c1", 0, 2, amount == null ? { zoom } : { zoom, zoom_amount: amount });
+    near(L.zoomAt(z("none"), 0.5), 1); near(L.zoomAt(z("punch"), 0), 1.15); near(L.zoomAt(z("punch", 2.5), 1), 2.5);
+    near(L.zoomAt(z("in", 3), 0), 1); near(L.zoomAt(z("in", 3), 1), 3); near(L.zoomAt(z("out", 3), 0), 3); near(L.zoomAt(z("out", 3), 1), 1);
+    near(L.zoomAt(z("in", 3), 7), 3);
+    near(L.zoomAt(z("in", 4), 0.5), 2);   // a steady pace to the eye: half-way through, half-way in
+    // all the way in, the focus is in the middle of the window; not zoomed, the window is untouched
+    const base = { x: 0.2, y: 0, w: 0.4, h: 1 };
+    let r = L.zoomRect(base, { x: 0.4, y: 0.5 }, 2, 2);
     near(r.x + r.w / 2, 0.4); near(r.y + r.h / 2, 0.5); near(r.w, 0.2); near(r.h, 0.5);
-    assert.deepEqual(L.zoomed({ x: 0.2, y: 0, w: 0.4, h: 1 }, 1), { x: 0.2, y: 0, w: 0.4, h: 1 });
+    assert.deepEqual(L.zoomRect(base, { x: 0.3, y: 0.2 }, 2, 1), base);
+    r = L.zoomRect(base, { x: 0.3, y: 0.8 }, 2, 2);
+    near(r.x + r.w / 2, 0.3); near(r.y + r.h / 2, 0.75);   // as far down as the window can go
+    r = L.zoomRect(base, { x: -5, y: -5 }, 3, 3);
+    near(r.x, 0.2); near(r.y, 0);                          // a focus outside the window: its corner, never beyond
+    // the point chosen in the 9:16 window, or the followed item when there is one
+    let f = L.zoomFocus({ zoom_x: 0.25, zoom_y: 1 }, base, null);
+    near(f.x, 0.3); near(f.y, 1);
+    f = L.zoomFocus({}, base, null);
+    near(f.x, 0.4); near(f.y, 0.5);
+    assert.deepEqual(L.zoomFocus({ zoom_x: 0.25, zoom_y: 1 }, base, { x: 0.7, y: 0.1 }), { x: 0.7, y: 0.1 });
+    // how far the footage is stretched: an upright 4K clip stays sharp at twice as close, a horizontal HD clip does not
+    near(L.stretch(2160, L.cropWindow(2160, 3840, "center"), 2), 1);
+    near(L.stretch(1080, L.cropWindow(1080, 1920, "center"), 1.5), 1.5);
+    assert.ok(Math.abs(L.stretch(1920, L.cropWindow(1920, 1080, "center"), 2) - 3.56) < 0.02);
   },
 
   "the reel fades at its ends only when asked to"() {

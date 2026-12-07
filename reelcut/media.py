@@ -41,6 +41,26 @@ def filter_has_option(name: str, option: str) -> bool:
     return any(line.split()[:1] == [option] for line in out.splitlines())
 
 
+@lru_cache(maxsize=None)
+def perspective_first_frame() -> Optional[int]:
+    """The number ffmpeg's `perspective` filter gives the first frame in its `in` variable, which
+    a moving zoom window is timed by. It is 1 in ffmpeg 6, and nothing promises that, so it is
+    measured: a picture whose brightness is its x position is shown through a window that starts
+    16 pixels further right for every count. None when this ffmpeg cannot move a window per frame."""
+    win = "x0='in*16':y0=0:x1='in*16+64':y1=0:x2='in*16':y2=16:x3='in*16+64':y3=16:eval=frame"
+    try:
+        out = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=256x16:r=30,format=gray,geq=lum='X'",
+             "-vf", f"perspective={win}", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0 or len(out.stdout) < 256 * 16:
+        return None
+    first = round(out.stdout[8 * 256] / 16)  # the first pixel of a row in the middle
+    return first if 0 <= first <= 3 else None
+
+
 HDR_TRANSFERS = ("arib-std-b67", "smpte2084")  # HLG (iPhone) and PQ
 
 

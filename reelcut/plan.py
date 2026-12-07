@@ -34,6 +34,7 @@ Look = Literal["none", "warm", "cool", "bw", "vivid", "cinematic", "vintage"]
 Animation = Literal["fade", "pop", "slide", "none"]
 
 MUSIC_VOLUME = 0.35  # default level of the music track (1.0 = as loud as the file); it ducks under speech
+ZOOM_MIN, ZOOM_MAX, ZOOM_DEFAULT = 1.05, 3.0, 1.15  # how close a zoom gets: 1.15 = 15% closer
 
 
 class LevelPoint(BaseModel):
@@ -68,7 +69,15 @@ class Segment(BaseModel):
     transition: Transition = Field(
         default="cut", description="How this shot joins the NEXT one. 'cut' = hard cut (the default, use most of the time)")
     transition_duration: float = Field(default=0.4, description="Transition length in seconds (0.2-1.0)")
-    zoom: Zoom = Field(default="none", description="none | punch (static 15% punch-in) | in (slow push-in) | out (slow pull-out)")
+    zoom: Zoom = Field(default="none", description=(
+        "none | punch (closer by `zoom_amount` for the whole shot) | in (slow push-in that ends at `zoom_amount`) | "
+        "out (slow pull-out that starts from it)"))
+    zoom_amount: float = Field(default=ZOOM_DEFAULT, description=(
+        "How close the zoom gets: 1.15 = 15% closer, 2.0 = twice as close (1.05-3.0). 1.1-1.3 for emphasis; "
+        "1.5-3.0 to show a detail, which shows a smaller part of the picture and softens footage that is not 4K"))
+    zoom_x: float = Field(default=0.5, description=(
+        "Where the zoom closes in, across the vertical frame: 0 = its left edge, 0.5 = the middle, 1 = its right edge"))
+    zoom_y: float = Field(default=0.5, description="Where the zoom closes in, down the frame: 0 = top, 0.5 = the middle, 1 = bottom")
     look: Look = Field(default="none", description="Colour look applied to this shot")
     volume: float = Field(default=1.0, description="Volume of the shot's own sound, 1.0 = unchanged (0-2)")
     levels: List[LevelPoint] = Field(default_factory=list, description=(
@@ -77,6 +86,24 @@ class Segment(BaseModel):
 
     def out_duration(self) -> float:
         return max(0.0, self.end - self.start) / (self.speed or 1.0)
+
+    def zoom_at(self, u: float) -> float:
+        """How far in the picture is when `u` (0..1) of the shot has played: 1 = not at all. A push-in
+        and a pull-out move at a steady pace to the eye, which is why the amount grows as a power."""
+        u = min(1.0, max(0.0, u))
+        if self.zoom == "punch":
+            return self.zoom_amount
+        if self.zoom == "in":
+            return self.zoom_amount ** u
+        if self.zoom == "out":
+            return self.zoom_amount ** (1.0 - u)
+        return 1.0
+
+    def tidy_zoom(self) -> None:
+        ok = lambda v, d: v if isinstance(v, (int, float)) and v == v else d  # noqa: E731
+        self.zoom_amount = round(min(ZOOM_MAX, max(ZOOM_MIN, ok(self.zoom_amount, ZOOM_DEFAULT))), 3)
+        self.zoom_x = round(min(1.0, max(0.0, ok(self.zoom_x, 0.5))), 4)
+        self.zoom_y = round(min(1.0, max(0.0, ok(self.zoom_y, 0.5))), 4)
 
     def level_at(self, t: float) -> float:
         """Level of the shot's own sound at second `t` of the source clip: `volume`, or the line
