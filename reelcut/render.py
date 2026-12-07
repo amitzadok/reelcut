@@ -13,7 +13,7 @@ import numpy as np
 from . import media
 from .captions import build_ass
 from .track import Tracks
-from .plan import EditPlan, Segment
+from .plan import MUSIC_VOLUME, EditPlan, Segment
 
 W, H, FPS = 1080, 1920, 30
 _face = None
@@ -156,6 +156,12 @@ def clip_is_hdr(clip: dict) -> bool:
 
 
 def _atempo(speed: float) -> str:
+    """Audio filters for a speed change, ending with a comma ('' at normal speed).
+
+    ffmpeg's atempo lets the sound out about 20 ms of source time early, even at tempo 1.0, so it
+    is left out at normal speed and compensated with a short delay otherwise."""
+    if abs(speed - 1.0) < 1e-3:
+        return ""
     parts, s = [], speed
     while s > 2.0:
         parts.append("atempo=2.0")
@@ -164,7 +170,8 @@ def _atempo(speed: float) -> str:
         parts.append("atempo=0.5")
         s /= 0.5
     parts.append(f"atempo={s:.4f}")
-    return ",".join(parts)
+    parts.append(f"adelay=delays={round(20 / speed)}:all=1")
+    return ",".join(parts) + ","
 
 
 LOOKS = {
@@ -189,9 +196,40 @@ def _zoom_filter(seg: Segment, w: int, h: int, frames: int) -> str:
     return ""
 
 
+SAMPLES_PER_FRAME = 48000 // FPS  # 1600: at 48 kHz every video frame is a whole number of audio samples
+
+
+def frame_layout(plan: EditPlan) -> Tuple[List[int], List[int]]:
+    """-> (frames of every rendered shot, frames of every transition into the next shot).
+
+    Video is made of whole frames, and the plan's times are not. If every shot were simply
+    rounded to frames, the rounding would add up along the reel and the subtitles (timed from
+    the plan) would slide off the words. So the lengths are chosen such that every shot starts
+    within half a frame of where the plan's timeline puts it, however long the reel is."""
+    tl = plan.timeline()
+    n = len(plan.segments)
+    starts = []
+    for s, _ in tl:
+        f = round(s * FPS)
+        starts.append(f if not starts else max(starts[-1] + 1, f))
+    starts.append(max(starts[-1] + 1, round(plan.duration() * FPS)))
+    tds = []
+    for i in range(n):
+        td = plan.transition_at(i)
+        tds.append(min(max(2, round(td * FPS)), starts[i + 1] - starts[i]) if td else 0)
+    frames = [starts[i + 1] - starts[i] + tds[i] for i in range(n)]
+    for i in range(n - 1):  # a transition is never longer than the shot it leads into
+        tds[i] = max(0, min(tds[i], frames[i + 1] - 1))
+        frames[i] = starts[i + 1] - starts[i] + tds[i]
+    return frames, tds
+
+
 def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool = False,
                    faces: Optional[FaceCache] = None, cid: str = "", log: Callable[[str], None] = lambda m: None,
-                   tracks: Optional[Tracks] = None) -> None:
+                   tracks: Optional[Tracks] = None, frames: Optional[int] = None, intermediate: bool = False) -> None:
+    """Render one shot as a vertical clip of exactly `frames` frames, with sound of exactly the same
+    length (to the sample). `intermediate`: uncompressed sound, for files that are joined later
+    (AAC adds a few milliseconds at the start of every file, which would add up at every cut)."""
     src = Path(clip["path"])
     cid = cid or seg.clip_id
     track = None
@@ -212,9 +250,10 @@ def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool
         if smooth:
             track = [(t - seg.start, x) for t, x in smooth]
     speed = seg.speed or 1.0
-    dur = (seg.end - seg.start) / speed
+    if frames is None:
+        frames = max(1, round((seg.end - seg.start) / speed * FPS))
+    dur = frames / FPS
     w, h = (W // 2, H // 2) if preview else (W, H)
-    frames = max(1, round(dur * FPS))
     hdr = clip_is_hdr(clip)
     if hdr and not media.has_filter("zscale"):
         log("HDR footage, but this ffmpeg has no zscale filter: colours may look flat (install ffmpeg-full)")
@@ -223,62 +262,66 @@ def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool
         _crop_filter(clip["display_w"], clip["display_h"], seg, track)
         + f"scale={w}:{h}:flags={'bilinear' if preview else 'lanczos'},setsar=1"
         + (f",{TONEMAP}" if hdr else "")
-        + f",setpts=(PTS-STARTPTS)/{speed:.4f},fps={FPS}"
+        + f",setpts=PTS/{speed:.4f},fps={FPS}:start_time=0,tpad=stop_mode=clone:stop_duration=2"
         + _zoom_filter(seg, w, h, frames)
         + (f",{LOOKS[seg.look]}" if seg.look in LOOKS else "")
         + ",setsar=1,format=yuv420p"
     )
-    cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{seg.start:.3f}", "-t", f"{seg.end - seg.start:.3f}", "-i", str(src)]
+    # the picture and the sound are both cut to the same exact length; the source is read a little
+    # past the out-point, because whole frames can need a fraction more than the plan's time
+    exact = f"aformat=sample_fmts=s16:channel_layouts=stereo,apad,atrim=end_sample={frames * SAMPLES_PER_FRAME}"
+    cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{seg.start:.3f}", "-t", f"{dur * speed + 0.25:.3f}", "-i", str(src)]
     if seg.keep_audio and clip["has_audio"]:
         vol = seg.volume if seg.volume is not None else 1.0
-        af = f"asetpts=PTS-STARTPTS,{_atempo(speed)},volume={vol:.3f},aresample=48000,aformat=channel_layouts=stereo"
+        # async + first_pts: the sound starts at the in-point even when the file's audio track starts late
+        af = f"aresample=48000:async=1:first_pts=0,{_atempo(speed)}volume={vol:.3f},{exact}"
         cmd += ["-vf", vf, "-af", af]
     else:
-        cmd += ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo",
-                "-vf", vf, "-map", "0:v:0", "-map", "1:a:0"]
-    cmd += ["-t", f"{dur:.3f}", "-c:v", "libx264", "-preset", "ultrafast" if preview else "veryfast",
+        cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-vf", vf, "-af", exact, "-map", "0:v:0", "-map", "1:a:0"]
+    cmd += ["-frames:v", str(frames), "-c:v", "libx264", "-preset", "ultrafast" if preview else "veryfast",
             "-crf", "26" if preview else "17", "-pix_fmt", "yuv420p"]
     if hdr:
         cmd += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
-    cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(out)]
+    cmd += (["-c:a", "pcm_s16le"] if intermediate else ["-c:a", "aac", "-b:a", "192k"]) + ["-ar", "48000", str(out)]
     media.run(cmd)
 
 
-def _join(plan: EditPlan, parts: list, tmp: Path, preview: bool) -> Path:
-    """Join rendered segments: plain concat when every join is a cut, else an xfade/acrossfade chain."""
-    body = tmp / "body.mp4"
+def _join(plan: EditPlan, parts: list, tds: List[int], tmp: Path, preview: bool) -> Path:
+    """Join the rendered shots: a plain copy when every join is a cut, else an xfade/acrossfade chain.
+    `tds`: frames of the transition after every shot (see frame_layout). The shots are exact to the
+    frame and to the audio sample, so nothing drifts however many joins there are."""
+    body = tmp / "body.mov"
     n = len(parts)
-    tds = [plan.transition_at(i) for i in range(n - 1)]
-    if not any(tds):
+    if not any(tds[: n - 1]):
         concat_list = tmp / "concat.txt"
         concat_list.write_text("".join(f"file '{p.resolve()}'\n" for p in parts), encoding="utf-8")
         media.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(body)])
         return body
 
-    lens = [media.probe(p).duration for p in parts]  # real lengths, so offsets never drift
     cmd = ["ffmpeg", "-y", "-v", "error"]
     for p in parts:
         cmd += ["-i", str(p)]
     fc = []
     for k in range(n):
         fc.append(f"[{k}:v]settb=AVTB,setpts=PTS-STARTPTS[v{k}];[{k}:a]asettb=AVTB,asetpts=PTS-STARTPTS[a{k}]")
+    lens = [round(media.probe(p).duration * FPS) for p in parts]  # frames
     cur_v, cur_a, acc = "v0", "a0", lens[0]
     for k in range(1, n):
-        td = min(tds[k - 1], lens[k - 1] * 0.45, lens[k] * 0.45)
+        td = tds[k - 1]
         vo, ao = f"vj{k}", f"aj{k}"
-        if td > 0.05:
+        if td > 0:
             kind = plan.segments[k - 1].transition
-            fc.append(f"[{cur_v}][v{k}]xfade=transition={kind}:duration={td:.3f}:offset={acc - td:.3f},settb=AVTB[{vo}]")
-            fc.append(f"[{cur_a}][a{k}]acrossfade=d={td:.3f}[{ao}]")
+            fc.append(f"[{cur_v}][v{k}]xfade=transition={kind}:duration={td / FPS:.5f}:offset={(acc - td) / FPS:.5f},settb=AVTB[{vo}]")
+            fc.append(f"[{cur_a}][a{k}]acrossfade=ns={td * SAMPLES_PER_FRAME}[{ao}]")
             acc += lens[k] - td
         else:
             fc.append(f"[{cur_v}][v{k}]concat=n=2:v=1:a=0,settb=AVTB[{vo}]")
             fc.append(f"[{cur_a}][a{k}]concat=n=2:v=0:a=1[{ao}]")
             acc += lens[k]
         cur_v, cur_a = vo, ao
-    cmd += ["-filter_complex", ";".join(fc), "-map", f"[{cur_v}]", "-map", f"[{cur_a}]",
+    cmd += ["-filter_complex", ";".join(fc), "-map", f"[{cur_v}]", "-map", f"[{cur_a}]", "-frames:v", str(acc),
             "-c:v", "libx264", "-preset", "ultrafast" if preview else "veryfast", "-crf", "26" if preview else "16",
-            "-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(body)]
+            "-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "pcm_s16le", "-ar", "48000", str(body)]
     media.run(cmd)
     return body
 
@@ -294,9 +337,11 @@ def render(
     preview: bool = False,
     style: Optional[dict] = None,
     targets: Optional[dict] = None,
+    music_volume: float = MUSIC_VOLUME,
 ) -> Path:
     """preview=True: half resolution, fastest encoder settings, no cover/post files.
-    targets: {clip id: item the creator marked for tracking}, used by shots with reframe 'track'."""
+    targets: {clip id: item the creator marked for tracking}, used by shots with reframe 'track'.
+    music_volume: level of the music track, 1.0 = as loud as the file (it still ducks under speech)."""
     if not media.has_filter("ass"):
         raise media.FFmpegError(
             "This ffmpeg was built without subtitle support (libass). "
@@ -305,7 +350,8 @@ def render(
         )
     proj = proj.resolve()
     out_path = out_path.resolve()
-    music = music.resolve() if music else None
+    music_volume = min(1.0, max(0.0, float(music_volume)))
+    music = music.resolve() if music and music_volume > 0 else None
     tmp = proj / "work" / ("render_preview" if preview else "render")
     tmp.mkdir(parents=True, exist_ok=True)
     if not plan.segments:
@@ -313,18 +359,22 @@ def render(
 
     faces = FaceCache(proj / "work" / "faces.json")
     tracks = Tracks(proj / "work", targets)
+    for old in list(tmp.glob("seg_*.mp4")) + list(tmp.glob("seg_*.mov")) + list(tmp.glob("body.*")):
+        old.unlink()
+    frames, tds = frame_layout(plan)
     parts = []
     for i, seg in enumerate(plan.segments, 1):
         log(f"segment {i}/{len(plan.segments)}: {seg.clip_id} {seg.start:.2f}-{seg.end:.2f} ({seg.role})")
-        p = tmp / f"seg_{i:03d}.mp4"
-        render_segment(seg, index["clips"][seg.clip_id], p, tmp, preview, faces, seg.clip_id, log, tracks)
+        p = tmp / f"seg_{i:03d}.mov"
+        render_segment(seg, index["clips"][seg.clip_id], p, tmp, preview, faces, seg.clip_id, log, tracks,
+                       frames=frames[i - 1], intermediate=True)
         parts.append(p)
     faces.save()
 
-    if len(parts) > 1 and any(plan.transition_at(i) for i in range(len(parts) - 1)):
+    if any(tds[: len(parts) - 1]):
         log("transitions")
-    body = _join(plan, parts, tmp, preview)
-    total = media.probe(body).duration
+    body = _join(plan, parts, tds, tmp, preview)
+    total = (sum(frames) - sum(tds[: len(parts) - 1])) / FPS
 
     # The subtitle file is passed by a plain relative name, with ffmpeg run inside `tmp`:
     # no path quoting/escaping, which differs between ffmpeg versions and platforms.
@@ -346,7 +396,7 @@ def render(
         fc = (
             f"[0:v]{vchain}[v];"
             "[0:a]asplit=2[voice][key];"
-            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.35,afade=t=out:st={max(0, total - 1.5):.2f}:d=1.5[m];"
+            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,volume={music_volume:.3f},afade=t=out:st={max(0, total - 1.5):.2f}:d=1.5[m];"
             "[m][key]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400[duck];"
             f"[voice][duck]amix=inputs=2:duration=first:normalize=0{achain},loudnorm=I=-14:TP=-1.5:LRA=11[a]"
         )

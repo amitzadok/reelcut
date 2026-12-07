@@ -55,6 +55,10 @@ def test_render_key_sees_style_words_music_and_targets(project):
     with_music = project.render_key()
     assert with_music != worded
     with project.edit_meta() as m:
+        m["music_volume"] = 0.6
+    assert project.render_key() != with_music      # and so is how loud the music plays
+    assert project.music_volume() == 0.6
+    with project.edit_meta() as m:
         m["use_music"] = False
     assert project.render_key() == worded          # music that is switched off is not in the video
 

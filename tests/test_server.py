@@ -90,6 +90,25 @@ def test_settings_change_only_what_was_sent(client, project):
     assert project.meta()["brief"] == "רילז קצר"                 # an empty idea is not saved
 
 
+def test_music_level(client, project):
+    assert client.get(API).json()["music_volume"] == 0.35       # until the creator changes it
+    with project.edit_meta() as m:
+        m["music"] = "/somewhere/song.mp3"
+    key = project.render_key()
+    r = client.put(API + "/settings", json={"music_volume": 0.6}).json()
+    assert r["render_key"] != key and client.get(API).json()["music_volume"] == 0.6
+    assert client.put(API + "/settings", json={"music_volume": 1.5}).status_code == 422
+    assert client.put(API + "/settings", json={"use_music": False}).status_code == 200
+    assert project.meta()["music_volume"] == 0.6                # switching the music off keeps its level
+
+
+def test_progress_lines_are_shown_in_hebrew():
+    from reelcut.web.server import progress_text
+    assert progress_text("segment 3/7: c1 1.00-2.00 (hook)") == "קטע 3 מתוך 7"
+    assert progress_text("[c1] talk.mp4: scenes & silences").startswith("talk.mp4:")
+    assert progress_text("Claude כותב את התשובה…") == "Claude כותב את התשובה…"
+
+
 def test_fixing_words(client, project):
     key = project.render_key()
     r = client.put(API + "/words", json={"clip_id": "c1", "edits": [{"start": 1.05, "word": "  לכולכם "}]}).json()

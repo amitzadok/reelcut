@@ -20,7 +20,7 @@ PLAN = {"title": "בדיקה", "concept": "מבחן", "segments": [
     {"clip_id": "c9", "start": 0, "end": 1, "role": "beat", "reframe": "auto", "keep_audio": True, "speed": 1.0, "reason": "a clip that does not exist"}],
     "overlays": [{"text": "ככה עורכים רילז ב-30 שניות", "start": 0, "end": 2.5, "position": "top", "style": "hook", "animation": "pop"},
                  {"text": "עקבו לעוד טיפים", "start": 7.5, "end": 9.3, "position": "bottom", "style": "cta"}],
-    "captions": True, "music_mood": "קליל", "ig_caption": "נסו את זה!", "hashtags": ["רילז", "עריכה"], "cover_time": 1.0, "notes": "", "fade_out": True}
+    "captions": True, "music_mood": "קליל", "ig_caption": "נסו את זה!", "hashtags": ["רילז", "עריכה"], "cover_time": 1.0, "notes": "חסר שוט סיום ברור. כדאי לצלם אחד, קצר, מול המצלמה, ולהעלות אותו לפרויקט.", "fade_out": True}
 
 HOOKS = {"reply": "הנה שלוש פתיחות שונות. בחרו אחת ואחליף את הפתיחה.", "options": [
     {"title": "השורה החזקה", "why": "פותח ישר במשפט שמסביר מה מרוויחים.",
@@ -59,7 +59,9 @@ def answer(system: str, texts: list) -> dict:
     if msg is None:
         return {"reply": "בניתי עריכה של כ-9 שניות: פתיחה בהוק מדובר, B-roll באמצע ושיא בסוף.", "changed": True, "plan": PLAN}
     if "?" in msg.split("\n\n", 1)[1].split("\n")[0]:
-        return {"reply": "אפשר לחזק את ההוק: לקצר את השנייה הראשונה ולהוסיף זום פאנץ'. רוצה שאעשה את זה?", "changed": False, "plan": current}
+        # longer than Claude is asked to write: the chat has to fold it
+        return {"reply": "אפשר לחזק את הפתיחה: לקצר את השנייה הראשונה ולהוסיף קירוב. " + "עוד פרט שאפשר לשקול בהמשך העריכה. " * 8 +
+                "רוצה שאעשה את זה?", "changed": False, "plan": current}
     p = copy.deepcopy(current)
     p["segments"] = p["segments"][:3]
     p["segments"][0]["start"] = round(p["segments"][0]["start"] + 0.5, 2)

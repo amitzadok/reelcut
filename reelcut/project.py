@@ -16,13 +16,13 @@ from typing import Dict, List, Optional, Tuple
 
 from . import media
 from .captions import clean_style, output_words
-from .plan import EditPlan, write_text_atomic
+from .plan import MUSIC_VOLUME, EditPlan, write_text_atomic
 
 NAME_RE = re.compile(r"^[\w\-]{1,60}$", re.UNICODE)
 
 # Version labels the code relies on (the style profile compares the creator's final cut to these).
 LABEL_FIRST = "עריכה ראשונה של Claude"
-LABEL_REVIEW = "תיקוני המבקר"
+LABEL_REVIEW = "תיקונים אחרי בדיקה"
 
 _index_cache: Dict[str, Tuple[float, dict]] = {}
 _meta_lock = threading.RLock()  # the web app changes project.json from several threads
@@ -123,6 +123,14 @@ class Project:
         m = self.meta()
         return clean_style(m.get("style"), m.get("font") or "Arial")
 
+    def music_volume(self) -> float:
+        """Level of the music track, 0-1 (1 = as loud as the file)."""
+        try:
+            v = float(self.meta().get("music_volume", MUSIC_VOLUME))
+        except (TypeError, ValueError):
+            v = MUSIC_VOLUME
+        return min(1.0, max(0.0, v))
+
     def render_key(self, plan: Optional[EditPlan] = None) -> str:
         """Fingerprint of everything that changes the picture or sound. A render is up to date
         exactly when the key stored with it equals the current key."""
@@ -133,7 +141,7 @@ class Project:
         d = plan.model_dump()
         segs = [{k: v for k, v in s.items() if k not in ("reason", "role")} for s in d["segments"]]
         words = [[w["word"], round(w["start"], 2)] for w in output_words(plan, self.index())] if plan.captions else []
-        music = Path(m["music"]).name if m.get("music") and m.get("use_music", True) else None
+        music = [Path(m["music"]).name, round(self.music_volume(), 2)] if m.get("music") and m.get("use_music", True) else None
         tracked = {s["clip_id"] for s in segs if s["reframe"] == "track"}
         targets = {cid: t for cid, t in (m.get("targets") or {}).items() if cid in tracked}
         payload = {"segments": segs, "overlays": d["overlays"], "captions": d["captions"], "fade_in": d["fade_in"],

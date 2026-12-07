@@ -1,6 +1,7 @@
 """Subtitles and on-screen text as an ASS file (rendered by libass, which handles Hebrew RTL)."""
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import List, Optional
@@ -9,7 +10,10 @@ from .plan import EditPlan
 
 W, H = 1080, 1920
 PUNCT = re.compile(r"[.,!?;:…]$")
+SOFT_PUNCT = re.compile(r"[.,;:…]+$")  # dropped from subtitles unless the creator wants punctuation; ? and ! stay
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
+RTL_CHARS = re.compile(r"[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]")  # Hebrew, Arabic and their presentation forms
+RLM = "\u200f"  # right-to-left mark: invisible, tells the text engine which way the line runs
 
 # What the creator can change about the subtitles. Stored per project, and as a "brand kit" default.
 DEFAULT_STYLE = {
@@ -20,6 +24,8 @@ DEFAULT_STYLE = {
     "position": "bottom",  # bottom | center | top
     "box": False,          # dark box behind the words instead of an outline
     "max_words": 3,        # words on screen at once (1-6)
+    "lead": 0.06,          # seconds the subtitles run ahead of the sound (-0.3..0.3); a touch early reads as "in sync"
+    "punct": False,        # keep commas and full stops (question and exclamation marks always stay)
 }
 
 
@@ -41,7 +47,17 @@ def clean_style(style: Optional[dict], font: str = "Arial") -> dict:
         s["max_words"] = int(min(6, max(1, int(s["max_words"]))))
     except (TypeError, ValueError):
         s["max_words"] = 3
+    try:
+        s["lead"] = round(min(0.3, max(-0.3, float(s["lead"]))), 2)
+    except (TypeError, ValueError):
+        s["lead"] = DEFAULT_STYLE["lead"]
+    s["punct"] = bool(s["punct"])
     return s
+
+
+def _mark(text: str) -> str:
+    """The right-to-left mark for a line with Hebrew or Arabic in it, '' for any other line."""
+    return RLM if RTL_CHARS.search(text) else ""
 
 
 def _ass_color(hex_rgb: str, alpha: str = "00") -> str:
@@ -70,6 +86,9 @@ def _header(st: dict) -> str:
         cap = f"{_ass_color(st['color'])},{_ass_color(st['color'])},&H78000000,&H78000000,1,0,0,0,100,100,0,0,3,14,0"
     else:
         cap = f"{_ass_color(st['color'])},{_ass_color(st['color'])},&H00000000,&H64000000,1,0,0,0,100,100,0,0,1,6,2"
+    # The last field of every style (Encoding) is -1: the direction of a line follows its own
+    # letters. Any other value forces left-to-right, which puts Hebrew punctuation and numbers on
+    # the wrong side and, worse, lays out the parts around the highlighted word left to right.
     return f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -79,10 +98,10 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Caption,{font},{st['size']},{cap},{align},90,90,{margin},1
-Style: Hook,{font},86,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,3,18,0,8,90,90,330,1
-Style: Label,{font},64,&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,1,0,0,0,100,100,0,0,1,5,2,8,90,90,330,1
-Style: CTA,{font},70,&H00000000,&H00000000,{accent},{accent},1,0,0,0,100,100,0,0,3,18,0,2,90,90,780,1
+Style: Caption,{font},{st['size']},{cap},{align},90,90,{margin},-1
+Style: Hook,{font},86,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,3,18,0,8,90,90,330,-1
+Style: Label,{font},64,&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,1,0,0,0,100,100,0,0,1,5,2,8,90,90,330,-1
+Style: CTA,{font},70,&H00000000,&H00000000,{accent},{accent},1,0,0,0,100,100,0,0,3,18,0,2,90,90,780,-1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -118,29 +137,57 @@ def output_words(plan: EditPlan, index: dict) -> List[dict]:
     return words
 
 
-def _chunks(words: List[dict], max_words: int = 3, max_gap: float = 0.6) -> List[List[dict]]:
-    chunks: List[List[dict]] = []
+def _phrases(words: List[dict], max_gap: float = 0.6) -> List[List[dict]]:
+    """Runs of words that belong together: no pause inside, ending at punctuation."""
+    out: List[List[dict]] = []
     cur: List[dict] = []
     for w in words:
-        if cur and (len(cur) >= max_words or w["start"] - cur[-1]["end"] > max_gap or PUNCT.search(cur[-1]["word"])):
-            chunks.append(cur)
+        if cur and (w["start"] - cur[-1]["end"] > max_gap or PUNCT.search(cur[-1]["word"])):
+            out.append(cur)
             cur = []
         cur.append(w)
     if cur:
-        chunks.append(cur)
-    return chunks
+        out.append(cur)
+    return out
 
 
-def caption_lines(plan: EditPlan, index: dict, max_words: int = 3) -> List[dict]:
+def _chunks(words: List[dict], max_words: int = 3, max_chars: int = 19) -> List[List[dict]]:
+    """Split the speech into subtitle lines. A phrase is divided into lines of about the same
+    size (4 words at 3 per line become 2 + 2, not 3 and a lonely word), and a line that would be
+    too wide for the frame is divided further, so a line never wraps."""
+    out: List[List[dict]] = []
+    for ph in _phrases(words):
+        n = len(ph)
+        k = max(1, math.ceil(n / max(1, max_words)))
+        while True:
+            parts, i = [], 0
+            for j in range(k):
+                size = n // k + (1 if j < n % k else 0)
+                parts.append(ph[i:i + size])
+                i += size
+            if k >= n or all(len(p) == 1 or len(" ".join(w["word"] for w in p)) <= max_chars for p in parts):
+                break
+            k += 1
+        out.extend(parts)
+    return out
+
+
+def max_chars_for(size: int) -> int:
+    """About how many letters fit on one line of the frame at this font size (bold)."""
+    return max(8, int((W - 180) / (0.55 * size)))
+
+
+def caption_lines(plan: EditPlan, index: dict, max_words: int = 3, max_chars: int = 19, hold: float = 0.4) -> List[dict]:
     """Subtitle lines [{start, end, words}] that never overlap in time.
 
-    A line lingers 0.15s after its last word, but never past the start of the next line:
-    two lines on screen at once make libass stack them, and the subtitle jumps.
+    A line stays up to `hold` seconds after its last word, so the text does not blink off in
+    every short breath, but never past the start of the next line: two lines on screen at once
+    make libass stack them, and the subtitle jumps.
     """
-    chunks = _chunks(output_words(plan, index), max_words)
+    chunks = _chunks(output_words(plan, index), max_words, max_chars)
     lines = []
     for n, chunk in enumerate(chunks):
-        end = chunk[-1]["end"] + 0.15
+        end = chunk[-1]["end"] + hold
         if n + 1 < len(chunks):
             end = min(end, chunks[n + 1][0]["start"])
         end = max(end, chunk[0]["start"] + 0.05)
@@ -148,23 +195,31 @@ def caption_lines(plan: EditPlan, index: dict, max_words: int = 3) -> List[dict]
     return lines
 
 
+def _shown(word: str, punct: bool) -> str:
+    """The word as it appears in a subtitle."""
+    return word if punct else (SOFT_PUNCT.sub("", word) or word)
+
+
 def build_ass(plan: EditPlan, index: dict, path: Path, font: str = "Arial", style: Optional[dict] = None) -> None:
     st = clean_style(style, font)
     hi, base = _ass_color(st["highlight"]), _ass_color(st["color"])
     lines = [_header(st)]
     if plan.captions:
-        for line in caption_lines(plan, index, st["max_words"]):
+        early = lambda t: max(0.0, t - st["lead"])  # noqa: E731
+        for line in caption_lines(plan, index, st["max_words"], max_chars_for(st["size"])):
             chunk = line["words"]
+            shown = [_esc(_shown(x["word"], st["punct"])) for x in chunk]
+            # libass lays out every piece between style changes on its own. The mark at the start of
+            # each piece makes all of them right-to-left, so a Hebrew line keeps its word order while
+            # the highlight moves through it.
+            m = _mark(" ".join(shown))
             for i, w in enumerate(chunk):
-                start = w["start"]
-                end = chunk[i + 1]["start"] if i + 1 < len(chunk) else line["end"]
+                start = early(w["start"])
+                end = early(chunk[i + 1]["start"] if i + 1 < len(chunk) else line["end"])
                 if end <= start:
                     continue
-                parts = [
-                    (f"{{\\c{hi}&}}{_esc(x['word'])}{{\\c{base}&}}" if j == i else _esc(x["word"]))
-                    for j, x in enumerate(chunk)
-                ]
-                lines.append(f"Dialogue: 0,{_ts(start)},{_ts(end)},Caption,,0,0,0,,{' '.join(parts)}")
+                parts = [(f"{{\\c{hi}&}}{m}{x}{{\\c{base}&}}{m}" if j == i else x) for j, x in enumerate(shown)]
+                lines.append(f"Dialogue: 0,{_ts(start)},{_ts(end)},Caption,,0,0,0,,{m}{' '.join(parts)}")
     style_for = {"hook": "Hook", "label": "Label", "cta": "CTA"}
     anchor = {"top": (8, 330), "center": (5, 960), "bottom": (2, 1140)}
     for o in plan.overlays:
@@ -181,7 +236,8 @@ def build_ass(plan: EditPlan, index: dict, path: Path, font: str = "Arial", styl
             tags = f"\\an{an}\\pos({W // 2},{y})"
         else:
             tags = f"\\an{an}\\pos({W // 2},{y})\\fad(150,150)"
-        lines.append(f"Dialogue: 1,{_ts(o.start)},{_ts(o.end)},{name},,0,0,0,,{{{tags}}}{_esc(o.text)}")
+        text = "\\N".join(_mark(row) + _esc(row) for row in o.text.split("\n"))  # every row gets its own direction
+        lines.append(f"Dialogue: 1,{_ts(o.start)},{_ts(o.end)},{name},,0,0,0,,{{{tags}}}{text}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -196,7 +252,7 @@ def _srt_ts(t: float) -> str:
 def build_srt(plan: EditPlan, index: dict, path: Path, max_words: int = 5) -> int:
     """Plain .srt of the speech, for editing apps and for Instagram's own captions. Returns the line count."""
     out = []
-    lines = caption_lines(plan, index, max_words)
+    lines = caption_lines(plan, index, max_words, max_chars=42)
     for n, line in enumerate(lines, 1):
         out.append(f"{n}\n{_srt_ts(line['start'])} --> {_srt_ts(line['end'])}\n{' '.join(w['word'] for w in line['words'])}\n")
     path.write_text("\n".join(out), encoding="utf-8")

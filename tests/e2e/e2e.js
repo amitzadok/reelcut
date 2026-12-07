@@ -28,6 +28,7 @@ const NAME = 'boker-bayam';
   const saved = () => page.waitForSelector('#savestate:has-text("נשמר")');
   const toastText = () => page.locator('#toast').innerText();
   const clips = () => page.locator('.tclip').count();
+  const tool = (name) => page.click(`.rail button[data-tool="${name}"]`);
 
   // ---------------------------------------------------------------- create, analyze, first edit (+ automatic review)
   await page.goto(BASE + '/');
@@ -36,25 +37,35 @@ const NAME = 'boker-bayam';
   await page.setInputFiles('input[type=file]', [`${MEDIA}/h.mp4`, `${MEDIA}/v.mp4`]);
   await shot('01-home');
   await page.click('button[type=submit]');
-  await page.click('button:has-text("נתח את החומר")');
-  await page.waitForSelector('button:has-text("צור עריכה"):not([disabled])', { timeout: 120000 });
-  await page.click('button:has-text("צור עריכה")');
+  await page.click('button:has-text("התחלת הניתוח")');
+  await page.waitForSelector('button:has-text("יצירת עריכה"):not([disabled])', { timeout: 120000 });
+  await page.click('button:has-text("יצירת עריכה")');
   await page.waitForSelector('.tclip', { timeout: 180000 });
   await page.waitForTimeout(500);
   let p = await project();
   log('first edit');
   check('the plan dropped the clip that does not exist', (await clips()) === 3, `clips=${await clips()}`);
-  check('automatic review answered in the chat', (await page.locator('.msg.ai').count()) === 2 && (await page.locator('.msg.ai .chip:has-text("ביקורת")').count()) === 1);
-  check('review fix became its own version', p.versions.length === 2 && p.versions[1].label === 'תיקוני המבקר', JSON.stringify(p.versions.map((v) => v.label)));
+  check('automatic review answered in the chat', (await page.locator('.msg.ai').count()) === 2 && (await page.locator('.msg.ai .chip:has-text("בדיקה")').count()) === 1);
+  check('review fix became its own version', p.versions.length === 2 && p.versions[1].label === 'תיקונים אחרי בדיקה', JSON.stringify(p.versions.map((v) => v.label)));
   check('review fix is in the plan', p.plan.segments[1].reframe === 'right' && p.plan.overlays[0].text === 'ככה עורכים רילז');
   check('a preview is ready and matches the edit', !!p.outputs.preview && p.outputs.preview.key === p.render_key);
   check('no "edit changed" badge on a fresh preview', (await page.locator('#stale:visible').count()) === 0);
+  // the main view is the cut itself: one row per piece; subtitles are one tool among the others
+  check('the story lists every piece of the cut', (await page.locator('.story .srow').count()) === 3);
+  const nb = await page.locator('.note').boundingBox();
+  check("Claude's note takes one line until it is opened", !!nb && nb.height < 40, JSON.stringify(nb));
+  check('no subtitle settings on the main view', (await page.locator('#insp .capstyle').count()) === 0 && (await page.locator('.rail button').count()) === 9);
   await shot('02-editor');
+  await page.locator('.story .srow').nth(1).click();
+  check('a click on a row opens that piece', (await page.locator('.ihead h2').innerText()) === 'קטע 2' && (await page.locator('.tclip.sel').count()) === 1);
+  await shot('02b-piece');
+  await page.keyboard.press('Escape');
+  check('Esc goes back to the story', (await page.locator('.story .srow').count()) === 3);
 
   // ---------------------------------------------------------------- silences and filler words, without Claude
   // the fake transcript has an "אה" at the end of shot 1 and a 1.2s pause in the middle of shot 3
   const d0 = p.duration, cta0 = p.plan.overlays[1].start;
-  await page.click('.tlbar button:has-text("נקה שקטים")');
+  await page.click('#cmd-tighten');
   await saved();
   p = await project();
   log('clean silences:', await toastText());
@@ -69,13 +80,14 @@ const NAME = 'boker-bayam';
   await shot('03-silences');
   const N = await clips();  // shots from here on
 
-  // ---------------------------------------------------------------- shot inspector: look, zoom, transition
+  // ---------------------------------------------------------------- tools on one piece: look, zoom, transition
   await page.locator('.tclip').nth(1).click();
-  await page.click('.itabs button:has-text("מראה")');
-  await page.click('.look:has-text("חי")');
-  await page.click('.segc button:has-text("פאנץ\'")');
+  await tool('look');
+  await page.click('.look[data-look="vivid"]');
+  await page.click('.tbody .segc button:has-text("קירוב")');
   await page.locator('.trb').first().click();
-  await page.click('.tr-tile:has-text("עמעום")');
+  check('the mark between two pieces opens the transitions tool', (await page.locator('.rail button.on[data-tool="trans"]').count()) === 1);
+  await page.click('.tr-tile[data-tr="fade"]');
   await saved();
   p = await project();
   check('look, zoom and transition are saved', p.plan.segments[0].transition === 'fade' && p.plan.segments[1].look === 'vivid' && p.plan.segments[1].zoom === 'punch');
@@ -84,7 +96,7 @@ const NAME = 'boker-bayam';
 
   // speed buttons are in order
   await page.locator('.tclip').nth(0).click();
-  const speeds = await page.locator('.field:has-text("מהירות") .segc button').allInnerTexts();
+  const speeds = await page.locator('[data-f="speed"] .segc button').allInnerTexts();
   check('speed buttons in ascending order', speeds.join(' ') === '0.5× 0.75× 1× 1.25× 1.5× 2×', speeds.join(' '));
 
   // ---------------------------------------------------------------- trim: texts follow their shots
@@ -115,14 +127,14 @@ const NAME = 'boker-bayam';
   await page.mouse.move(last.x + last.width / 2, last.y + 20);
   await page.mouse.down(); await page.mouse.move(first.x + 5, first.y + 20, { steps: 8 }); await page.mouse.up();
   await page.waitForTimeout(200);
-  check('dragging the last shot to the front selects it as shot 1', (await page.locator('.ihead h2').innerText()) === 'שוט 1');
+  check('dragging the last shot to the front selects it as shot 1', (await page.locator('.ihead h2').innerText()) === 'קטע 1');
   await page.keyboard.press('Control+KeyZ');
 
   // ---------------------------------------------------------------- overlays: drag, delete (no leftover highlight)
   const ov = await page.locator('.tov').first().boundingBox();
   await page.mouse.move(ov.x + ov.width / 2, ov.y + 8); await page.mouse.down();
   await page.mouse.move(ov.x + ov.width / 2 + 30, ov.y + 8, { steps: 4 }); await page.mouse.up();
-  check('dragging a text opens its inspector', (await page.locator('.ihead h2').innerText()) === 'טקסט על המסך');
+  check('dragging a text opens it in the texts tool', (await page.locator('.rail button.on[data-tool="text"]').count()) === 1 && (await page.locator('.item.open textarea').count()) === 1);
   await page.keyboard.press('Delete');
   check('deleting a text leaves nothing selected', (await page.locator('.tov.sel').count()) === 0 && (await page.locator('.tov').count()) === 1);
   await page.keyboard.press('Control+KeyZ');
@@ -139,11 +151,11 @@ const NAME = 'boker-bayam';
   await page.mouse.up();
   const z1 = +(await slider.inputValue());
   check('zoom slider follows a 40px drag', Math.abs(z1 - z0) > 60, `${z0} -> ${z1}`);
-  await page.click('button:has-text("התאם")');
+  await page.click('#cmd-fit');
 
   // ---------------------------------------------------------------- fix a word of the subtitles
   await page.locator('.tclip').nth(0).click();
-  await page.click('.itabs button:has-text("כתוביות")');
+  await tool('captions');
   const word = page.locator('.wedit .wd').nth(1);
   const orig = await word.inputValue();
   await word.fill('לכולכם');
@@ -157,26 +169,38 @@ const NAME = 'boker-bayam';
 
   // ---------------------------------------------------------------- subtitle style + brand kit
   await page.keyboard.press('Escape');  // leaves the word field
-  await page.keyboard.press('Escape');  // deselects the shot: the reel's own settings appear
+  await page.keyboard.press('Escape');  // deselects the piece
   await page.click('.capstyle .sugg button:has-text("מילה-מילה")');
   await page.waitForTimeout(600);
   p = await project();
   check('caption preset is saved on the project', p.style.max_words === 1 && p.style.position === 'center' && p.style.size === 112, JSON.stringify(p.style));
-  await page.click('button:has-text("שמור כערכת המותג שלי")');
+  await page.click('#savebrand');
   await page.waitForTimeout(400);
   check('brand kit saved in the profile', ((await get('/api/profile')).brand || {}).size === 112);
   await page.click('.capstyle .sugg button:has-text("קלאסי")');
   await page.waitForTimeout(600);
+  const key0 = (await project()).render_key;
+  await page.click('.capstyle .switch:has-text("סימני פיסוק")');
+  await page.waitForTimeout(600);
+  p = await project();
+  check('punctuation in the subtitles can be switched on', p.style.punct === true && p.render_key !== key0, JSON.stringify(p.style));
+  await page.click('.capstyle .switch:has-text("סימני פיסוק")');
+  await page.locator('[data-k="caplead"]').evaluate((el) => { el.value = '0.12'; el.dispatchEvent(new Event('change', { bubbles: true })); });
+  await page.waitForTimeout(600);
+  p = await project();
+  check('the timing of the highlighted word is adjustable', p.style.punct === false && Math.abs(p.style.lead - 0.12) < 1e-6, JSON.stringify(p.style));
+  await page.locator('[data-k="caplead"]').evaluate((el) => { el.value = '0.06'; el.dispatchEvent(new Event('change', { bubbles: true })); });
+  await page.waitForTimeout(600);
   await shot('06-caption-style');
 
   // ---------------------------------------------------------------- music: waveform, beats, cut on the beat
-  await page.click('.ptabs button:has-text("הגדרות")');
-  await page.setInputFiles('.pbody input[type=file]', `${MEDIA}/music.wav`);
+  await tool('sound');
+  await page.setInputFiles('#musicfile', `${MEDIA}/music.wav`);
   await page.waitForSelector('.mwave', { timeout: 20000 });
   await page.waitForSelector('.mus:has-text("BPM")', { timeout: 20000 });
   check('tempo of the click track was found', (await page.locator('.mus').innerText()).includes('120 BPM'), await page.locator('.mus').innerText());
-  check('clips with sound show a waveform', (await page.locator('.cwave').count()) > 0);
-  await page.click('.tlbar button:has-text("יישר לביט")');
+  check('pieces with sound show a waveform in the sound lane', (await page.locator('.awave').count()) > 0);
+  await page.click('#beatsnap');
   log('beat snap:', await toastText());
   await saved();
   const beat = await page.evaluate(() => {
@@ -188,13 +212,49 @@ const NAME = 'boker-bayam';
   p = await project();
   await shot('07-music-beats');
 
+  // ---------------------------------------------------------------- sound on the timeline: level lines and mute buttons
+  const ai = p.plan.segments.findIndex((x) => x.keep_audio);
+  const ab = await page.locator(`.aclip[data-i="${ai}"]`).boundingBox();
+  await page.mouse.move(ab.x + ab.width / 2, ab.y + ab.height / 2);
+  await page.mouse.down(); await page.mouse.move(ab.x + ab.width / 2, ab.y + ab.height / 2 + 8, { steps: 4 }); await page.mouse.up();
+  await saved();
+  p = await project();
+  check('dragging the level line down lowers the piece', p.plan.segments[ai].volume < 0.8 && p.plan.segments[ai].volume > 0.2, `volume ${p.plan.segments[ai].volume}`);
+  check('the lane shows the new level', (await page.locator(`.aclip[data-i="${ai}"] .pct`).innerText()) === `${Math.round(p.plan.segments[ai].volume * 100)}%`);
+  await page.locator(`.aclip[data-i="${ai}"] .spk`).click();
+  await saved();
+  p = await project();
+  check('the speaker button mutes the piece', p.plan.segments[ai].keep_audio === false && (await page.locator(`.aclip.off[data-i="${ai}"]`).count()) === 1);
+  await page.keyboard.press('Control+KeyZ');
+  await page.keyboard.press('Control+KeyZ');
+  await saved();
+  p = await project();
+  check('two undos bring the sound back as it was', p.plan.segments[ai].keep_audio === true && p.plan.segments[ai].volume === 1);
+  const mb = await page.locator('.mus').boundingBox(), keyM = p.render_key;
+  await page.mouse.move(mb.x + 200, mb.y + mb.height / 2);
+  await page.mouse.down(); await page.mouse.move(mb.x + 200, mb.y + mb.height / 2 - 6, { steps: 3 }); await page.mouse.up();
+  await page.waitForTimeout(500);
+  p = await project();
+  check('dragging the music line up makes the music louder', p.music_volume > 0.5 && p.music_volume < 0.75 && p.render_key !== keyM, `music ${p.music_volume}`);
+  check('the sound tool shows the same level', (await page.locator('[data-k="musvol"]').inputValue()) === String(p.music_volume), await page.locator('[data-k="musvol"]').inputValue());
+  await page.click('#tog-music');
+  await page.waitForTimeout(400);
+  check('the music lane has its own mute', (await project()).use_music === false && (await page.locator('.mus.off').count()) === 1);
+  await page.click('#tog-music');
+  await page.waitForTimeout(400);
+  await page.click('#tog-cc');
+  await saved();
+  check('the subtitles lane has its own on/off', (await project()).plan.captions === false && (await page.locator('.ccw').count()) === 0);
+  await page.click('#tog-cc');
+  await saved();
+  await shot('07b-sound-lanes');
+
   // ---------------------------------------------------------------- item tracking: mark the red square, the crop follows it
   const hIdx = p.plan.segments.findIndex((s) => s.clip_id === 'c1');
   await page.locator('.tclip').nth(hIdx).click();
-  await page.click('.itabs button:has-text("קליפ")');
   await page.evaluate(() => { const v = document.querySelector('.src video'); v.pause(); v.currentTime = 0; });
   await page.waitForTimeout(300);
-  await page.click('button:has-text("סמן פריט למעקב")');
+  await page.click('#marktarget');
   const lay = await page.locator('.marklayer').boundingBox();
   // at second 0 the square is at x 100-190, y 300-390 of the 1280x720 frame
   await page.mouse.move(lay.x + lay.width * 95 / 1280, lay.y + lay.height * 295 / 720);
@@ -213,11 +273,11 @@ const NAME = 'boker-bayam';
   await shot('08-tracking');
 
   // ---------------------------------------------------------------- preview; what is typed in the chat survives the job
-  await page.click('.ptabs button:has-text("שיחה")');
-  await page.click('#top button:has-text("תצוגה")');
+  await tool('chat');
+  await page.click('#btnpreview');
   await page.fill('.composer textarea', 'טקסט שהתחלתי לכתוב');
   await page.keyboard.press('Enter');
-  check('Enter during a job explains instead of doing nothing', (await toastText()).includes('עדיין רץ'), await toastText());
+  check('Enter during a job explains instead of doing nothing', (await toastText()).includes('עדיין בעבודה'), await toastText());
   await idle();
   await page.waitForTimeout(1200);
   check('the draft is still in the box after the job', (await page.locator('.composer textarea').inputValue()) === 'טקסט שהתחלתי לכתוב');
@@ -229,7 +289,10 @@ const NAME = 'boker-bayam';
   await page.fill('.composer textarea', 'מה אפשר לשפר?');
   await page.keyboard.press('Enter');
   await page.waitForSelector('.msg.ai:has-text("רוצה שאעשה")', { timeout: 60000 });
-  check('a question changes nothing', (await page.locator('.msg.ai').last().locator('.chip').innerText()) === 'בלי שינוי');
+  check('a question changes nothing', (await page.locator('.msg.ai').last().locator('.chip').innerText()) === 'ללא שינוי');
+  check('a long answer is folded in the chat', (await page.locator('.msg.ai').last().locator('.fold').count()) === 1);
+  await page.locator('.msg.ai').last().locator('.more').click();
+  check('and opens on request', (await page.locator('.msg.ai').last().locator('.fold').count()) === 0);
   const nBefore = await clips();
   await page.fill('.composer textarea', 'תקצר את הפתיחה');
   await page.keyboard.press('Enter');
@@ -242,11 +305,11 @@ const NAME = 'boker-bayam';
   await saved();
 
   // ---------------------------------------------------------------- three openings
-  await page.click('.composer button:has-text("3 פתיחות")');
+  await page.click('#askhooks');
   await page.waitForSelector('.hook', { timeout: 60000 });
   check('three openings are offered', (await page.locator('.hook').count()) === 3);
   await shot('10-hooks');
-  await page.locator('.hook').nth(1).locator('button:has-text("החל")').click();
+  await page.locator('.hook').nth(1).locator('button:has-text("בחירה")').click();
   await page.waitForSelector('.hook.on');
   p = await project();
   check('the chosen opening replaced the first shot', p.plan.segments[0].clip_id === 'c2' && p.plan.segments[0].role === 'hook' && p.hooks.applied === 1,
@@ -254,20 +317,20 @@ const NAME = 'boker-bayam';
   check('the old opening text went with the old opening', !p.plan.overlays.some((o) => o.style === 'hook'));
 
   // ---------------------------------------------------------------- review on request
-  await page.click('.composer button:has-text("ביקורת")');
+  await page.click('#askreview');
   await page.waitForSelector('.msg.ai:has-text("אין מה לתקן")', { timeout: 240000 });
   await idle();
   const chips = await page.locator('.msg.ai').last().locator('.chip').allInnerTexts();
-  check('review without changes says so', chips.join(',') === 'ביקורת,בלי שינוי', chips.join(','));
+  check('review without changes says so', chips.join(',') === 'בדיקה,ללא שינוי', chips.join(','));
 
   // ---------------------------------------------------------------- versions: restoring keeps unsaved manual work as a version
   await page.locator('.tclip').nth(1).click();
-  await page.click('.itabs button:has-text("מראה")');
-  await page.click('.look:has-text("קר")');
+  await tool('look');
+  await page.click('.look[data-look="cool"]');
   await saved();
   const vBefore = (await project()).versions.length;
-  await page.click('.ptabs button:has-text("גרסאות")');
-  await page.locator('.ver button:has-text("שחזר")').last().click();
+  await tool('project');
+  await page.locator('.ver button:has-text("שחזור")').last().click();
   await page.waitForSelector('text=שוחזרה');
   await page.waitForTimeout(500);
   p = await project();
@@ -276,27 +339,27 @@ const NAME = 'boker-bayam';
   await shot('11-versions');
 
   // ---------------------------------------------------------------- post: CSV import, learning, export
-  await page.click('.ptabs button:has-text("פוסט")');
-  await page.setInputFiles('.pbody input[accept*=".csv"]', `${MEDIA}/posts.csv`);
+  await tool('post');
+  await page.setInputFiles('#csvfile', `${MEDIA}/posts.csv`);
   await page.waitForSelector('.csvlist .line');
   check('the CSV rows are offered', (await page.locator('.csvlist .line').count()) === 2);
   await page.locator('.csvlist .line').first().click();
   check('numbers from the CSV filled the form', (await page.locator('[data-k="perf-views"]').inputValue()) === '12340' && (await page.locator('[data-k="perf-avg_watch_s"]').inputValue()) === '7');
-  await page.click('button:has-text("שמור מספרים")');
-  await page.waitForSelector('#toast:has-text("נשמר")');
-  await page.click('button:has-text("למד מהתוצאות")');
-  await page.waitForSelector('#toast:has-text("פרופיל הסגנון עודכן")', { timeout: 60000 });
-  await page.click('button:has-text("למד מהתוצאות")');
+  await page.click('#saveperf');
+  await page.waitForSelector('#toast:has-text("נשמרו")');
+  await page.click('#learn');
+  await page.waitForSelector('#toast:has-text("התעדכן")', { timeout: 60000 });
+  await page.click('#learn');
   await page.waitForSelector('#toast:has-text("כבר למדתי")', { timeout: 60000 });
   check('learning twice from the same reel is skipped', true);
-  await page.click('.pbody button:has-text("ייצא")');
-  await page.waitForSelector('a:has-text("הורד ZIP")', { timeout: 240000 });
-  const zip = await page.request.get(BASE + (await page.locator('a:has-text("הורד ZIP")').getAttribute('href')));
+  await page.click('#mkexport');
+  await page.waitForSelector('#dlexport', { timeout: 240000 });
+  const zip = await page.request.get(BASE + (await page.locator('#dlexport').getAttribute('href')));
   check('export bundle downloads', zip.ok() && (await zip.body()).length > 10000, `${(await zip.body()).length} bytes`);
   await shot('12-post');
 
   // ---------------------------------------------------------------- final render
-  await page.click('#top button:has-text("רנדר סופי")');
+  await page.click('#btnrender');
   await idle();
   await page.waitForTimeout(800);
   p = await project();
@@ -307,9 +370,9 @@ const NAME = 'boker-bayam';
   await page.click('a:has-text("הסגנון שלי")');
   await page.waitForSelector('.rule');
   check('learned rules and the brand kit show on the style page', (await page.locator('.rule').count()) === 2 && (await page.locator('.capprev').count()) === 1);
-  await page.fill('.card input[placeholder^="הוסף"]', 'בלי מוזיקה ברקע כשאני מדבר');
-  await page.click('button:has-text("הוסף")');
-  await page.click('button:has-text("שמור")');
+  await page.fill('.card input[placeholder^="כלל"]', 'בלי מוזיקה ברקע כשאני מדבר');
+  await page.click('#addrule');
+  await page.click('#saveprofile');
   await page.waitForTimeout(500);
   const prof = await get('/api/profile');
   check('my own rule is kept, and so is the brand kit', prof.rules.some((r) => r.source === 'user') && !!prof.brand);

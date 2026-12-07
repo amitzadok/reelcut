@@ -33,6 +33,8 @@ Zoom = Literal["none", "punch", "in", "out"]
 Look = Literal["none", "warm", "cool", "bw", "vivid", "cinematic", "vintage"]
 Animation = Literal["fade", "pop", "slide", "none"]
 
+MUSIC_VOLUME = 0.35  # default level of the music track (1.0 = as loud as the file); it ducks under speech
+
 
 class Segment(BaseModel):
     clip_id: str = Field(description="Id of the source clip, e.g. 'c1'")
@@ -44,7 +46,7 @@ class Segment(BaseModel):
                      "marked on that clip in the editor: keep it where it is already set, never choose it yourself"))
     keep_audio: bool = Field(description="Keep the clip's own sound (speech etc.)")
     speed: float = Field(description="Playback speed, 1.0 = normal (0.5-2.0)")
-    reason: str = Field(description="One short line: why this shot, here")
+    reason: str = Field(description="Why this shot, here: at most 8 words, in the creator's language")
     transition: Transition = Field(
         default="cut", description="How this shot joins the NEXT one. 'cut' = hard cut (the default, use most of the time)")
     transition_duration: float = Field(default=0.4, description="Transition length in seconds (0.2-1.0)")
@@ -67,7 +69,7 @@ class TextOverlay(BaseModel):
 
 class EditPlan(BaseModel):
     title: str
-    concept: str = Field(description="One or two sentences: the story this edit tells")
+    concept: str = Field(description="The story this edit tells: one sentence, at most 15 words, in the creator's language")
     segments: List[Segment]
     overlays: List[TextOverlay]
     captions: bool = Field(description="Burn word-by-word subtitles of the speech")
@@ -76,7 +78,9 @@ class EditPlan(BaseModel):
     ig_caption: str = Field(description="Post caption for Instagram, in the reel's language")
     hashtags: List[str]
     cover_time: float = Field(description="Output-timeline second that makes the best cover frame")
-    notes: str = Field(description="Anything the creator should know: missing shots, weak spots")
+    notes: str = Field(description=(
+        "Empty string unless the creator has to act on something (a missing shot, footage too weak to use). "
+        "Then one sentence, at most 20 words, in the creator's language"))
     fade_in: bool = Field(default=False, description="Fade in from black at the very start")
     fade_out: bool = Field(default=False, description="Fade out to black at the very end")
 
@@ -118,15 +122,16 @@ class EditPlan(BaseModel):
 class Revision(BaseModel):
     """What Claude returns: a short reply to the creator plus the (possibly unchanged) plan."""
     reply: str = Field(description=(
-        "Your message to the creator, in their language, 1-4 short sentences: what you did and why. "
-        "If you could not do part of the request, say so plainly and why. If they asked a question, answer it."))
+        "Your message to the creator, in their language: one or two short sentences, about 30 words at most. "
+        "The gist of what you did, plus anything you could not do. No lists, no timestamps, no shot-by-shot "
+        "walkthrough. If they asked a question, answer it in up to three short sentences."))
     changed: bool = Field(description="False when the plan is returned unchanged (e.g. the creator only asked a question)")
     plan: EditPlan
 
 
 class HookOption(BaseModel):
     title: str = Field(description="2-4 words naming this opening, in the creator's language")
-    why: str = Field(description="One sentence: why this opening would stop the scroll")
+    why: str = Field(description="Why this opening would stop the scroll: at most 10 words")
     segments: List[Segment] = Field(description="The 1-2 opening shots (role 'hook') that replace the current opening")
     overlay: Optional[TextOverlay] = Field(
         description="Hook text shown over the opening (start 0), or null if the shot speaks for itself")
@@ -134,5 +139,5 @@ class HookOption(BaseModel):
 
 class HookOptions(BaseModel):
     """Alternative openings for the reel, for the creator to pick from."""
-    reply: str = Field(description="One or two sentences introducing the options, in the creator's language")
+    reply: str = Field(description="One short sentence introducing the options, in the creator's language")
     options: List[HookOption] = Field(description="Exactly 3 clearly different openings")

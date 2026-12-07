@@ -18,7 +18,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import media
-from .plan import EditPlan
+from .plan import MUSIC_VOLUME, EditPlan
 
 app = typer.Typer(add_completion=False, help="AI editor: raw footage + your idea -> Instagram Reel.")
 console = Console()
@@ -158,6 +158,7 @@ def render(
     music: Optional[Path] = typer.Option(None, "--music", "-m", exists=True, help="Background music file"),
     font: Optional[str] = typer.Option(None, help="Font for subtitles and text (must support Hebrew)"),
     out: Optional[Path] = typer.Option(None, "--out", "-o"),
+    music_volume: Optional[float] = typer.Option(None, "--music-volume", min=0, max=1, help="Music level, 0-1 (default 0.35)"),
 ):
     """Render plan.json to an Instagram-ready MP4."""
     from .captions import clean_style
@@ -171,7 +172,10 @@ def render(
     style = clean_style(d.get("style"), font or d.get("font") or "Arial")  # the look saved in the web editor
     if font:
         style["font"] = font
-    do_render(pl, _index(p), p, target, music=music, font=style["font"], log=_log, style=style, targets=d.get("targets"))
+    if music_volume is None:
+        music_volume = d.get("music_volume", MUSIC_VOLUME)
+    do_render(pl, _index(p), p, target, music=music, font=style["font"], log=_log, style=style, targets=d.get("targets"),
+              music_volume=music_volume)
     console.print(f"[green]Done:[/green] {target}  ({pl.duration():.1f}s)")
     console.print(f"  cover: {target.with_name(target.stem + '_cover.jpg')}")
     console.print(f"  post text: {target.with_name(target.stem + '_post.txt')}")
@@ -211,7 +215,7 @@ def revise(
     console.print(f"[green]Plan updated[/green] ({v.name}).")
     _print_plan(result)
     if not no_render:
-        render(name, music=music, font=font, out=None)
+        render(name, music=music, font=font, out=None, music_volume=None)
 
 
 @app.command()
@@ -285,7 +289,7 @@ def make(
     new(name, clips, brief, brief_file, length, lang)
     analyze(name, whisper_model)
     plan(name)
-    render(name, music=music, font=font, out=None)
+    render(name, music=music, font=font, out=None, music_volume=None)
 
 
 def _print_plan(pl: EditPlan) -> None:

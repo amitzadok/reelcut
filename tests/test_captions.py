@@ -1,5 +1,5 @@
 """Subtitles: which words show, when, and in which style."""
-from reelcut.captions import build_ass, build_srt, caption_lines, clean_style, output_words
+from reelcut.captions import RLM, _chunks, build_ass, build_srt, caption_lines, clean_style, max_chars_for, output_words
 
 from conftest import make_plan, seg
 
@@ -41,7 +41,8 @@ def test_style_is_validated():
     s = clean_style({"size": 9999, "color": "red", "highlight": "#00ff00", "position": "sideways", "max_words": "x",
                      "box": 1, "font": "", "something": "else"}, "Heebo")
     assert s == {"font": "Heebo", "size": 130, "color": "#FFFFFF", "highlight": "#00ff00", "position": "bottom",
-                 "box": True, "max_words": 3}
+                 "box": True, "max_words": 3, "lead": 0.06, "punct": False}
+    assert clean_style({"lead": 9})["lead"] == 0.3 and clean_style({"lead": "x"})["lead"] == 0.06
     assert clean_style(None)["font"] == "Arial"
     assert clean_style({"font": "A, B"})["font"] == "A  B"   # a comma would break the ASS style line
 
@@ -49,15 +50,75 @@ def test_style_is_validated():
 def test_ass_file_uses_the_style(plan, index, tmp_path):
     f = tmp_path / "a.ass"
     build_ass(plan, index, f, style={"font": "Heebo", "size": 100, "color": "#112233", "highlight": "#FF0000",
-                                     "position": "top", "max_words": 2})
+                                     "position": "top", "max_words": 2, "lead": 0})
     text = f.read_text(encoding="utf-8")
     caption_style = next(ln for ln in text.splitlines() if ln.startswith("Style: Caption"))
     assert caption_style.startswith("Style: Caption,Heebo,100,&H00332211,")
-    assert ",8,90,90,420,1" in caption_style                  # top of the frame
+    assert caption_style.endswith(",8,90,90,420,-1")           # top of the frame; -1 = direction follows the letters
     spoken = [ln for ln in text.splitlines() if ",Caption," in ln and ln.startswith("Dialogue")]
     assert len(spoken) == 6                                    # one event per spoken word
-    assert "{\\c&H000000FF&}שלום{\\c&H00332211&} לכולם," in spoken[0]
+    assert spoken[0].startswith("Dialogue: 0,0:00:00.10,0:00:00.65,Caption,")
+    # the comma is not shown; every piece of the line starts with the right-to-left mark
+    assert spoken[0].endswith(f",,{RLM}{{\\c&H000000FF&}}{RLM}שלום{{\\c&H00332211&}}{RLM} לכולם")
     assert sum(1 for ln in text.splitlines() if ",Hook," in ln or ",CTA," in ln) == 2
+
+
+def test_every_style_lets_the_letters_decide_the_direction(plan, index, tmp_path):
+    # Encoding 1 forces left-to-right: Hebrew words around the highlighted word swap places,
+    # and punctuation lands on the wrong side
+    f = tmp_path / "a.ass"
+    build_ass(plan, index, f)
+    styles = [ln for ln in f.read_text(encoding="utf-8").splitlines() if ln.startswith("Style:")]
+    assert len(styles) == 4 and all(ln.endswith(",-1") for ln in styles)
+
+
+def test_hebrew_lines_are_marked_right_to_left_and_english_ones_are_not(index, tmp_path):
+    index["clips"]["c1"]["transcript"][0]["words"][0]["word"] = "Hello"
+    index["clips"]["c1"]["transcript"][0]["words"][1]["word"] = "world."
+    p = make_plan(overlays=[
+        {"text": "3 טיפים!\nבלי מאמץ", "start": 0, "end": 1, "position": "top", "style": "hook"},
+        {"text": "Follow me!", "start": 0, "end": 1, "position": "bottom", "style": "cta"}])
+    f = tmp_path / "a.ass"
+    build_ass(p, index, f)
+    events = [ln for ln in f.read_text(encoding="utf-8").splitlines() if ln.startswith("Dialogue")]
+    english = [ln for ln in events if "Hello" in ln]
+    assert english and all(RLM not in ln for ln in english)
+    hebrew = [ln for ln in events if "עורכים" in ln]
+    assert hebrew and all(ln.count(RLM) == 3 for ln in hebrew)       # line start + after each colour change
+    assert any(ln.endswith(f"}}{RLM}3 טיפים!\\N{RLM}בלי מאמץ") for ln in events)   # each row of a text on its own
+    assert any(ln.endswith("}Follow me!") for ln in events)
+
+
+def test_punctuation_and_timing_follow_the_style(plan, index, tmp_path):
+    f = tmp_path / "a.ass"
+    build_ass(plan, index, f, style={"punct": True, "lead": 0.1})
+    spoken = [ln for ln in f.read_text(encoding="utf-8").splitlines() if ",Caption," in ln and ln.startswith("Dialogue")]
+    assert spoken[0].endswith("לכולם,")
+    assert spoken[0].startswith("Dialogue: 0,0:00:00.00,0:00:00.55,")   # 0.1 -> 0.0, 0.65 -> 0.55: a tenth early
+    build_ass(plan, index, f, style={"lead": -0.2})
+    late = [ln for ln in f.read_text(encoding="utf-8").splitlines() if ",Caption," in ln and ln.startswith("Dialogue")]
+    assert late[0].startswith("Dialogue: 0,0:00:00.30,")
+
+
+def test_lines_are_even_and_fit_the_frame():
+    def lines(words, n, chars=19):
+        ws = [{"word": w, "start": i * 0.4, "end": i * 0.4 + 0.3} for i, w in enumerate(words)]
+        return [" ".join(w["word"] for w in c) for c in _chunks(ws, n, chars)]
+
+    assert lines("אחת שתיים שלוש ארבע".split(), 3) == ["אחת שתיים", "שלוש ארבע"]          # not 3 and a lonely word
+    assert lines("א ב ג ד ה ו ז".split(), 3) == ["א ב ג", "ד ה", "ו ז"]
+    assert lines("אחת שתיים, שלוש ארבע".split(), 3) == ["אחת שתיים,", "שלוש ארבע"]         # a comma ends a line
+    assert lines("התארגנויותיהם המשמעותיות והמפתיעות".split(), 3) == ["התארגנויותיהם", "המשמעותיות", "והמפתיעות"]
+    assert max_chars_for(84) == 19 and max_chars_for(130) < max_chars_for(48)
+
+
+def test_a_line_stays_through_a_short_breath(index):
+    p = make_plan([seg(start=0.4, end=3.7)], [])
+    lines = caption_lines(p, index, 3)
+    first = next(ln for ln in lines if ln["words"][-1]["word"] == "לכולם,")   # ends 0.1s before "היום" starts
+    nxt = lines[lines.index(first) + 1]
+    assert first["end"] == nxt["start"]                       # no blink between the two lines
+    assert lines[-1]["end"] == lines[-1]["words"][-1]["end"] + 0.4   # after the last word it lingers a moment
 
 
 def test_no_subtitles_when_turned_off(index, tmp_path):

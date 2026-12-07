@@ -6,6 +6,7 @@ project; the browser polls /api/projects/{name}/job for progress.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import threading
 import time
@@ -19,7 +20,7 @@ import anthropic
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .. import audio, media, perfcsv
 from .. import profile as style_profile
@@ -58,6 +59,27 @@ async def this_computer_only(request: Request, call_next):
 
 
 # --------------------------------------------------------------------------- jobs
+# The library reports its progress in English (the CLI prints it as it is); here it is shown in Hebrew.
+_PROGRESS = [(re.compile(a), b) for a, b in [
+    (r"^\[\w+\] (.+): scenes & silences$", r"\1: מזהה חילופי תמונה והפסקות"),
+    (r"^\[\w+\] transcribing .*$", "מתמלל את הדיבור…"),
+    (r"^\[\w+\] sampling frames$", "דוגם תמונות מהחומר"),
+    (r"^(?:shot|segment) (\d+)/(\d+).*$", r"קטע \1 מתוך \2"),
+    (r"^transitions$", "מחבר את המעברים"),
+    (r"^final mix:.*$", "שלב אחרון: כתוביות, עוצמה ומוזיקה"),
+    (r"^item tracking failed, following faces instead: (.*)$", r"המעקב אחרי הפריט לא הצליח, והמסגור עוקב אחרי הפנים (\1)"),
+    (r"^\w+: the marked item was not found in this shot.*$", "הפריט המסומן לא נמצא בקטע הזה, והמסגור עוקב אחרי הפנים"),
+    (r"^HDR footage, but .*$", "החומר צולם ב-HDR, אבל ב-ffmpeg הזה חסר הרכיב zscale, והצבעים עלולים להיראות דהויים (התקינו ffmpeg-full)"),
+]]
+
+
+def progress_text(msg: str) -> str:
+    for pat, he in _PROGRESS:
+        if pat.match(msg):
+            return pat.sub(he, msg)
+    return msg
+
+
 class Job:
     def __init__(self, project: str, kind: str):
         self.id = uuid.uuid4().hex[:8]
@@ -70,7 +92,7 @@ class Job:
         self.finished: Optional[float] = None
 
     def log(self, msg: str) -> None:
-        self.logs.append(msg)
+        self.logs.append(progress_text(msg))
 
     def as_dict(self) -> dict:
         return {
@@ -88,11 +110,11 @@ def friendly_error(e: Exception) -> str:
     if isinstance(e, anthropic.AuthenticationError):
         return "אין חיבור ל-Claude. הריצו `ant auth login` או הגדירו ANTHROPIC_API_KEY, ואז הפעילו מחדש את השרת."
     if isinstance(e, anthropic.RateLimitError):
-        return "Claude עמוס כרגע (rate limit). נסו שוב בעוד דקה."
+        return "Claude עמוס כרגע. נסו שוב בעוד דקה."
     if isinstance(e, anthropic.APIStatusError):
         return f"שגיאה מ-Claude ({e.status_code}): {e.message}"
     if isinstance(e, anthropic.APIConnectionError):
-        return "אין חיבור לאינטרנט / ל-Claude."
+        return "אין חיבור לאינטרנט, או שאין גישה ל-Claude."
     if isinstance(e, media.FFmpegError):
         return f"שגיאת ffmpeg: {e}"
     return str(e) or e.__class__.__name__
@@ -106,7 +128,7 @@ def start_job(project: str, kind: str, fn: Callable[[Job], None],
     with _jobs_lock:
         cur = JOBS.get(project)
         if cur and cur.status == "running":
-            raise HTTPException(409, f"כבר רץ תהליך בפרויקט הזה ({cur.kind}).")
+            raise HTTPException(409, "יש כבר פעולה שרצה בפרויקט הזה. נסו שוב כשהיא תסתיים.")
         if prepare:
             prepare()
         job = Job(project, kind)
@@ -223,12 +245,12 @@ def create_project(
     files: List[UploadFile] = File(...),
 ):
     if not valid_name(name):
-        raise HTTPException(400, "בשם הפרויקט מותר להשתמש רק באותיות, ספרות, '-' ו-'_'")
+        raise HTTPException(400, "שם הפרויקט: אותיות באנגלית, ספרות, מקף או קו תחתון")
     p = Project(name)
     if p.exists:
         raise HTTPException(409, "כבר יש פרויקט בשם הזה")
     if not brief.strip():
-        raise HTTPException(400, "חסר תיאור הרעיון")
+        raise HTTPException(400, "חסר תיאור של הרעיון")
     for up in files:
         if Path(up.filename or "").suffix.lower() not in VIDEO_EXT:
             raise HTTPException(400, f"קובץ לא נתמך: {up.filename}")
@@ -256,6 +278,7 @@ def project_detail(name: str):
         "target_len": m.get("target_len"),
         "music": Path(m["music"]).name if m.get("music") else None,
         "use_music": m.get("use_music", True),
+        "music_volume": p.music_volume(),
         "review": m.get("review", True),
         "font": style["font"],
         "style": style,
@@ -278,6 +301,7 @@ class SettingsIn(BaseModel):
     target_len: Optional[float] = None
     font: Optional[str] = None
     use_music: Optional[bool] = None
+    music_volume: Optional[float] = Field(default=None, ge=0, le=1)
     review: Optional[bool] = None
     style: Optional[dict] = None
 
@@ -294,6 +318,8 @@ def update_settings(name: str, body: SettingsIn):
             m["target_len"] = body.target_len or None
         if body.use_music is not None:
             m["use_music"] = body.use_music
+        if body.music_volume is not None:
+            m["music_volume"] = round(body.music_volume, 2)
         if body.review is not None:
             m["review"] = body.review
         if body.font and body.font.strip():
@@ -347,7 +373,7 @@ def edit_words(name: str, body: WordsIn):
     idx = p.index()
     clip = idx["clips"].get(body.clip_id)
     if clip is None:
-        raise HTTPException(404, "קליפ לא נמצא")
+        raise HTTPException(404, "הקובץ לא נמצא")
     changed = 0
     for e in body.edits:
         new = " ".join(e.word.split())[:60]
@@ -391,8 +417,8 @@ def restore(name: str, vid: str):
     try:
         plan = p.restore(vid)
     except FileNotFoundError:
-        raise HTTPException(404, "גרסה לא נמצאה")
-    vid2 = p.store_plan(plan, f"שחזור {vid}")
+        raise HTTPException(404, "הגרסה לא נמצאה")
+    vid2 = p.store_plan(plan, f"שחזור של {vid}")
     return {"version": vid2}
 
 
@@ -450,7 +476,7 @@ class TargetIn(BaseModel):
 def _clip_meta(p: Project, cid: str) -> dict:
     c = p.meta()["clips"].get(cid)
     if not c or not Path(c["path"]).is_file():
-        raise HTTPException(404, "קליפ לא נמצא")
+        raise HTTPException(404, "הקובץ לא נמצא")
     return c
 
 
@@ -483,7 +509,7 @@ def item_track(name: str, cid: str, start: float, end: float):
     c = _clip_meta(p, cid)
     targets = p.meta().get("targets") or {}
     if cid not in targets:
-        raise HTTPException(404, "לא סומן פריט בקליפ הזה")
+        raise HTTPException(404, "לא סומן פריט בקובץ הזה")
     start, end = max(0.0, start), min(c["duration"], max(end, start + 0.2))
     try:
         samples = Tracks(p.dir / "work", targets).samples(cid, Path(c["path"]), start, end)
@@ -513,7 +539,7 @@ def run_analyze(name: str):
     def work(job: Job):
         job.log("מנתח את החומר (בפעם הראשונה יורד מודל התמלול, זה לוקח כמה דקות)")
         analyze_project(p.dir, m["clips"], m.get("language", "he"), model, log=job.log)
-        job.log("החומר נותח")
+        job.log("הניתוח הסתיים")
 
     return start_job(name, "analyze", work).as_dict()
 
@@ -528,7 +554,7 @@ def _render(p: Project, job: Job, plan: EditPlan, preview: bool) -> None:
     key = p.render_key(pl)
     music = _music_file(m) if m.get("use_music", True) else None
     render(pl, idx, p.dir, p.output(preview), music=music, font=m.get("font") or "Arial",
-           log=job.log, preview=preview, style=p.style(), targets=m.get("targets"))
+           log=job.log, preview=preview, style=p.style(), targets=m.get("targets"), music_volume=p.music_volume())
     p.mark_rendered("preview" if preview else "final", key)
 
 
@@ -540,7 +566,7 @@ def _review(p: Project, job: Job, auto: bool) -> None:
     m = p.meta()
     plan = p.plan()
     if not p.output(True).exists() or (m.get("renders") or {}).get("preview") != p.render_key(plan):
-        job.log("מרנדר תצוגה מקדימה לביקורת…")
+        job.log("מכין תצוגה מקדימה לבדיקה…")
         _render(p, job, plan, True)
     job.log("Claude צופה בתצוגה המקדימה ובודק את העריכה…")
     sheets = preview_sheets(p.output(True), plan, p.dir / "work" / "review")
@@ -548,11 +574,11 @@ def _review(p: Project, job: Job, auto: bool) -> None:
                       style_profile.prompt_text(), progress=_claude_progress(job))
     if not rev.changed:
         p.add_chat("assistant", rev.reply, changed=False, review=True)
-        job.log("הביקורת לא מצאה מה לתקן")
+        job.log("הבדיקה לא מצאה מה לתקן")
         return
-    vid = p.store_plan(rev.plan, LABEL_REVIEW if auto else "ביקורת של Claude")
+    vid = p.store_plan(rev.plan, LABEL_REVIEW if auto else "בדיקה של Claude")
     p.add_chat("assistant", rev.reply, version=vid, changed=True, review=True)
-    job.log(f"תיקונים אחרי ביקורת ({vid}), מרנדר שוב…")
+    job.log(f"Claude תיקן ({vid}). מכין שוב תצוגה מקדימה…")
     _render(p, job, rev.plan, True)
 
 
@@ -576,13 +602,13 @@ def run_plan(name: str):
         vid = p.store_plan(rev.plan, LABEL_FIRST)
         p.save_hooks(None)  # opening options belonged to the previous edit
         p.add_chat("assistant", rev.reply, version=vid)
-        job.log(f"התוכנית מוכנה ({vid})")
+        job.log(f"העריכה מוכנה ({vid})")
         if m.get("review", True):
             try:
                 _review(p, job, auto=True)
             except Exception as e:  # the edit itself is ready; the second look is a bonus
                 traceback.print_exc()
-                job.log("הביקורת האוטומטית לא הושלמה: " + friendly_error(e))
+                job.log("הבדיקה האוטומטית לא הושלמה: " + friendly_error(e))
 
     return start_job(name, "plan", work).as_dict()
 
@@ -598,10 +624,10 @@ def run_revise(name: str, body: ReviseIn):
     p = get_project(name)
     current = p.plan()
     if current is None:
-        raise HTTPException(400, "אין עדיין תוכנית עריכה")
+        raise HTTPException(400, "עוד אין עריכה")
     instruction = body.instruction.strip()
     if not instruction:
-        raise HTTPException(400, "ההוראה ריקה")
+        raise HTTPException(400, "ההודעה ריקה")
     m = p.meta()
     history = p.chat()
 
@@ -625,13 +651,13 @@ def run_revise(name: str, body: ReviseIn):
 def run_review(name: str):
     p = get_project(name)
     if p.plan() is None:
-        raise HTTPException(400, "אין עדיין תוכנית עריכה")
+        raise HTTPException(400, "עוד אין עריכה")
 
     def work(job: Job):
         try:
             _review(p, job, auto=False)
         except Exception as e:
-            p.add_chat("assistant", "הביקורת לא הושלמה: " + friendly_error(e), error=True)
+            p.add_chat("assistant", "הבדיקה לא הושלמה: " + friendly_error(e), error=True)
             raise
 
     return start_job(name, "review", work).as_dict()
@@ -644,7 +670,7 @@ def run_hooks(name: str):
     p = get_project(name)
     plan = p.plan()
     if plan is None:
-        raise HTTPException(400, "אין עדיין תוכנית עריכה")
+        raise HTTPException(400, "עוד אין עריכה")
     m = p.meta()
 
     def work(job: Job):
@@ -697,13 +723,13 @@ def run_render(name: str, body: RenderIn):
     p = get_project(name)
     plan = p.plan()
     if plan is None:
-        raise HTTPException(400, "אין עדיין תוכנית עריכה")
+        raise HTTPException(400, "עוד אין עריכה")
     if body.use_music is not None:
         with p.edit_meta() as m:
             m["use_music"] = body.use_music
 
     def work(job: Job):
-        job.log("מרנדר תצוגה מקדימה…" if body.preview else "מרנדר גרסה סופית…")
+        job.log("מכין תצוגה מקדימה…" if body.preview else "מייצא את הסרטון…")
         _render(p, job, plan, body.preview)
         job.log("הסרטון מוכן")
 
@@ -724,15 +750,15 @@ def run_export(name: str):
     p = get_project(name)
     plan = p.plan()
     if plan is None:
-        raise HTTPException(400, "אין עדיין תוכנית עריכה")
+        raise HTTPException(400, "עוד אין עריכה")
 
     def work(job: Job):
         idx = p.index()
         pl = sanitize(plan.model_copy(deep=True), idx, snap=False)
-        job.log("מכין חבילת ייצוא: ציר זמן, שוטים וכתוביות…")
+        job.log("מכין חבילת עריכה: ציר זמן, קטעים וכתוביות…")
         export_bundle(pl, idx, p.dir, _export_zip(p), p.name, job.log, p.style(), p.meta().get("targets"))
         p.mark_rendered("export", p.render_key(pl))
-        job.log("חבילת הייצוא מוכנה")
+        job.log("חבילת העריכה מוכנה")
 
     return start_job(name, "export", work).as_dict()
 
@@ -824,16 +850,16 @@ def put_brand(body: BrandIn):
 def run_learn(name: str):
     p = get_project(name)
     if p.plan() is None:
-        raise HTTPException(400, "אין עדיין עריכה ללמוד ממנה")
+        raise HTTPException(400, "עוד אין עריכה ללמוד ממנה")
 
     def work(job: Job):
         if style_profile.up_to_date(p):
-            job.log("כבר למדתי מהעריכה הזו ומהמספרים האלה, אין מה לעדכן")
+            job.log("כבר למדתי מהעריכה הזאת ומהמספרים האלה, אין מה לעדכן")
             return
         job.log("לומד מהפרויקט ומהביצועים…")
         with _learn_lock:
             style_profile.learn(p, Project.all())
-        job.log("פרופיל הסגנון עודכן")
+        job.log("״הסגנון שלי״ התעדכן")
 
     return start_job(name, "learn", work).as_dict()
 

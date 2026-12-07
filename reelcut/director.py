@@ -37,7 +37,8 @@ Editing principles:
   the brief. Do not duplicate what the subtitles already say.
 - Set `captions` true when speech carries the story.
 - Write `ig_caption` and `hashtags` in the brief's language, natural, not spammy (5-10 hashtags).
-- Be honest in `notes` about weak spots or shots that are missing to tell the story well.
+- `notes` stays empty unless the creator has to act on something: a shot that is missing to tell the story,
+  footage too weak to use. Then one short sentence.
 
 Editing tools (use with taste; restraint looks professional):
 - `transition` joins a shot to the next one. Hard cuts ("cut") should be the large majority. Use a
@@ -52,10 +53,15 @@ Editing tools (use with taste; restraint looks professional):
 - `fade_in` / `fade_out`: gentle start/end; use fade_out for calm endings.
 
 Talking with the creator:
-- `reply` is shown in a chat. Write it in the creator's language, short and concrete: what you did,
-  which shots/times changed, and anything you could not do (e.g. the footage lacks a shot) and why.
-- When the creator only asks a question or gives feedback that needs no change, answer it, set
-  `changed` to false and return the current plan unchanged.
+- Everything you write for the creator (`reply`, `concept`, `notes`, each shot's `reason`, hook titles) appears
+  inside a compact editor, next to the timeline, where long text gets in the way. The creator sees the edit
+  itself, so never walk through it shot by shot. Write in the creator's language, plainly, without headings,
+  lists or timestamps.
+- `reply`: one or two short sentences, about 30 words at most: the gist of what you did. Say what you could
+  not do (e.g. the footage lacks a shot) only when there is something to say.
+- `concept`: one sentence. `reason`: a few words per shot.
+- When the creator only asks a question or gives feedback that needs no change, answer it in up to three
+  short sentences, set `changed` to false and return the current plan unchanged.
 """
 
 
@@ -138,8 +144,8 @@ def make_plan(index: dict, brief: str, target_len: Optional[float] = None, profi
     content = _footage_blocks(index) + [
         {"type": "text", "text": _brief_text(brief, target_len)},
         {"type": "text", "text": (
-            "Write the edit plan. In `reply`, briefly tell the creator what story you built, "
-            "and mention anything important (weak or missing footage).")},
+            "Write the edit plan. In `reply`, tell the creator in one or two short sentences what story you built; "
+            "mention weak or missing footage only if they need to do something about it.")},
     ]
     rev = _call(content, profile_text, progress=progress)
     rev.changed = True
@@ -190,8 +196,8 @@ Check the edit like a senior editor before it goes to the creator:
 - Rhythm and story: does the first second hook, does anything drag, does the ending land?
 
 Fix only real problems; do not redo an edit that works. If you change something, return the full revised plan with
-`changed` true and say in `reply` what you fixed and why, briefly. If the edit is good as it is, set `changed` false,
-return the plan unchanged, and say so in one sentence (you may add one optional suggestion)."""
+`changed` true and say in `reply`, in one or two short sentences, what you fixed. If the edit is good as it is,
+set `changed` false, return the plan unchanged, and say so in one short sentence."""
 
 
 def review_plan(index: dict, brief: str, plan: EditPlan, sheets: List[str], target_len: Optional[float] = None,
@@ -218,7 +224,7 @@ current opening (the leading 'hook' shots) and nothing else; the rest of the edi
   speech is kept, plus an optional short hook text (`overlay`, start 0, end within the opening).
 - Make them different in kind, e.g. the strongest spoken line, the most striking visual, a teaser of the payoff,
   a question on screen. An opening may reuse a moment that also appears later in the reel (a teaser).
-- `title` and `why` in the creator's language, short."""
+- `title` (2-4 words) and `why` (at most 10 words) in the creator's language."""
 
 
 def hook_options(index: dict, brief: str, plan: EditPlan, target_len: Optional[float] = None,
