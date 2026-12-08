@@ -66,6 +66,15 @@ def answer(system: str, texts: list, schema: str = "") -> dict:
         p["segments"][k].update(reframe="fit", zoom="punch", zoom_amount=1.5)
         told = '"fit"' in system and '"fit"' in schema
         return {"reply": "הקטע מוצג עכשיו במלואו, עם רקע מטושטש." if told else "לא סופר לי על fit.", "changed": True, "plan": p}
+    if "מעל הדיבור" in msg:
+        # B-roll over speech: a new layer, placed by the footage it goes over (0.5s into the last piece of c1); the
+        # layers already there come back as they were. Said only when Claude was told about layers.
+        p = copy.deepcopy(current)
+        last = [s for s in p["segments"] if s["clip_id"] == "c1"][-1]
+        p.setdefault("layers", []).append({"kind": "clip", "clip_id": "c2", "start": 3.0, "end": 4.2, "at": 0,
+                                           "over_clip": "c1", "over_time": round(last["start"] + 0.5, 2)})
+        told = "`layers`" in system and "over_clip" in schema
+        return {"reply": "הוספתי שכבת בי-רול מעל הדיבור." if told else "לא סופר לי על שכבות.", "changed": True, "plan": p}
     if "?" in msg.split("\n\n", 1)[1].split("\n")[0]:
         # longer than Claude is asked to write: the chat has to fold it
         return {"reply": "אפשר לחזק את הפתיחה: לקצר את השנייה הראשונה ולהוסיף קירוב. " + "עוד פרט שאפשר לשקול בהמשך העריכה. " * 8 +

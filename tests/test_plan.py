@@ -110,6 +110,65 @@ def test_a_wide_shot_shown_whole_has_no_zoom_and_claude_knows_it(index):
     assert "fit" in field["enum"] and "No zoom" in field["description"]
 
 
+def layer(**kw) -> dict:
+    return {"kind": "clip", "clip_id": "c2", "start": 1.0, "end": 3.0, "at": 0.0, **kw}
+
+
+def test_layers_are_put_on_their_footage_and_kept_inside_the_reel(index):
+    """What is shown over the picture. Claude says which footage a new layer goes over; the clean-up
+    turns that into a moment of the reel, and drops or trims what cannot be shown."""
+    p = sanitize(make_plan(layers=[
+        layer(over_clip="c1", over_time=5.0),                  # over the third shot, 0.3s into it
+        layer(clip_id="nope"),                                 # footage that does not exist
+        layer(at=4.5, speed=9, size=7, corner=3, fade=-1, volume=9, reframe="track", start=0.5, end=99),
+        layer(at=99),                                          # after the end of the reel
+        {"kind": "image", "image": "../logo.png", "start": 5, "end": 9, "at": 1.0, "keep_audio": True, "look": "bw"},
+        {"kind": "image", "image": "other.png", "at": 0, "end": 3},   # an image that was never uploaded
+    ]), index, images=["logo.png"])
+    total = p.duration()
+    assert total == pytest.approx(4.95) and len(p.layers) == 3
+    a, b, c = p.layers
+    assert a.at == pytest.approx(3.25 + 0.3) and a.over_clip is None and a.over_time is None
+    assert a.at + a.out_duration() == pytest.approx(total)     # it ran past the end: it ends with the reel
+    assert (b.speed, b.size, b.corner, b.fade, b.volume, b.reframe) == (2.0, 1.0, 0.5, 0.0, 2.0, "auto")
+    assert b.end == pytest.approx(0.5 + (total - 4.5) * 2)      # the footage is 6s long, and the reel ends first
+    assert (c.image, c.start, c.keep_audio, c.look, c.clip_id) == ("logo.png", 0.0, False, "none", "")
+    assert c.at == 1.0 and c.at + c.out_duration() == pytest.approx(total)
+    # a hand-made plan goes through the same clean-up
+    hand = sanitize(make_plan(layers=[layer(at=1.0, reframe="fit", zoom="punch")]), index, snap=False)
+    assert (hand.layers[0].reframe, hand.layers[0].zoom, hand.layers[0].at) == ("fit", "none", 1.0)
+    assert len(sanitize(make_plan(layers=[layer(at=k * 0.1) for k in range(60)]), index).layers) == 40
+
+
+def test_a_revision_leaves_layers_on_the_picture_they_were_put_over(index):
+    old = sanitize(make_plan(layers=[layer(at=3.55, end=2.0), layer(at=0.6, end=1.6),
+                                     {"kind": "image", "image": "logo.png", "at": 0, "end": 600}]), index, images=["logo.png"])
+    assert old.layers[2].out_duration() == pytest.approx(old.duration())
+    same = [x.model_dump() for x in old.layers]
+    # Claude trims half a second off the opening, makes the ending longer, and returns the layers as they were
+    new = sanitize(make_plan([seg("c1", 0.97, 2.05, role="hook"), seg("c2", 1.0, 3.0, role="broll", keep_audio=False, transition="fade"),
+                              seg("c1", 4.7, 7.4, role="payoff")], layers=same), index, keep=old, images=["logo.png"])
+    cut = new.segments[0].start - 0.4
+    assert cut > 0.4 and new.duration() > old.duration()
+    assert new.layers[0].at == pytest.approx(3.55 - cut, abs=0.002)     # still 0.3s into the third shot
+    assert new.layers[1].at == pytest.approx(0.6 - cut, abs=0.002)      # still on the same words of the opening
+    logo = new.layers[2]
+    assert logo.at == 0 and logo.out_duration() == pytest.approx(new.duration())   # a logo over the whole reel stays over all of it
+    # a layer Claude moved on purpose is put where it said
+    moved = sanitize(make_plan(layers=[{**same[0], "at": 1.0}]), index, keep=old)
+    assert moved.layers[0].at == 1.0
+
+
+def test_claude_is_told_about_layers():
+    from reelcut.director import REVIEW_BRIEF, SYSTEM
+    from reelcut.plan import EditPlan
+
+    assert "`layers`" in SYSTEM and "over_clip" in SYSTEM and "B-roll" in SYSTEM and "Layers" in REVIEW_BRIEF
+    schema = EditPlan.model_json_schema()
+    assert "layers" in schema["properties"] and schema["properties"]["layers"]["description"]
+    assert all(f.get("description") for f in schema["$defs"]["Layer"]["properties"].values())
+
+
 def test_sanitize_moves_cuts_out_of_words(index):
     p = sanitize(make_plan([seg(start=0.7, end=1.3)], []), index)  # both cuts are inside a word
     assert p.segments[0].start == pytest.approx(0.45)   # before "שלום" (0.5)
@@ -161,3 +220,13 @@ def test_apply_hook_swaps_the_opening_and_keeps_the_rest_in_sync(plan, index):
     assert texts["ראיתם את זה?"].end <= 1.0 + 1e-6            # stays on the opening
     assert texts["עקבו"].start == pytest.approx(4.0 + shift)  # later texts moved with their shots
     assert plan.segments[0].clip_id == "c1"                   # the original plan is untouched
+
+
+def test_a_new_opening_takes_the_layers_of_the_old_one_with_it(index):
+    plan = sanitize(make_plan(layers=[layer(at=0.3, end=2.0), layer(at=3.5, end=2.0),
+                                      {"kind": "image", "image": "logo.png", "at": 0, "end": 600}]), index, snap=False)
+    option = HookOption.model_validate({"title": "שאלה", "why": "סקרנות", "segments": [seg("c2", 0.0, 1.0, role="hook", keep_audio=False)], "overlay": None})
+    new = apply_hook(plan, option, index)
+    shift = 1.0 - 1.65
+    assert [(x.kind, round(x.at, 2)) for x in new.layers] == [("clip", round(3.5 + shift, 2)), ("image", 0.0)]
+    assert new.layers[1].out_duration() == pytest.approx(new.duration())

@@ -14,7 +14,7 @@ import traceback
 import uuid
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import anthropic
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -26,12 +26,13 @@ from .. import audio, media, perfcsv, proxy
 from .. import profile as style_profile
 from ..captions import clean_style
 from ..plan import EditPlan, HookOption, Segment
-from ..project import LABEL_FIRST, LABEL_REVIEW, Project, valid_name
+from ..project import LABEL_FIRST, LABEL_REVIEW, Project, home, valid_name
 from ..track import Tracks, clean_target
 
 STATIC = Path(__file__).parent / "static"
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mts"}
 AUDIO_EXT = {".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac"}
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp"}
 CLAUDE_EDITS = ("plan", "revise", "review")  # jobs that replace the plan when they finish
 
 app = FastAPI(title="reelcut")
@@ -293,7 +294,13 @@ def project_detail(name: str):
         "hooks": p.hooks(),
         "targets": m.get("targets") or {},
         "performance": m.get("performance") or {},
+        "images": _images(p),
     }
+
+
+def _images(p: Project) -> dict:
+    """The project's uploaded images, as the editor needs them: {name: {w, h, url}}."""
+    return {n: {**v, "url": f"/files/{p.name}/images/{quote(n)}"} for n, v in p.images().items()}
 
 
 class SettingsIn(BaseModel):
@@ -403,7 +410,7 @@ def save_plan(name: str, plan: EditPlan, snapshot: bool = False):
     if not p.analyzed:
         raise HTTPException(400, "החומר עוד לא נותח")
     _no_claude_edit_running(name)  # its result would silently replace this save
-    plan = sanitize(plan, p.index(), snap=False)
+    plan = sanitize(plan, p.index(), snap=False, images=list(p.images()))
     vid = p.store_plan(plan, "עריכה ידנית") if snapshot else None
     if not snapshot:
         p.save_current(plan)
@@ -432,6 +439,72 @@ def upload_music(name: str, file: UploadFile = File(...)):
         m["music"] = str(f.resolve())
         m["use_music"] = True
     return {"music": f.name, "render_key": p.render_key()}
+
+
+# ---- images shown over the picture (a logo, a sticker). The brand kit keeps the ones to use again.
+def _brand_dir() -> Path:
+    return home() / ".brand"
+
+
+def _brand_images() -> list:
+    d = _brand_dir()
+    files = sorted((f for f in d.iterdir() if f.suffix.lower() in IMAGE_EXT), key=lambda f: f.stat().st_mtime) if d.is_dir() else []
+    return [{"name": f.name, "url": f"/brand/{quote(f.name)}?v={int(f.stat().st_mtime)}"} for f in files]
+
+
+@app.get("/api/brand/images")
+def brand_images():
+    return {"images": _brand_images()}
+
+
+@app.get("/brand/{file}")
+def brand_image(file: str):
+    f = _brand_dir() / Path(file).name
+    if f.suffix.lower() not in IMAGE_EXT or not f.is_file():
+        raise HTTPException(404)
+    return FileResponse(f)
+
+
+def _take_image(p: Project, f: Path) -> str:
+    from ..render import image_size
+
+    size = image_size(f)
+    if size is None:
+        f.unlink(missing_ok=True)
+        raise HTTPException(400, "לא הצלחתי לקרוא את התמונה")
+    p.add_image(f, size)
+    return f.name
+
+
+@app.post("/api/projects/{name}/images")
+def upload_image(name: str, file: UploadFile = File(...), keep: bool = Form(False)):
+    """An image for this project; keep=True also puts it in the brand kit, for the next projects."""
+    p = get_project(name)
+    if Path(file.filename or "").suffix.lower() not in IMAGE_EXT:
+        raise HTTPException(400, "קובץ תמונה לא נתמך (PNG, JPG או WebP)")
+    saved = _take_image(p, _save_upload(file, p.dir / "images"))
+    if keep:
+        _brand_dir().mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(p.dir / "images" / saved, _brand_dir() / saved)
+    return {"name": saved, "images": _images(p), "brand": _brand_images()}
+
+
+class BrandImageIn(BaseModel):
+    file: str
+
+
+@app.post("/api/projects/{name}/images/brand")
+def use_brand_image(name: str, body: BrandImageIn):
+    """Bring an image of the brand kit into this project (a copy: the project stays whole on its own)."""
+    p = get_project(name)
+    src = _brand_dir() / Path(body.file).name
+    if src.suffix.lower() not in IMAGE_EXT or not src.is_file():
+        raise HTTPException(404, "התמונה לא נמצאה בערכת המותג")
+    dst = p.dir / "images" / src.name
+    if not (dst.is_file() and dst.stat().st_size == src.stat().st_size):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+    return {"name": _take_image(p, dst), "images": _images(p)}
 
 
 @app.delete("/api/projects/{name}/music")
@@ -715,7 +788,7 @@ def _review(p: Project, job: Job, auto: bool) -> None:
     job.log("Claude צופה בתצוגה המקדימה ובודק את העריכה…")
     sheets = preview_sheets(p.output(True), plan, p.dir / "work" / "review")
     rev = review_plan(p.index(), m["brief"], plan, sheets, m.get("target_len"),
-                      style_profile.prompt_text(), progress=_claude_progress(job))
+                      style_profile.prompt_text(), progress=_claude_progress(job), images=list(p.images()))
     if not rev.changed:
         p.add_chat("assistant", rev.reply, changed=False, review=True)
         job.log("הבדיקה לא מצאה מה לתקן")
@@ -739,7 +812,7 @@ def run_plan(name: str):
         job.log("Claude צופה בחומר ומתכנן את העריכה…")
         try:
             rev = make_plan(p.index(), m["brief"], m.get("target_len"), style_profile.prompt_text(),
-                            progress=_claude_progress(job))
+                            progress=_claude_progress(job), images=list(p.images()))
         except Exception as e:
             p.add_chat("assistant", "לא הצלחתי לבנות עריכה: " + friendly_error(e), error=True)
             raise
@@ -779,7 +852,8 @@ def run_revise(name: str, body: ReviseIn):
         job.log("Claude קורא ועורך…")
         try:
             rev = revise_plan(p.index(), m["brief"], current, instruction, m.get("target_len"),
-                              chat=history, profile_text=style_profile.prompt_text(), progress=_claude_progress(job))
+                              chat=history, profile_text=style_profile.prompt_text(), progress=_claude_progress(job),
+                              images=list(p.images()))
         except Exception as e:
             p.add_chat("assistant", "נתקלתי בבעיה ולא שיניתי כלום: " + friendly_error(e), error=True)
             raise

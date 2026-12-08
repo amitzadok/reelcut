@@ -15,7 +15,7 @@ import numpy as np
 from . import media
 from .captions import build_ass
 from .track import Tracks
-from .plan import MUSIC_VOLUME, EditPlan, Segment, write_text_atomic
+from .plan import MUSIC_VOLUME, EditPlan, Layer, Segment, write_text_atomic
 
 W, H, FPS = 1080, 1920, 30
 _face = None
@@ -506,10 +506,13 @@ def frame_layout(plan: EditPlan) -> Tuple[List[int], List[int]]:
 
 def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool = False,
                    faces: Optional[FaceCache] = None, cid: str = "", log: Callable[[str], None] = lambda m: None,
-                   tracks: Optional[Tracks] = None, frames: Optional[int] = None, intermediate: bool = False) -> None:
+                   tracks: Optional[Tracks] = None, frames: Optional[int] = None, intermediate: bool = False,
+                   size: Optional[Tuple[int, int]] = None, whole: bool = False) -> None:
     """Render one shot as a vertical clip of exactly `frames` frames, with sound of exactly the same
     length (to the sample). `intermediate`: uncompressed sound, for files that are joined later
-    (AAC adds a few milliseconds at the start of every file, which would add up at every cut)."""
+    (AAC adds a few milliseconds at the start of every file, which would add up at every cut).
+    `size`: the picture's size when it is not the frame's (a layer's window); `whole`: the whole
+    picture is scaled to that size, nothing is cropped (a layer that shows its picture in its own shape)."""
     src = Path(clip["path"])
     cid = cid or seg.clip_id
     track, item = subject_path(seg, clip, tmp, faces, tracks, cid, preview, log)
@@ -517,14 +520,16 @@ def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool
     if frames is None:
         frames = max(1, round((seg.end - seg.start) / speed * FPS))
     dur = frames / FPS
-    w, h = (W // 2, H // 2) if preview else (W, H)
+    w, h = size or ((W // 2, H // 2) if preview else (W, H))
     hdr = clip_is_hdr(clip)
     if hdr and not media.has_filter("zscale"):
         log("HDR footage, but this ffmpeg has no zscale filter: colours may look flat (install ffmpeg-full)")
         hdr = False
     dw, dh = clip["display_w"], clip["display_h"]
     flags, tone = "bilinear" if preview else "lanczos", f",{TONEMAP}" if hdr else ""
-    if shows_whole(dw, dh, seg):  # no zoom on a picture shown whole (see director.sanitize)
+    if whole:
+        head = f"scale={w}:{h}:flags={flags},setsar=1{tone},setpts=PTS/{speed:.4f},fps={FPS}:start_time=0,tpad=stop_mode=clone:stop_duration=2"
+    elif shows_whole(dw, dh, seg):  # no zoom on a picture shown whole (see director.sanitize)
         head = _fit_head(dw, dh, seg, w, h, flags, tone) + f",setpts=PTS/{speed:.4f},fps={FPS}:start_time=0,tpad=stop_mode=clone:stop_duration=2"
     elif seg.zoom == "none":
         head = (_crop_filter(dw, dh, seg, track) + f"scale={w}:{h}:flags={flags},setsar=1{tone}"
@@ -590,6 +595,132 @@ def _join(plan: EditPlan, parts: list, tds: List[int], tmp: Path, preview: bool)
     return body
 
 
+# ---------------------------------------------------------------------------- layers over the picture
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def read_image(path: Path) -> Optional[np.ndarray]:
+    """An uploaded image as BGRA, 8 bits; None when it cannot be read. A photo is turned the way its
+    camera says (EXIF), as a browser shows it."""
+    flat = path.suffix.lower() in (".jpg", ".jpeg")
+    img = cv2.imread(str(path), cv2.IMREAD_COLOR if flat else cv2.IMREAD_UNCHANGED)
+    if img is None:
+        return None
+    if img.dtype != np.uint8:
+        img = (img / 257).astype(np.uint8) if img.dtype == np.uint16 else img.astype(np.uint8)
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGRA)
+    elif img.shape[2] == 3:
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
+    return img
+
+
+def image_size(path: Path) -> Optional[Tuple[int, int]]:
+    img = read_image(path)
+    return None if img is None else (img.shape[1], img.shape[0])
+
+
+def corner_mask(w: int, h: int, corner: float) -> np.ndarray:
+    """How solid every pixel of a w x h window with rounded corners is, 0-255. `corner`: the radius as
+    a part of the window's width. live.js draws the same shape (the shader's `round`)."""
+    r = min(corner * w, w / 2, h / 2)
+    k = 4  # drawn four times as large and reduced: soft edges
+    big = np.zeros((h * k, w * k), np.uint8)
+    R = int(round(r * k))
+    cv2.rectangle(big, (R, 0), (w * k - 1 - R, h * k - 1), 255, -1)
+    cv2.rectangle(big, (0, R), (w * k - 1, h * k - 1 - R), 255, -1)
+    for cx in (R, w * k - 1 - R):
+        for cy in (R, h * k - 1 - R):
+            cv2.circle(big, (cx, cy), R, 255, -1)
+    return cv2.resize(big, (w, h), interpolation=cv2.INTER_AREA)
+
+
+def layer_frames(layer: Layer, total_frames: int) -> Tuple[int, int]:
+    """(first frame, number of frames) of a layer in a reel of `total_frames`; no frames when it
+    starts after the end. timing.js (layerFrames) counts the same."""
+    f0 = max(0, int(math.floor(layer.at * FPS + 0.5)))
+    n = max(1, int(math.floor(layer.out_duration() * FPS + 0.5)))
+    return f0, max(0, min(n, total_frames - f0))
+
+
+def _render_layers(plan: EditPlan, index: dict, proj: Path, tmp: Path, preview: bool, faces: FaceCache, tracks: Tracks,
+                   total_frames: int, log: Callable[[str], None]) -> List[dict]:
+    """Make every layer ready for the final pass: its picture at the size of its window (footage: a
+    file with picture and sound; an image: a PNG), and a mask when its corners are round.
+    Returns [{layer, file, mask, left, top, w, h, f0, frames, sound}] in the plan's order."""
+    fw, fh = (W // 2, H // 2) if preview else (W, H)
+    out = []
+    for k, layer in enumerate(plan.layers, 1):
+        f0, frames = layer_frames(layer, total_frames)
+        if frames < 1:
+            continue
+        item = {"layer": layer, "f0": f0, "frames": frames, "mask": None, "sound": False}
+        if layer.kind == "image":
+            src = proj / "images" / Path(layer.image).name
+            img = read_image(src) if src.is_file() else None
+            if img is None:
+                log(f"layer {k}: the image {layer.image!r} is missing, left out")
+                continue
+            left, top, w, h = layer.box(img.shape[1], img.shape[0], fw, fh)
+            small = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA if w < img.shape[1] else cv2.INTER_CUBIC)
+            if layer.corner > 0:
+                small[:, :, 3] = (small[:, :, 3].astype(np.uint16) * corner_mask(w, h, layer.corner) // 255).astype(np.uint8)
+            f = tmp / f"lay_{k:03d}.png"
+            cv2.imwrite(str(f), small)
+        else:
+            clip = index["clips"].get(layer.clip_id)
+            if clip is None:
+                continue
+            log(f"layer {k}/{len(plan.layers)}: {layer.clip_id} {layer.start:.2f}-{layer.end:.2f}")
+            left, top, w, h = layer.box(clip["display_w"], clip["display_h"], fw, fh)
+            f = tmp / f"lay_{k:03d}.mov"
+            render_segment(layer.as_segment(), clip, f, tmp, preview, faces, layer.clip_id, log, tracks,
+                           frames=frames, intermediate=True, size=(w, h), whole=layer.whole())
+            item["sound"] = bool(layer.keep_audio and clip["has_audio"] and layer.volume > 0)
+            if layer.corner > 0:
+                item["mask"] = tmp / f"lay_{k:03d}_mask.png"
+                cv2.imwrite(str(item["mask"]), corner_mask(w, h, layer.corner))
+        out.append({**item, "file": f, "left": left, "top": top, "w": w, "h": h})
+    return out
+
+
+def _layer_graph(layers: List[dict], first_input: int, matrix: str = "bt709") -> Tuple[List[str], str, str, List[str]]:
+    """The final pass with layers. Returns (inputs, picture graph, sound graph, sound labels):
+    the picture graph takes [0:v] and leaves [pic]; every layer with sound leaves one label.
+    `matrix`: the colour matrix of the footage under the layers."""
+    inputs, vf, af, heard = [], [], [], []
+    cur, n = "0:v", first_input
+    for k, it in enumerate(layers):
+        layer, dur, t0 = it["layer"], it["frames"] / FPS, it["f0"] / FPS
+        still = it["file"].suffix == ".png"
+        inputs += (["-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.5f}"] if still else []) + ["-i", str(it["file"])]
+        vi = n
+        n += 1
+        # an image is RGB: it is turned into video with the colour matrix of the footage, or its colours would shift
+        chain = f"[{vi}:v]" + (f"scale=out_color_matrix={matrix}:out_range=tv," if still else "") + "format=yuva420p"
+        if it["mask"] is not None:
+            inputs += ["-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.5f}", "-i", str(it["mask"])]
+            vf.append(f"{chain}[ly{k}c];[{n}:v]format=gray[ly{k}m]")
+            chain = f"[ly{k}c][ly{k}m]alphamerge"
+            n += 1
+        fade = min(layer.fade, dur / 2)
+        if fade > 1e-3:
+            chain += f",fade=t=in:st=0:d={fade:.3f}:alpha=1,fade=t=out:st={dur - fade:.3f}:d={fade:.3f}:alpha=1"
+        vf.append(f"{chain},setpts=PTS-STARTPTS+{t0:.5f}/TB[ly{k}]")
+        half = 0.5 / FPS
+        vf.append(f"[{cur}][ly{k}]overlay={it['left']}:{it['top']}:eof_action=pass:format=yuv420:"
+                  f"enable='between(t,{t0 - half:.5f},{t0 + dur - half:.5f})'[ly{k}o]")
+        cur = f"ly{k}o"
+        if it["sound"]:
+            a = f"[{vi}:a]"
+            if fade > 1e-3:
+                a += f"afade=t=in:st=0:d={fade:.3f},afade=t=out:st={dur - fade:.3f}:d={fade:.3f},"
+            af.append(f"{a}adelay=delays={it['f0'] * SAMPLES_PER_FRAME}S:all=1[lya{k}]")
+            heard.append(f"lya{k}")
+    vf.append(f"[{cur}]null[pic]")
+    return inputs, ";".join(vf), ";".join(af), heard
+
+
 LOUDNESS = -14.0  # LUFS: how loud the finished reel is, the level Instagram plays at
 CEILING = -1.5    # dBFS: no peak goes above this
 
@@ -651,7 +782,7 @@ def render(
 
     faces = FaceCache(proj / "work" / "faces.json")
     tracks = Tracks(proj / "work", targets)
-    for old in list(tmp.glob("seg_*.mp4")) + list(tmp.glob("seg_*.mov")) + list(tmp.glob("body.*")):
+    for old in list(tmp.glob("seg_*.mp4")) + list(tmp.glob("seg_*.mov")) + list(tmp.glob("body.*")) + list(tmp.glob("lay_*")):
         old.unlink()
     frames, tds = frame_layout(plan)
     parts = []
@@ -661,12 +792,14 @@ def render(
         render_segment(seg, index["clips"][seg.clip_id], p, tmp, preview, faces, seg.clip_id, log, tracks,
                        frames=frames[i - 1], intermediate=True)
         parts.append(p)
+    total_frames = sum(frames) - sum(tds[: len(parts) - 1])
+    layers = _render_layers(plan, index, proj, tmp, preview, faces, tracks, total_frames, log)
     faces.save()
 
     if any(tds[: len(parts) - 1]):
         log("transitions")
     body = _join(plan, parts, tds, tmp, preview)
-    total = (sum(frames) - sum(tds[: len(parts) - 1])) / FPS
+    total = total_frames / FPS
 
     # The subtitle file is passed by a plain relative name, with ffmpeg run inside `tmp`:
     # no path quoting/escaping, which differs between ffmpeg versions and platforms.
@@ -685,17 +818,28 @@ def render(
     inputs = ["-i", str(body)]
     if music:
         inputs += ["-stream_loop", "-1", "-i", str(music)]
+    # what is over the picture: drawn under the subtitles and texts, its sound mixed with the pieces' own
+    matrix = "bt709" if any(it["file"].suffix == ".png" for it in layers) and media.probe(body).space == "bt709" else "bt601"
+    lay_in, lay_v, lay_a, heard = _layer_graph(layers, 2 if music else 1, matrix)
+    inputs += lay_in
+    spoken = "[0:a]"
+    if heard:
+        spoken = "[said]"
+        lay_a += f";[0:a]{''.join(f'[{x}]' for x in heard)}amix=inputs={len(heard) + 1}:duration=first:normalize=0[said];"
+    else:
+        lay_a = ""
+    if music:
         mix = (
-            "[0:a]asplit=2[voice][key];"
+            f"{lay_a}{spoken}asplit=2[voice][key];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,volume={music_volume:.3f},afade=t=out:st={max(0, total - 1.5):.2f}:d=1.5[m];"
             "[m][key]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400[duck];"
             f"[voice][duck]amix=inputs=2:duration=first:normalize=0{achain}"
         )
     else:
-        mix = f"[0:a]anull{achain}"
+        mix = f"{lay_a}{spoken}anull{achain}"
     gain = _loudness_gain(inputs, mix, total, tmp)
     cmd = ["ffmpeg", "-y", "-v", "error", *inputs]
-    fc = f"[0:v]{vchain}[v];{mix},volume={gain:.2f}dB,{_limiter()}[a]"
+    fc = f"{lay_v};[pic]{vchain}[v];{mix},volume={gain:.2f}dB,{_limiter()}[a]"
     cmd += [
         "-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
         "-c:v", "libx264", "-preset", "ultrafast" if preview else "medium", "-crf", "26" if preview else "18",

@@ -263,6 +263,48 @@ def test_marking_an_item(client, project):
     assert client.get(API + "/track/c1?start=0&end=1").status_code == 404   # nothing marked
 
 
+def png(w: int, h: int) -> bytes:
+    import cv2
+    import numpy as np
+
+    ok, buf = cv2.imencode(".png", np.full((h, w, 4), 200, np.uint8))
+    assert ok
+    return buf.tobytes()
+
+
+def test_images_for_layers_and_the_brand_kit(client, project, home):
+    """An uploaded image can be shown over the picture; one kept in the brand kit is offered in every project."""
+    assert client.get(API).json()["images"] == {} and client.get("/api/brand/images").json() == {"images": []}
+    r = client.post(API + "/images", files={"file": ("logo.png", png(300, 120), "image/png")}).json()
+    assert r["name"] == "logo.png" and r["images"] == {"logo.png": {"w": 300, "h": 120, "url": "/files/demo/images/logo.png"}} and r["brand"] == []
+    assert client.get("/files/demo/images/logo.png").status_code == 200
+    # what is not a picture is refused, and leaves nothing behind
+    assert client.post(API + "/images", files={"file": ("notes.png", b"hello", "image/png")}).status_code == 400
+    assert client.post(API + "/images", files={"file": ("clip.mp4", png(10, 10), "video/mp4")}).status_code == 400
+    assert list(client.get(API).json()["images"]) == ["logo.png"]
+    # kept for the next projects too
+    r = client.post(API + "/images", files={"file": ("sticker.png", png(64, 64), "image/png")}, data={"keep": "true"}).json()
+    assert [b["name"] for b in r["brand"]] == ["sticker.png"] and (home / ".brand" / "sticker.png").is_file()
+    assert client.get(r["brand"][0]["url"]).status_code == 200 and client.get("/brand/..%2Fprofile.json").status_code == 404
+    # a layer can only show an image of this project; saving the plan changes what a render would give
+    key = client.get(API).json()["render_key"]
+    pl = project.plan().model_dump()
+    pl["layers"] = [{"kind": "image", "image": "logo.png", "at": 0.5, "end": 2, "size": 0.3, "x": 0.8, "y": 0.1},
+                    {"kind": "image", "image": "nope.png", "at": 0.5, "end": 2},
+                    {"kind": "clip", "clip_id": "c2", "start": 1.0, "end": 2.5, "at": 1.0}]
+    r = client.put(API + "/plan", json=pl).json()
+    assert r["render_key"] != key
+    saved = client.get(API).json()["plan"]["layers"]
+    assert [(x["kind"], x["image"] or x["clip_id"], x["at"]) for x in saved] == [("image", "logo.png", 0.5), ("clip", "c2", 1.0)]
+    # the brand kit hides the projects folder from the list of projects, and gives its images to another project
+    assert [p["name"] for p in client.get("/api/projects").json()] == ["demo"]
+    (project.dir / "images" / "sticker.png").unlink()
+    meta = project.meta(); meta["images"].pop("sticker.png"); project.save_meta(meta)
+    r = client.post(API + "/images/brand", json={"file": "sticker.png"}).json()
+    assert r["name"] == "sticker.png" and r["images"]["sticker.png"]["w"] == 64
+    assert client.post(API + "/images/brand", json={"file": "missing.png"}).status_code == 404
+
+
 # ------------------------------------------------------------------ brand kit and profile
 def test_brand_kit_starts_new_projects(client, home, tmp_path, monkeypatch):
     r = client.put("/api/profile/brand", json={"style": {"font": "Heebo", "size": 96, "box": True}}).json()

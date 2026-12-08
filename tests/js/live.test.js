@@ -89,6 +89,30 @@ const tests = {
     assert.deepEqual(L.slots(plan([seg("c1", 0, 1), seg("c1", 3, 4), seg("c1", 6, 7), seg("c2", 0, 1), seg("c1", 0, 1)])), [0, 1, 0, 0, 0]);
     assert.deepEqual(L.slots(plan([])), []);
   },
+
+  "layers that are on screen together, or right after one another, get a video element each"() {
+    const lay = (at, start, end, clip_id) => ({ kind: "clip", clip_id: clip_id || "c2", start, end, at, speed: 1 });
+    const pl = plan([seg("c1", 0, 9)], { layers: [lay(0, 0, 2), lay(2, 3, 4), lay(1, 0, 3), lay(6, 0, 1), { kind: "image", image: "a.png", start: 0, end: 9, at: 0 }, lay(0, 0, 2, "c1")] });
+    // sorted by time: 0-2 gets the first, 1-4 the second, 2-3 a third (both are busy), 6-7 the first again
+    assert.deepEqual(L.layerSlots(pl), [0, 2, 1, 0, , 0]);
+    assert.deepEqual(L.layerSlots(plan([seg("c1", 0, 1)])), []);
+  },
+
+  "a layer is on screen for whole frames, and fades at both ends when asked to"() {
+    const lay = { kind: "clip", clip_id: "c2", start: 1, end: 3, at: 0.51, speed: 1, fade: 0.5 };
+    assert.deepEqual(L.layerSpan(lay, 10), { start: 15 / 30, end: 75 / 30 });          // 0.51s is frame 15
+    assert.deepEqual(L.layerSpan(lay, 1), { start: 0.5, end: 1 });                       // the reel ends first
+    assert.equal(L.layerSpan(lay, 0.5), null);
+    near(L.layerAlpha(lay, 0), 0); near(L.layerAlpha(lay, 0.25), 0.5); near(L.layerAlpha(lay, 1), 1); near(L.layerAlpha(lay, 1.9), 0.2); near(L.layerAlpha(lay, 2.5), 0);
+    near(L.layerAlpha(lay, 0.4, 0.5), 0.4);                                              // cut short by the end of the reel: the fades meet in the middle
+    near(L.layerAlpha({ ...lay, fade: 0 }, 0), 1); near(L.layerAlpha({ ...lay, fade: 0 }, 1.99), 1);
+    // footage in a window keeps the frame's shape; an image, and footage shown whole, keep their own
+    assert.deepEqual(L.boxOf({ kind: "clip", size: 0.5, x: 0.5, y: 0.5 }, { w: 1280, h: 720 }), { x: 270, y: 480, w: 540, h: 960 });
+    assert.deepEqual(L.boxOf({ kind: "clip", reframe: "fit", size: 1, x: 0.5, y: 0.5 }, { w: 1280, h: 720 }), { x: 0, y: 656, w: 1080, h: 608 });
+    assert.deepEqual(L.boxOf({ kind: "image", size: 0.25, x: 1, y: 0 }, { w: 300, h: 300 }), { x: 810, y: 0, w: 270, h: 270 });   // kept inside the frame
+    const s = L.layerSeg({ kind: "clip", clip_id: "c2", start: 1, end: 3, speed: 2, reframe: "fit", zoom: "punch", look: "bw" });
+    assert.deepEqual([s.clip_id, s.start, s.end, s.speed, s.reframe, s.zoom, s.look], ["c2", 1, 3, 2, "center", "none", "bw"]);
+  },
 };
 
 let failed = 0;

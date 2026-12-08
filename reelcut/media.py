@@ -73,6 +73,7 @@ class ProbeInfo:
     rotation: int
     has_audio: bool
     transfer: str = ""
+    space: str = ""     # the colour matrix the file names (bt709, smpte170m...), "" when it names none
 
     @property
     def hdr(self) -> bool:
@@ -106,7 +107,7 @@ def probe(path: Path) -> ProbeInfo:
     rotation = rotation or int(v.get("tags", {}).get("rotate", 0))
     duration = float(data["format"].get("duration") or v.get("duration") or 0)
     return ProbeInfo(duration, int(v["width"]), int(v["height"]), fps or 30.0, abs(rotation), has_audio,
-                     v.get("color_transfer") or "")
+                     v.get("color_transfer") or "", v.get("color_space") or "")
 
 
 def extract_audio(src: Path, dst: Path) -> None:

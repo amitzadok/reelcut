@@ -172,9 +172,31 @@
     const s = pl.segments[i];
     return { seg: s, clip: s.clip_id, src: s.start + (t - tl[i].start) * (s.speed || 1), i };
   }
+  // ------------------------------------------------------------------ layers over the picture
+  const LAYER_MIN = 0.2;   // a layer is on screen for at least this long (plan.LAYER_MIN)
+  // how long a layer is on screen (plan.Layer.out_duration)
+  const layerDur = (L) => Math.max(0, L.end - L.start) / (L.speed || 1);
+  // does a layer show its whole picture, in the picture's own shape? (plan.Layer.whole)
+  const layerWhole = (L) => L.kind === "image" || L.reframe === "fit";
+  /* Keep a layer inside a reel of `total` seconds: it starts in it and ends with it at the latest.
+     Returns false when nothing of it is left to show (director._place_layers). */
+  function fitLayer(L, total) {
+    L.at = r3(Math.max(0, L.at));
+    if (L.at > total - LAYER_MIN + 1e-6) return false;   // it would begin as the reel ends
+    if (L.at + layerDur(L) > total + 1e-6) L.end = r3(L.start + (total - L.at) * (L.speed || 1));
+    return layerDur(L) >= LAYER_MIN - 1e-6;
+  }
+
   function anchors(pl) {
     const tl = timeline(pl);
     return {
+      layers: (pl.layers || []).map((L) => {
+        const a = anchorAt(pl, tl, L.at);
+        if (!a) return null;
+        const len = layerDur(L), shotEnd = tl[a.i].start + tl[a.i].dur, total = totalDur(pl);
+        return Object.assign(a, { L, len, inside: Math.min(L.at + len, shotEnd) - L.at >= 0.6 * len,
+          always: L.kind === "image" && L.at <= 0.05 && L.at + len >= total - 0.05 });  // an image over the whole reel (a logo)
+      }),
       cover: anchorAt(pl, tl, pl.cover_time || 0),
       overlays: pl.overlays.map((o) => {
         const a = anchorAt(pl, tl, o.start);
@@ -198,8 +220,9 @@
     }
     return { i, t: tl[i].start + clamp((a.src - s.start) / (s.speed || 1), 0, tl[i].dur) };
   }
-  /* Put every text and the cover frame back on its picture. Returns how many texts were removed
-     (only with opts.dropOrphans: a text that lived on a deleted shot goes with it). */
+  /* Put every text, every layer and the cover frame back on its picture. Returns how many texts were
+     removed (only with opts.dropOrphans: a text that lived on a deleted shot goes with it); how many
+     layers went the same way is left in an.goneLayers. */
   function reattach(pl, an, opts) {
     const tl = timeline(pl), total = totalDur(pl), keep = [];
     let dropped = 0;
@@ -220,6 +243,18 @@
       keep.push(o);
     }
     pl.overlays = keep;
+    // what is over the picture stays on the picture it was put over; a layer whose piece was deleted goes with it
+    an.goneLayers = 0;
+    if (pl.layers && an.layers) {
+      pl.layers = pl.layers.filter((L) => {
+        const a = an.layers.find((x) => x && x.L === L), p = a ? place(pl, tl, a) : null;
+        if (a && a.always) { L.at = 0; L.start = 0; L.end = r3(total); return true; }   // it goes on lying over all of it
+        if (a && !p && opts && opts.dropOrphans && a.inside) { an.goneLayers++; return false; }
+        if (p) L.at = r3(a.inside ? Math.max(tl[p.i].start, Math.min(p.t, tl[p.i].start + tl[p.i].dur - Math.min(a.len, tl[p.i].dur))) : p.t);
+        if (!fitLayer(L, total)) { an.goneLayers++; return false; }
+        return true;
+      });
+    }
     const c = an.cover ? place(pl, tl, an.cover) : null;
     if (c) pl.cover_time = r2(c.t);
     pl.cover_time = clamp(pl.cover_time || 0, 0, Math.max(0, total - 0.1));
@@ -369,6 +404,6 @@
   }
 
   return { r2, clamp, outDur, transAt, timeline, totalDur, levelAt, tidyLevels, LEVEL_GAP, outputWords, captionEvents, captionShift, textBox,
-    TEXT_Y, CAPTION_MARGIN, anchors, reattach,
+    TEXT_Y, CAPTION_MARGIN, anchors, reattach, layerDur, layerWhole, fitLayer, LAYER_MIN,
     isFiller, cleanSilences, loopBeats, nearest, hurtsSpeech, snapToBeats, pickPieces, pasteSettings };
 });

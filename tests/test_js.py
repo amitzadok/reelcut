@@ -13,8 +13,8 @@ import pytest
 from typing import get_args
 
 from reelcut.captions import caption_events, clean_style, output_words
-from reelcut.plan import EditPlan, Segment, Transition
-from reelcut.render import BACK_H, BACK_W, BLUR, LOOK_ORDER, crop_window, fit_height, shows_whole, zoom_rect
+from reelcut.plan import EditPlan, Layer, Segment, Transition
+from reelcut.render import BACK_H, BACK_W, BLUR, FPS, LOOK_ORDER, corner_mask, crop_window, fit_height, layer_frames, shows_whole, zoom_rect
 
 from conftest import NODE, ROOT, make_index, needs_ffmpeg, needs_node, seg
 
@@ -252,6 +252,73 @@ def test_the_live_background_is_blurred_like_the_render(tmp_path):
     assert (back[:, :, 3] == 255).all()
     want = ffmpeg(big, f"format=gbrp,scale={w}:{h}:flags=area,{BLUR}") * 0.8
     assert np.abs(back[:, :, :3] - want).max() <= 2, np.abs(back[:, :, :3] - want).max()
+
+
+LAYER_SCRIPT = """
+const L = require(process.argv[1]).math;
+const cases = JSON.parse(require("fs").readFileSync(0, "utf8"));
+console.log(JSON.stringify({
+  fps: L.FPS,
+  layers: cases.layers.map(({ layer, pic, total, ts }) => ({
+    box: L.boxOf(layer, { w: pic[0], h: pic[1] }), half: L.layerBox(layer.size, layer.x, layer.y, ...(L.boxOf(layer, { w: pic[0], h: pic[1] }) && (layer.kind === "image" || layer.reframe === "fit") ? pic : [1080, 1920]), 540, 960),
+    span: L.layerSpan(layer, total), alpha: ts.map((t) => L.layerAlpha(layer, t)), seg: L.layerSeg(layer),
+  })),
+  masks: cases.masks.map(([w, h, corner]) => { const r = L.cornerRadius(corner, w, h), out = []; for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) out.push(L.cornerAlpha(x + 0.5, y + 0.5, w, h, r)); return out; }),
+}));
+"""
+
+
+@needs_node
+def test_layers_are_measured_alike_in_the_browser_and_in_the_renderer():
+    """A layer over the picture: where its window is, when it is on screen, how solid it is and the shape
+    of its corners are worked out twice (plan.py / render.py and live.js), and have to come out the same."""
+    import numpy as np
+
+    rng = random.Random(23)
+    pics = [(1280, 720), (720, 1280), (1080, 1920), (1000, 1000), (300, 120), (641, 479), (4000, 3000)]
+    cases = []
+    for _ in range(400):
+        kind = rng.choice(["clip", "clip", "image"])
+        start = round(rng.uniform(0, 3), 2)
+        layer = {"kind": kind, "clip_id": "c1" if kind == "clip" else "", "image": "a.png" if kind == "image" else "",
+                 "start": 0.0 if kind == "image" else start, "end": round(start + rng.uniform(0.2, 5), 2), "at": round(rng.uniform(0, 9), 3),
+                 "speed": 1.0 if kind == "image" else rng.choice([0.5, 0.75, 1, 1, 1.25, 1.5, 2]), "reframe": rng.choice(["auto", "center", "left", "right", "fit"]),
+                 "zoom": rng.choice(["none", "punch", "in", "out"]), "zoom_amount": round(rng.uniform(1.05, 3), 2), "look": rng.choice(list(LOOK_ORDER)),
+                 "size": round(rng.choice([1, 1, 0.08, rng.uniform(0.08, 1)]), 3), "x": round(rng.choice([0, 0.5, 1, rng.random()]), 3), "y": round(rng.choice([0, 0.5, 1, rng.random()]), 3),
+                 "corner": round(rng.choice([0, 0.5, rng.uniform(0, 0.5)]), 3), "fade": round(rng.choice([0, 0, 1, rng.uniform(0, 1)]), 2)}
+        made = Layer.model_validate(layer)
+        made.tidy()
+        cases.append({"layer": made.model_dump(), "pic": list(rng.choice(pics)), "total": round(rng.uniform(1, 12), 2),
+                      "ts": [-0.1, 0.0] + [round(rng.uniform(0, 6), 3) for _ in range(6)]})
+    masks = [(270, 152, 0.12), (432, 768, 0.08), (100, 100, 0.5), (64, 200, 0.5), (200, 64, 0.3), (50, 50, 0.01)]
+    out = subprocess.run([NODE, "-e", LAYER_SCRIPT, str(LIVE)], input=json.dumps({"layers": cases, "masks": masks}), capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    js = json.loads(out.stdout)
+    assert js["fps"] == FPS
+    windows = clipped = faded = 0
+    for case, got in zip(cases, js["layers"]):
+        layer, (pw, ph) = Layer.model_validate(case["layer"]), case["pic"]
+        left, top, w, h = layer.box(pw, ph)
+        assert got["box"] == {"x": left, "y": top, "w": w, "h": h}, case
+        assert [got["half"][k] for k in "xywh"] == list(layer.box(pw, ph, 540, 960)), case      # the quick preview is half the size
+        assert w % 2 == 0 and h % 2 == 0 and 0 <= left <= 1080 - w and 0 <= top <= 1920 - h
+        windows += w < 1080
+        total_frames = int(case["total"] * FPS + 0.5)
+        f0, n = layer_frames(layer, total_frames)
+        assert got["span"] == (None if n < 1 else pytest.approx({"start": f0 / FPS, "end": (f0 + n) / FPS})), case
+        clipped += 0 < n < int(layer.out_duration() * FPS + 0.5)
+        assert got["alpha"] == pytest.approx([layer.alpha_at(t) for t in case["ts"]], abs=1e-9), case
+        faded += any(0 < a < 1 for a in got["alpha"])
+        s = layer.as_segment()
+        assert [got["seg"][k] for k in ("clip_id", "start", "end", "speed", "reframe", "zoom", "zoom_amount", "zoom_x", "zoom_y", "look")] == \
+            [s.clip_id, s.start, s.end, s.speed, s.reframe, s.zoom, s.zoom_amount, s.zoom_x, s.zoom_y, s.look], case
+    assert windows > 150 and clipped > 20 and faded > 80
+    # the rounded corners: the renderer's mask and the shader's edge are the same shape, to within the softness of the edge
+    for (w, h, corner), got in zip(masks, js["masks"]):
+        want = corner_mask(w, h, corner).astype(float) / 255
+        diff = np.abs(np.array(got).reshape(h, w) - want)
+        assert diff.max() < 0.35 and diff.mean() < 0.01, (w, h, corner, diff.max(), diff.mean())   # a radius one pixel off would be a whole level apart
+        assert want[h // 2, w // 2] == 1 and want[0, 0] < 1
 
 
 @needs_node

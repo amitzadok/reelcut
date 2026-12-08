@@ -9,7 +9,7 @@ from typing import Callable, List, Optional
 import anthropic
 
 from .analyze import index_as_text
-from .plan import EditPlan, HookOption, HookOptions, Revision, TextOverlay
+from .plan import LAYER_MIN, MAX_LAYERS, EditPlan, HookOption, HookOptions, Revision, TextOverlay
 
 MODEL = "claude-opus-5-5"
 MAX_IMAGES = 90  # API allows up to 100 images per request
@@ -63,6 +63,21 @@ Editing tools (use with taste; restraint looks professional):
 - `levels`: points the creator drew on a shot's sound in the editor. Return them exactly as they are on
   every shot you keep, and leave the list empty on shots you add. Change them only when the creator asks
   for a change in that shot's sound.
+- `layers`: footage shown OVER the main picture while the segments underneath, and their sound, keep playing.
+  This is how B-roll goes over speech: the creator keeps talking and the viewer sees what they are talking about.
+  When the footage has shots that show what is being said, cover parts of a long talking shot with them: 1.5-4s
+  each, starting on the words they illustrate, from footage that is not used as a segment at that moment. Leave
+  the speaker on screen for the hook's first second, for the emotional moments and for most of a talking reel;
+  a reel with no fitting footage has no layers. A layer takes its picture from `clip_id` `start`-`end`; its own
+  sound stays off (`keep_audio` false) unless that sound matters. Say where a new layer appears with `over_clip`
+  and `over_time`: the clip id and the second (source time, from the transcript) of the MAIN footage that is on
+  screen at that moment; `at` is then worked out for you. `size` 1.0 covers the frame. A smaller `size` makes a
+  window inside the picture, with its middle at `x`, `y` (e.g. the speaker in a corner over a screen recording);
+  use that only when the brief or the creator asks for it. Layers already in the plan were placed by the creator
+  or agreed with them: return them unchanged, `at` included, unless asked to change them; they follow the footage
+  under them by themselves when you trim or reorder segments. `kind` "image" shows an uploaded image (a logo),
+  only when the creator asks for it and only an image named in the list of uploaded images; its `end` is how many
+  seconds it stays (`at` 0 with `end` 600 keeps it over the whole reel).
 - Overlay `animation`: "pop" for punchy hooks, "fade" for calm text, "slide" for labels.
 - `fade_in` / `fade_out`: gentle start/end; use fade_out for calm endings.
 
@@ -107,11 +122,12 @@ def _footage_blocks(index: dict) -> List[dict]:
     return blocks
 
 
-def _brief_text(brief: str, target_len: Optional[float]) -> str:
+def _brief_text(brief: str, target_len: Optional[float], images: Optional[List[str]] = None) -> str:
     length = f"Target length: about {target_len:.0f} seconds." if target_len else (
         "Target length: whatever serves the idea best, usually 15-45 seconds."
     )
-    return f"# Creator's brief\n\n{brief}\n\n{length}"
+    pics = ("\n\nUploaded images (for `layers` of kind \"image\", only when the creator asks): " + ", ".join(images)) if images else ""
+    return f"# Creator's brief\n\n{brief}\n\n{length}{pics}"
 
 
 def _system(profile_text: str) -> List[dict]:
@@ -154,16 +170,16 @@ def _call(content: List[dict], profile_text: str = "", fmt=Revision, effort: str
 
 
 def make_plan(index: dict, brief: str, target_len: Optional[float] = None, profile_text: str = "",
-              progress: Optional[Callable[[str], None]] = None) -> Revision:
+              progress: Optional[Callable[[str], None]] = None, images: Optional[List[str]] = None) -> Revision:
     content = _footage_blocks(index) + [
-        {"type": "text", "text": _brief_text(brief, target_len)},
+        {"type": "text", "text": _brief_text(brief, target_len, images)},
         {"type": "text", "text": (
             "Write the edit plan. In `reply`, tell the creator in one or two short sentences what story you built; "
             "mention weak or missing footage only if they need to do something about it.")},
     ]
     rev = _call(content, profile_text, progress=progress)
     rev.changed = True
-    rev.plan = sanitize(rev.plan, index)
+    rev.plan = sanitize(rev.plan, index, images=images)
     return rev
 
 
@@ -177,9 +193,9 @@ def _chat_text(chat: List[dict]) -> str:
 
 def revise_plan(index: dict, brief: str, plan: EditPlan, instruction: str, target_len: Optional[float] = None,
                 chat: Optional[List[dict]] = None, profile_text: str = "",
-                progress: Optional[Callable[[str], None]] = None) -> Revision:
+                progress: Optional[Callable[[str], None]] = None, images: Optional[List[str]] = None) -> Revision:
     content = _footage_blocks(index) + [
-        {"type": "text", "text": _brief_text(brief, target_len)},
+        {"type": "text", "text": _brief_text(brief, target_len, images)},
     ]
     if chat:
         content.append({"type": "text", "text": "# Conversation so far\n\n" + _chat_text(chat)})
@@ -194,7 +210,7 @@ def revise_plan(index: dict, brief: str, plan: EditPlan, instruction: str, targe
     ]
     rev = _call(content, profile_text, progress=progress)
     # cuts the creator placed by hand stay where they are; only cuts Claude moved are snapped to words
-    rev.plan = sanitize(rev.plan, index, keep=plan) if rev.changed else plan
+    rev.plan = sanitize(rev.plan, index, keep=plan, images=images) if rev.changed else plan
     return rev
 
 
@@ -209,6 +225,8 @@ Check the edit like a senior editor before it goes to the creator:
   On a zoomed shot, a subject that the zoom cuts off is fixed by moving `zoom_x` / `zoom_y` onto it or by a smaller
   `zoom_amount`.
 - Texts: unreadable, too long, covering a face or the subtitles, or shown over the wrong shot? Move, shorten or retime them.
+- Layers: one that hides what matters, shows the wrong thing for the words under it, or is too short to read? Move,
+  shorten or remove it.
 - Shots: blurry, dark, or a weak opening frame? Trim or replace them using the footage index.
 - Rhythm and story: does the first second hook, does anything drag, does the ending land?
 
@@ -218,10 +236,11 @@ set `changed` false, return the plan unchanged, and say so in one short sentence
 
 
 def review_plan(index: dict, brief: str, plan: EditPlan, sheets: List[str], target_len: Optional[float] = None,
-                profile_text: str = "", progress: Optional[Callable[[str], None]] = None) -> Revision:
+                profile_text: str = "", progress: Optional[Callable[[str], None]] = None,
+                images: Optional[List[str]] = None) -> Revision:
     """Claude looks at frames of the rendered preview and fixes what does not work on screen."""
     content = _footage_blocks(index) + [
-        {"type": "text", "text": _brief_text(brief, target_len)},
+        {"type": "text", "text": _brief_text(brief, target_len, images)},
         {"type": "text", "text": "# Current edit plan\n\n" + json.dumps(plan.model_dump(), ensure_ascii=False, indent=1)},
         {"type": "text", "text": "# Frames of the rendered preview"},
     ]
@@ -229,7 +248,7 @@ def review_plan(index: dict, brief: str, plan: EditPlan, sheets: List[str], targ
         content.append(_image_block(sheet))
     content.append({"type": "text", "text": REVIEW_BRIEF})
     rev = _call(content, profile_text, progress=progress)
-    rev.plan = sanitize(rev.plan, index, keep=plan) if rev.changed else plan
+    rev.plan = sanitize(rev.plan, index, keep=plan, images=images) if rev.changed else plan
     return rev
 
 
@@ -299,6 +318,16 @@ def apply_hook(plan: EditPlan, option: HookOption, index: dict) -> EditPlan:
         ov.start, ov.end, ov.style = 0.0, max(0.8, min(ov.end or new_len, new_len)), "hook"
         kept.insert(0, ov)
     new.overlays = kept
+    over = []
+    was = plan.duration()
+    for layer in new.layers:  # what was over the old opening goes with it; the rest stays on its footage
+        if layer.kind == "image" and layer.at <= 0.05 and layer.at + layer.out_duration() >= was - 0.05:
+            layer.at, layer.end = 0.0, layer.end + shift  # an image over the whole reel stays over the whole reel
+            over.append(layer)
+        elif layer.at >= old_len - 0.05:
+            layer.at += shift
+            over.append(layer)
+    new.layers = over
     new.cover_time = max(0.0, new.cover_time + shift) if new.cover_time >= old_len else new.cover_time
     return sanitize(new, index, keep=plan)
 
@@ -334,12 +363,87 @@ def _carry_zoom(plan: EditPlan, keep: EditPlan) -> None:
                 setattr(seg, field, getattr(old, field))
 
 
-def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[EditPlan] = None) -> EditPlan:
+def _on_screen(plan: EditPlan, t: float):
+    """What the main picture shows at output second `t`: (index of the shot, its clip, the second in that clip)."""
+    tl = plan.timeline()
+    i = max((k for k, (st, _) in enumerate(tl) if t >= st - 1e-6), default=0)
+    s = plan.segments[i]
+    return i, s.clip_id, s.start + (t - tl[i][0]) * (s.speed or 1.0)
+
+
+def _moment(plan: EditPlan, clip_id: str, src: float, near: Optional[int] = None) -> Optional[float]:
+    """The output second at which second `src` of clip `clip_id` is on screen, or None when no shot
+    shows it. When several shots do, the one closest to shot `near` (else the first)."""
+    tl = plan.timeline()
+    hits = [k for k, s in enumerate(plan.segments) if s.clip_id == clip_id and s.start - 0.01 <= src <= s.end + 0.01]
+    if not hits:
+        return None
+    k = min(hits, key=lambda k: abs(k - near)) if near is not None else hits[0]
+    s = plan.segments[k]
+    return tl[k][0] + min(max((src - s.start) / (s.speed or 1.0), 0.0), tl[k][1])
+
+
+def _place_layers(plan: EditPlan, clips: dict, keep: Optional[EditPlan], images: Optional[List[str]]) -> None:
+    """Layers that can be shown, each on its moment of the reel.
+    A layer that names the footage it goes over (`over_clip`, `over_time`: how Claude places a new one)
+    gets its `at` from there. A layer that a revision returned as it was stays on the picture that was
+    under it, wherever the revision moved that picture. Everything is kept inside the reel."""
+    total = plan.duration()
+    if not plan.segments or total <= 0:
+        plan.layers = []
+        return
+    before = {(o.kind, o.clip_id, o.image, round(o.start, 2), round(o.at, 2)) for o in keep.layers} if keep and keep.segments else set()
+    # images that lay over the whole reel (a logo): they go on doing so, however long the reel becomes
+    always = {o.image for o in keep.layers if o.kind == "image" and o.at <= 0.05
+              and o.at + o.out_duration() >= keep.duration() - 0.05} if keep and keep.segments else set()
+    good = []
+    for layer in plan.layers:
+        if layer.kind == "image":
+            layer.image = Path(layer.image or "").name
+            if not layer.image or (images is not None and layer.image not in images):
+                continue
+            layer.clip_id, layer.start, layer.end = "", 0.0, min(600.0, max(LAYER_MIN, layer.end - layer.start))
+        else:
+            c = clips.get(layer.clip_id)
+            if c is None:
+                continue
+            layer.image = ""
+            layer.start = max(0.0, min(layer.start, c["duration"] - 0.1))
+            layer.end = max(layer.start + 0.1, min(layer.end, c["duration"]))
+            if layer.reframe == "track":
+                layer.reframe = "auto"
+        layer.tidy()
+        same = (layer.kind, layer.clip_id, layer.image, round(layer.start, 2), round(layer.at, 2)) in before
+        if layer.over_clip and layer.over_time is not None:
+            t = _moment(plan, layer.over_clip, layer.over_time)
+            layer.at = t if t is not None else layer.at
+        elif same and layer.kind == "image" and layer.image in always and layer.at <= 0.05:
+            layer.at, layer.end = 0.0, max(layer.end, total)
+        elif same:
+            i, cid, src = _on_screen(keep, layer.at)
+            t = _moment(plan, cid, src, near=i)
+            layer.at = t if t is not None else layer.at
+        layer.over_clip = layer.over_time = None
+        layer.at = round(max(0.0, layer.at), 3)
+        if layer.at > total - LAYER_MIN + 1e-6:  # it would begin as the reel ends
+            continue
+        if layer.at + layer.out_duration() > total + 1e-6:  # it ends with the reel
+            layer.end = round(layer.start + (total - layer.at) * layer.speed, 3)
+        if layer.out_duration() < LAYER_MIN - 1e-6:
+            continue
+        good.append(layer)
+    plan.layers = good[:MAX_LAYERS]
+
+
+def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[EditPlan] = None,
+             images: Optional[List[str]] = None) -> EditPlan:
     """Fix what can be slightly wrong: unknown clips, out-of-range values, and (snap=True, for
     Claude's plans) cuts that fall in the middle of a word. Manual edits use snap=False.
 
     `keep`: the plan this one was derived from. In- and out-points that already exist there are
-    left exactly as they are, so a revision never moves a cut the creator placed by hand."""
+    left exactly as they are, so a revision never moves a cut the creator placed by hand.
+    `images`: the names of the uploaded images; a layer that shows any other image is dropped
+    (None: not checked)."""
     clips = index["clips"]
     if keep:
         _carry_levels(plan, keep)
@@ -378,5 +482,6 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
         o.start = max(0.0, o.start)
         o.end = min(o.end, total)
     plan.overlays = [o for o in plan.overlays if o.start < total and o.end > o.start]
+    _place_layers(plan, clips, keep, images)
     plan.cover_time = min(max(0.0, plan.cover_time), max(0.0, total - 0.1))
     return plan

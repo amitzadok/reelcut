@@ -39,6 +39,7 @@ function mmss(t) { t = Math.max(0, Math.round(t || 0)); return `${Math.floor(t /
 const secs = (t) => `${fmt(t)} שנ׳`;
 
 const IC = {
+  layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
   play: '<polygon points="6 4 20 12 6 20 6 4"/>',
   pause: '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>',
   cut: '<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/>',
@@ -174,9 +175,13 @@ const { outDur, transAt, timeline, totalDur } = RC;
 function normalize(pl) {
   for (const s of pl.segments) { s.transition ??= "cut"; s.transition_duration ??= 0.4; s.zoom ??= "none"; s.zoom_amount ??= 1.15; s.zoom_x ??= 0.5; s.zoom_y ??= 0.5; s.look ??= "none"; s.volume ??= 1; s.levels ??= []; }
   for (const o of pl.overlays) o.animation ??= "fade";
+  pl.layers = (pl.layers || []).map((L) => ({ ...LAYER0, ...L }));
   pl.fade_in ??= false; pl.fade_out ??= false;
   return pl;
 }
+// what is shown over the picture (plan.Layer): footage or an uploaded image, at second `at` of the reel
+const LAYER0 = { kind: "clip", clip_id: "", image: "", start: 0, end: 2, at: 0, over_clip: null, over_time: null, speed: 1, reframe: "auto",
+  zoom: "none", zoom_amount: 1.15, zoom_x: 0.5, zoom_y: 0.5, look: "none", keep_audio: false, volume: 1, size: 1, x: 0.5, y: 0.5, corner: 0, fade: 0 };
 
 // ================================================================== state
 const S = {
@@ -190,6 +195,7 @@ const S = {
   tap: null, pt: null,                               // the sound lane: the last click (for double clicks) and the point being dragged
   openMsgs: new Set(), openNotes: false, src: null,  // src: the source player of the piece being trimmed (kept across redraws)
   copied: null,                                      // the settings of a piece, copied with ⌘C: {seg, n (its number then), wide}
+  addOver: false, brandImages: [], keepImages: false, // the raw-footage tool: a click puts footage over the picture; the images kept for every project
 };
 
 window.addEventListener("hashchange", route);
@@ -340,8 +346,9 @@ async function openProject(name) {
       killLive();
       Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false,
         view: "live", preRevise: null, draft: { chat: "", settings: null, perf: null }, music: null, peaks: {}, csv: null, trk: null,
-        openMsgs: new Set(), openNotes: false, src: null, showKeys: false, copied: null });
+        openMsgs: new Set(), openNotes: false, src: null, showKeys: false, copied: null, addOver: false });
       api("GET", "/api/profile").then((prof) => { S.brand = prof.brand || null; }).catch(() => {});
+      api("GET", "/api/brand/images").then((r) => { S.brandImages = r.images || []; if (S.tool === "media") renderTools(); }).catch(() => {});
     }
     fixSel();
     S.job = p.job;
@@ -402,7 +409,10 @@ function fixSel() {
     else S.sel = { ...S.sel, is, at: is.includes(S.sel.at) ? S.sel.at : is[0], from: is.includes(S.sel.from) ? S.sel.from : is[0] };
   }
   if (S.sel && S.sel.kind === "ov" && S.sel.i >= S.plan.overlays.length) S.sel = null;
+  if (S.sel && S.sel.kind === "ly" && S.sel.i >= S.plan.layers.length) S.sel = null;
 }
+// the layer over the picture that is selected, or null
+const selLayer = () => (S.plan && S.sel && S.sel.kind === "ly" && S.plan.layers[S.sel.i] ? S.sel.i : null);
 // the piece that is selected on the timeline, or null (also when several are)
 const selSeg = () => (S.plan && S.sel && S.sel.kind === "seg" && S.plan.segments[S.sel.i] ? S.sel.i : null);
 // every piece that is selected, in order: one, several (⌘ / ⇧ + click) or none
@@ -462,15 +472,15 @@ const PANE = { tl: "#tl", panel: "#panel", viewer: "#viewer" };
 function layoutLimits() {
   const ed = $("#editor"), w = ed.clientWidth, hgt = ed.clientHeight;
   const panel = [300, Math.max(300, Math.min(700, w - 560))], pw = clamp(LAYOUT.panel ?? 384, ...panel);
-  return { tl: [TL_H, Math.max(TL_H, hgt - 140)], panel, viewer: [200, Math.max(200, w - pw - 280)] };
+  return { tl: [tlBase(), Math.max(tlBase(), hgt - 140)], panel, viewer: [200, Math.max(200, w - pw - 280)] };
 }
 function applyLayout() {
   const ed = $("#editor");
   if (!ed) return;
   const lim = layoutLimits();
   for (const k of Object.keys(PANE)) {
-    if (LAYOUT[k] == null) ed.style.removeProperty(`--${k}-size`);
-    else ed.style.setProperty(`--${k}-size`, clamp(LAYOUT[k], ...lim[k]) + "px");
+    if (LAYOUT[k] == null && !(k === "tl" && overH())) ed.style.removeProperty(`--${k}-size`);
+    else ed.style.setProperty(`--${k}-size`, clamp(LAYOUT[k] ?? tlBase(), ...lim[k]) + "px");
   }
 }
 function setLayout(k, px) {
@@ -478,7 +488,7 @@ function setLayout(k, px) {
   applyLayout();
   try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(LAYOUT)); } catch { /* private window: the size holds until the page is closed */ }
 }
-const tallTimeline = () => !!$("#tl") && $("#tl").clientHeight > TL_H + 40;
+const tallTimeline = () => !!$("#tl") && $("#tl").clientHeight > tlBase() + 40;
 function toggleTallTimeline() { setLayout("tl", tallTimeline() ? null : Math.round($("#editor").clientHeight * 0.58)); renderTimeline(); }
 function divider(k) {
   const el = h("div", { class: `rz rz-${k}`, title: "גרירה משנה את גודל החלון · לחיצה כפולה מחזירה אותו לגודל הרגיל" });
@@ -563,7 +573,7 @@ function setRenderKey(k) { if (k) { S.renderKey = k; updateStale(); } }
 
 // ---- the live view
 const liveData = () => ({ plan: S.plan, clips: S.index.clips, info: S.project.clip_info, style: S.project.style, targets: S.project.targets || {},
-  music: { on: useMusic(), volume: S.project.music_volume } });
+  music: { on: useMusic(), volume: S.project.music_volume }, images: S.project.images || {} });
 // after every change of the edit, of the subtitle style or of the music: the live view shows it at once
 function syncLive() { if (S.live && S.plan && S.index) S.live.setEdit(liveData()); }
 function startLive() {
@@ -603,7 +613,7 @@ async function loadLive() {
 // null when the live view can play; otherwise what it is waiting for
 function liveWait() {
   if (!S.plan || !S.live) return null;
-  const d = S.liveSrc, used = [...new Set(S.plan.segments.map((s) => s.clip_id))];
+  const d = S.liveSrc, used = [...new Set(S.plan.segments.concat(S.plan.layers.filter((L) => L.kind !== "image")).map((s) => s.clip_id))];
   if (!d) return { text: "טוען את התצוגה החיה…" };
   const bad = used.find((c) => d.clips[c] && d.clips[c].error);
   if (bad) return { text: `לא הצלחתי להכין את ${S.index.clips[bad].file} לתצוגה חיה`, sub: d.clips[bad].error, err: true };
@@ -656,6 +666,7 @@ function renderViewer() {
       segc([["live", "תצוגה חיה"], ["file", "הסרטון המוכן"]], S.view, setView),
       under ? h("span", { class: "small muted" }, under) : null));
   paintLiveWait();
+  paintLayerBox();
 }
 
 // ================================================================== tools
@@ -780,8 +791,13 @@ function mediaTool() {
   if (!S.index) return h("p", { class: "muted" }, "החומר עוד לא נותח.");
   const clips = Object.entries(S.index.clips);
   const raw = clips.reduce((a, [, c]) => a + c.duration, 0), used = clips.reduce((a, [cid]) => a + usedOf(cid), 0);
+  const over = S.addOver, tip = over ? "הוספה מעל התמונה, במקום הסמן" : "הוספה לסרטון, אחרי הסמן";
+  const insertAtPlayhead = (cid, a, b) => (over ? addLayer({ kind: "clip", clip_id: cid, start: a, end: b }) : insertPiece(cid, a, b));
   return [
-    h("div", { class: "small muted" }, `בסרטון ${mmss(used)} מתוך ${mmss(raw)} שצולמו. לחיצה על תמונה או על שורה בתמלול מוסיפה אותה לסרטון, אחרי הסמן.`),
+    h("div", { class: "field", id: "addwhere" }, "לחיצה על תמונה או על שורה בתמלול מוסיפה אותה",
+      segc([["seg", "לסרטון, כקטע"], ["over", "מעל התמונה"]], over ? "over" : "seg", (v) => { S.addOver = v === "over"; renderTools(); })),
+    h("div", { class: "small muted" }, over ? "מה שנוסף מעל התמונה מכסה אותה במקום הסמן, והקטעים שמתחת ממשיכים להישמע. מתאים לתמונות המחשה מעל דיבור, או לחלון קטן בפינה."
+      : `בסרטון ${mmss(used)} מתוך ${mmss(raw)} שצולמו. הקטע החדש נכנס אחרי הסמן.`),
     clips.map(([cid, c]) => {
       const u = usedOf(cid);
       return h("div", { class: "mclip" },
@@ -792,12 +808,43 @@ function mediaTool() {
           h("i", { title: `קטע ${i + 1}`, style: { left: `${100 * s.start / c.duration}%`, width: `${Math.max(1, 100 * (s.end - s.start) / c.duration)}%`, background: `var(--${s.role})` },
             onclick: () => { select({ kind: "seg", i }); setPlayhead(timeline(S.plan)[i].start + 0.01); } }))),
         h("div", { class: "small muted" }, u > 0.05 ? `בסרטון: ${mmss(u)} מתוך ${mmss(c.duration)}` : "לא נכנס לסרטון"),
-        h("div", { class: "mframes" }, c.frames.map((f) => h("div", { class: "mframe" + (f.weak ? " weak" : ""), title: "הוספה לסרטון, אחרי הסמן", onclick: () => insertAtPlayhead(cid, f.t, f.t + 2) },
+        h("div", { class: "mframes" }, c.frames.map((f) => h("div", { class: "mframe" + (f.weak ? " weak" : ""), title: tip, onclick: () => insertAtPlayhead(cid, f.t, f.t + 2) },
           h("img", { src: f.url, loading: "lazy" }), h("span", { class: "t" }, fmt(f.t))))),
         c.lines && c.lines.length ? h("details", {}, h("summary", { class: "small muted" }, "תמלול"),
-          h("div", { class: "lines" }, c.lines.map((l) => h("div", { class: "line", title: "הוספה לסרטון, אחרי הסמן", onclick: () => insertAtPlayhead(cid, Math.max(0, l.start - 0.05), l.end + 0.1) },
+          h("div", { class: "lines" }, c.lines.map((l) => h("div", { class: "line", title: tip, onclick: () => insertAtPlayhead(cid, Math.max(0, l.start - 0.05), l.end + 0.1) },
             h("span", { class: "ts" }, fmt(l.start)), h("span", {}, l.text))))) : null);
-    })];
+    }),
+    imagesBox()];
+}
+// the images of the project (a logo, a sticker, a still): a click puts one over the picture
+function imagesBox() {
+  const mine = S.project.images || {}, names = Object.keys(mine), kept = (S.brandImages || []).filter((b) => !mine[b.name]);
+  const thumbs = (list, fn) => h("div", { class: "mframes imgs" }, list.map(([name, url]) => h("div", { class: "mframe", title: `${name} · הוספה מעל התמונה, במקום הסמן`, onclick: () => fn(name) }, h("img", { src: url, loading: "lazy" }))));
+  const file = h("input", { type: "file", id: "imgfile", accept: "image/png,image/jpeg,image/webp", hidden: true, onchange: (e) => { if (e.target.files[0]) uploadImage(e.target.files[0]); } });
+  return h("div", { class: "mclip", id: "images" },
+    h("div", { class: "row" }, h("strong", { class: "grow" }, "תמונות ולוגו"),
+      h("button", { class: "btn sm", id: "addimage", onclick: () => file.click() }, icon("plus", 13), "העלאת תמונה"), file),
+    h("div", { class: "small muted" }, names.length ? "לחיצה על תמונה שמה אותה מעל התמונה, במקום הסמן." : "לוגו, מדבקה או תמונת מוצר שיופיעו מעל התמונה. ב-PNG עם רקע שקוף הרקע נשאר שקוף."),
+    names.length ? thumbs(names.map((n) => [n, mine[n].url]), (n) => addLayer({ kind: "image", image: n })) : null,
+    sw("לשמור את מה שאני מעלה גם לפרויקטים הבאים", S.keepImages, (v) => { S.keepImages = v; }),
+    kept.length ? [h("div", { class: "small muted" }, "נשמרו מפרויקטים קודמים:"), thumbs(kept.map((b) => [b.name, b.url]), useKeptImage)] : null);
+}
+async function uploadImage(f) {
+  const fd = new FormData(); fd.append("file", f); fd.append("keep", S.keepImages ? "true" : "false");
+  try {
+    const r = await api("POST", `/api/projects/${enc()}/images`, fd);
+    S.project.images = r.images; S.brandImages = r.brand || S.brandImages;
+    syncLive();
+    addLayer({ kind: "image", image: r.name });
+  } catch (e) { toast(e.message, true); }
+}
+async function useKeptImage(name) {
+  try {
+    const r = await api("POST", `/api/projects/${enc()}/images/brand`, { file: name });
+    S.project.images = r.images;
+    syncLive();
+    addLayer({ kind: "image", image: r.name });
+  } catch (e) { toast(e.message, true); }
 }
 
 // ---- texts on the screen
@@ -1114,14 +1161,17 @@ function edit(fn, opts = {}) {
   const an = RC.anchors(S.plan), sig = segSig(S.plan);
   fn(S.plan);
   if (segSig(S.plan) !== sig) {
-    const gone = RC.reattach(S.plan, an, { dropOrphans: opts.dropOrphans });
-    if (gone) toast(gone === 1 ? "הטקסט שהיה על הקטע נמחק יחד איתו (⌘Z מחזיר)" : `${gone} טקסטים שהיו על הקטע נמחקו יחד איתו (⌘Z מחזיר)`);
+    const gone = RC.reattach(S.plan, an, { dropOrphans: opts.dropOrphans }), lost = an.goneLayers || 0;
+    const what = [gone === 1 ? "הטקסט" : gone ? `${gone} טקסטים` : "", lost === 1 ? "השכבה" : lost ? `${lost} שכבות` : ""].filter(Boolean);
+    if (what.length) toast(`${what.join(" ו")} ${gone + lost === 1 ? (gone ? "שהיה על הקטע נמחק" : "שהייתה מעל הקטע נמחקה") : "שהיו על הקטע נמחקו"} יחד איתו (⌘Z מחזיר)`);
   }
   afterEdit(opts);
 }
 function afterEdit(opts = {}) {
   S.manual = true;
   for (const s of S.plan.segments) s.levels = RC.tidyLevels(s);  // points of a piece that was trimmed or cut stay inside it
+  const total = totalDur(S.plan);
+  S.plan.layers = S.plan.layers.filter((L) => RC.fitLayer(L, total));   // nothing lies over the picture after the reel has ended
   fixSel();
   scheduleSave();
   syncLive();
@@ -1210,7 +1260,9 @@ function renderStage() {
   const el = $("#insp");
   if (!el || !S.plan) return;
   const i = S.sel && S.sel.stay ? null : selSeg();   // one piece picked with ⌘ / ⇧ is not opened
-  keepFocus(el, () => fill(el, ...(i != null ? pieceView(i) : storyView())));
+  const ly = selLayer();
+  keepFocus(el, () => fill(el, ...(ly != null ? layerView(ly) : i != null ? pieceView(i) : storyView())));
+  paintLayerBox();
 }
 // what is said in a piece (empty when it is silent or muted)
 function spoken(s) {
@@ -1342,8 +1394,10 @@ function trackFor(i) {
 
 // The source player lives on across redraws (so it keeps its place while values around it change),
 // and is replaced only when a piece of another file is opened.
-function sourcePlayer(i) {
-  const s = S.plan.segments[i], clip = S.index.clips[s.clip_id];
+const sourcePlayer = (i) => playerFor(S.plan.segments[i], i);
+// s: a piece, or a layer over the picture (id tells them apart)
+function playerFor(s, i) {
+  const clip = S.index.clips[s.clip_id];
   if (!S.src || S.src.cid !== s.clip_id) {
     const light = S.liveSrc && S.liveSrc.clips[s.clip_id] && S.liveSrc.clips[s.clip_id].src;
     const video = h("video", { src: light || clip.src, preload: "metadata", controls: true, playsinline: true });
@@ -1521,10 +1575,25 @@ function frameNear(cid, t) {
 function thumbAspect(cid) { const c = S.index.clips[cid]; return c ? Math.min(1.78, c.display_w / c.display_h) : 0.56; }
 const LANE0 = { text: 28, video: 58, sound: 60, cc: 20, music: 32 }, TL_H = 284;  // lane heights, px, in a timeline of the standard height
 let LANES = { ...LANE0 };
+/* The lane of what is over the picture is there only when something is. Layers that are on screen together
+   sit in rows, one above the other: {row: the row of every layer, n: how many rows}. */
+const OVER_ROW = 24;
+function layerRows(pl) {
+  const ends = [], row = [];
+  pl.layers.map((L, i) => i).sort((a, b) => pl.layers[a].at - pl.layers[b].at).forEach((i) => {
+    const L = pl.layers[i];
+    let r = ends.findIndex((t) => t <= L.at + 1e-6);
+    if (r < 0) r = Math.min(ends.length, 3);
+    ends[r] = Math.max(ends[r] || 0, L.at + RC.layerDur(L)); row[i] = r;
+  });
+  return { row, n: ends.length };
+}
+const overH = () => (S.plan && S.plan.layers && S.plan.layers.length ? layerRows(S.plan).n * OVER_ROW + 6 : 0);
+const tlBase = () => TL_H + overH();   // the standard height of the timeline
 // a taller timeline gives its extra height to the lanes where precise work happens: sound first, then picture and music
 function sizeLanes(el) {
-  const extra = Math.max(0, (el.clientHeight || TL_H) - TL_H), v = Math.round(extra * 0.32), m = Math.round(extra * 0.2);
-  LANES = { ...LANE0, video: LANE0.video + v, music: LANE0.music + m, sound: LANE0.sound + extra - v - m };
+  const extra = Math.max(0, (el.clientHeight || tlBase()) - tlBase()), v = Math.round(extra * 0.32), m = Math.round(extra * 0.2);
+  LANES = { ...LANE0, over: overH(), video: LANE0.video + v, music: LANE0.music + m, sound: LANE0.sound + extra - v - m };
 }
 // where the level line sits inside a lane block of height H: 0 at the bottom, `max` at the top
 const laneH = (k) => LANES[k] - 9;  // a block inside a lane: 4px above and below, and the lane's own border
@@ -1545,6 +1614,7 @@ function levelLine(pts, w, hgt) {
 function renderTimeline() {
   const el = $("#tl");
   if (!el || !S.plan) return;
+  applyLayout();   // the lane of what is over the picture comes and goes with it
   sizeLanes(el);
   const pl = S.plan, total = totalDur(pl);
   const sc0 = $(".tlscroll", el);
@@ -1556,8 +1626,8 @@ function renderTimeline() {
     h("span", { class: "time", id: "tltime" }, `${tc(S.playhead)} / ${tc(total)}`),
     h("span", { class: "sep" }),
     lb("cut", "חיתוך", { id: "cmd-split", title: "חיתוך הקטע במקום הסמן (S)", onclick: splitAtPlayhead }),
-    lb("copy", "שכפול", { id: "cmd-dup", title: "שכפול הקטע או הטקסט הנבחר (D)", disabled: !S.sel || S.sel.kind === "segs", onclick: duplicateSel }),
-    lb("trash", "מחיקה", { id: "cmd-del", title: "מחיקת הקטע או הטקסט הנבחר (Delete)", disabled: !S.sel, onclick: deleteSel }),
+    lb("copy", "שכפול", { id: "cmd-dup", title: "שכפול הקטע, הטקסט או השכבה שנבחרו (D)", disabled: !S.sel || S.sel.kind === "segs", onclick: duplicateSel }),
+    lb("trash", "מחיקה", { id: "cmd-del", title: "מחיקת הקטע, הטקסט או השכבה שנבחרו (Delete)", disabled: !S.sel, onclick: deleteSel }),
     h("span", { class: "sep" }),
     h("button", { class: "btn icon ghost", title: "ביטול הפעולה האחרונה (⌘Z)", disabled: !S.hist.length, onclick: undo }, icon("undo")),
     h("button", { class: "btn icon ghost", title: "ביצוע שוב (⇧⌘Z)", disabled: !S.fut.length, onclick: redo }, icon("redo")),
@@ -1578,6 +1648,7 @@ function renderTimeline() {
   const withSound = pl.segments.filter(hasSound), anyOn = withSound.some((s) => s.keep_audio);
   const heads = h("div", { class: "tlheads" },
     head("text", "text", "טקסטים", "text", h("button", { class: "thb", title: "הוספת טקסט במקום הסמן", onclick: addText }, icon("plus", 13))),
+    pl.layers.length ? head("over", "layers", "מעל התמונה", "media") : null,
     head("video", "video", "וידאו", "media"),
     head("sound", "wave", "סאונד", "sound", withSound.length ? tog("tog-sound", anyOn, "השתקת הסאונד של כל הקטעים", "החזרת הסאונד לכל הקטעים",
       () => edit((p) => p.segments.forEach((s) => { if (hasSound(s)) s.keep_audio = !anyOn; }))) : null),
@@ -1634,6 +1705,23 @@ function drawTracks() {
     el2.addEventListener("pointerdown", (e) => ovPointer(e, i));
     ttrack.append(el2);
   });
+
+  // what is over the picture: footage and images, each on its moment
+  let otrack = null;
+  if (pl.layers.length) {
+    const rows = layerRows(pl);
+    otrack = h("div", { class: "track h-over", style: { height: LANES.over + "px" } });
+    pl.layers.forEach((L, i) => {
+      const dur = RC.layerDur(L), thumb = L.kind === "image" ? ((S.project.images || {})[L.image] || {}).url : frameNear(L.clip_id, (L.start + L.end) / 2);
+      const b = h("div", { class: "tly" + (S.sel && S.sel.kind === "ly" && S.sel.i === i ? " sel" : "") + (L.kind === "image" ? " img" : ""), "data-i": i,
+        title: `${layerName(L)} · ${secs(dur)} · ${isWindow(L) ? "בחלון" : "על כל המסך"}`,
+        style: { left: X(L.at) + "px", width: Math.max(10, dur * pps) + "px", top: 3 + rows.row[i] * OVER_ROW + "px", height: OVER_ROW - 3 + "px" } },
+        thumb ? h("img", { src: thumb, draggable: "false" }) : null, h("span", {}, layerName(L)),
+        h("div", { class: "hdl l", title: "גרירה מקצרת או מאריכה את השכבה" }), h("div", { class: "hdl r", title: "גרירה מקצרת או מאריכה את השכבה" }));
+      b.addEventListener("pointerdown", (e) => lyPointer(e, i));
+      otrack.append(b);
+    });
+  }
 
   // picture
   const vtrack = h("div", { class: "track h-video", style: { height: LANES.video + "px" } });
@@ -1721,7 +1809,7 @@ function drawTracks() {
   } else mtrack.append(h("span", { class: "addhint", onclick: () => openTool("sound") }, "+ מוזיקה"));
 
   const ph = h("div", { class: "ph", id: "ph", style: { left: X(S.playhead) + "px" } });
-  const inner = h("div", { class: "tlinner", style: { width: width + "px" } }, ruler, ttrack, vtrack, atrack, ctrack, mtrack, ph);
+  const inner = h("div", { class: "tlinner", style: { width: width + "px" } }, ruler, ttrack, otrack, vtrack, atrack, ctrack, mtrack, ph);
   // a click on an empty part of the picture, sound or text lanes clears the selection: back to the whole story
   inner.addEventListener("pointerdown", (e) => { if (e.target.classList.contains("track") && !e.target.classList.contains("h-cc") && S.sel) select(null); });
   const keep = sc.scrollLeft;
@@ -1747,6 +1835,7 @@ function setPlayhead(t, seek = true) {
   const tt = $("#tltime");
   if (tt) tt.textContent = `${tc(S.playhead)} / ${tc(total)}`;
   if (seek && S.live) { goLive(); S.live.seek(S.playhead); }
+  paintLayerBox();
   // keep the playhead visible while playing
   const sc = $("#tlscroll");
   if (sc && !seek) { const x = 12 + S.playhead * S.pps; if (x > sc.scrollLeft + sc.clientWidth - 40 || x < sc.scrollLeft) sc.scrollLeft = Math.max(0, x - 80); }
@@ -1766,6 +1855,7 @@ function updatePlayBtn() {
   if (b) fill(b, icon(on ? "pause" : "play"));
   const big = $("#bigplay");
   if (big) big.hidden = on || !!liveWait();
+  paintLayerBox();
 }
 
 function scrubStart(e, ruler) {
@@ -2017,6 +2107,159 @@ function ovPointer(e, i) {
   window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
 }
 
+// ---- what is over the picture
+// the picture a layer shows, as the live view and the renderer measure it: {w, h}
+function layerPic(L) {
+  if (L.kind === "image") return (S.project.images || {})[L.image] || { w: 1, h: 1 };
+  const c = S.index.clips[L.clip_id];
+  return { w: c.display_w, h: c.display_h };
+}
+const layerName = (L) => (L.kind === "image" ? L.image : (S.index.clips[L.clip_id] || {}).file || L.clip_id);
+const isWindow = (L) => L.size < 0.995;
+// a layer on its lane: click = select, drag = move it in time, drag an edge = trim it.
+// It catches on the cuts, on the playhead and on both ends of the reel; Alt lets it move freely.
+function lyPointer(e, i) {
+  if (e.button !== 0) return;
+  e.preventDefault(); e.stopPropagation();
+  if (claudeBusy()) return;
+  const x0 = e.clientX, L0 = clone(S.plan.layers[i]), total = totalDur(S.plan), sp = L0.speed || 1, len0 = RC.layerDur(L0);
+  const mode = e.target.classList.contains("hdl") ? (e.target.classList.contains("l") ? "l" : "r") : "move";
+  const marks = [0, total, S.playhead, ...timeline(S.plan).map((x) => x.start)];
+  const near = (t, ev) => { if (ev.altKey) return t; const m = marks.reduce((b, x) => (Math.abs(x - t) < Math.abs(b - t) ? x : b)); return Math.abs(m - t) * S.pps < 7 ? m : t; };
+  const room = L0.kind === "image" ? 600 : S.index.clips[L0.clip_id].duration;   // how far the out-point can go
+  let moved = false, snapped = false;
+  const onMove = (ev) => {
+    const dx = ev.clientX - x0;
+    if (!moved && Math.abs(dx) < 4) return;
+    moved = true;
+    if (!snapped) { snap(); snapped = true; }
+    const dt = dx / S.pps, L = S.plan.layers[i];
+    if (mode === "move") {
+      let at = near(L0.at + dt, ev);
+      if (at === L0.at + dt) { const end = near(at + len0, ev); if (end !== at + len0) at = end - len0; }   // or its end catches
+      L.at = r2(clamp(at, 0, Math.max(0, total - len0)));
+    } else if (mode === "l") {   // the in-point moves with the edge: what was on screen at a moment stays on that moment
+      const d = clamp(near(L0.at + dt, ev) - L0.at, L0.kind === "image" ? -L0.at : Math.max(-L0.at, -L0.start / sp), len0 - 0.3);
+      L.at = r2(L0.at + d);
+      if (L0.kind === "image") L.end = r2(L0.end - d); else L.start = r2(L0.start + d * sp);
+    } else {
+      const d = clamp(near(L0.at + len0 + dt, ev) - (L0.at + len0), 0.3 - len0, Math.min(total - L0.at - len0, (room - L0.end) / sp));
+      L.end = r2(L0.end + d * sp);
+    }
+    S.sel = { kind: "ly", i };
+    drawTracks();
+    syncLive();
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
+    if (snapped) return afterEdit();
+    const L = S.plan.layers[i], len = RC.layerDur(L);
+    select({ kind: "ly", i });
+    if (S.playhead < L.at || S.playhead >= L.at + len) setPlayhead(L.at + Math.min(len / 2, Math.max(0.05, L.fade + 0.02)));   // on a moment where it is fully there
+  };
+  window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
+}
+// The settings of one layer. Where it sits in the frame is set on the live view itself (paintLayerBox).
+function layerView(i) {
+  const pl = S.plan, L = pl.layers[i], isImg = L.kind === "image", clip = isImg ? null : S.index.clips[L.clip_id];
+  const total = totalDur(pl), len = RC.layerDur(L), sp = L.speed || 1;
+  const set = (k, v, opts) => edit((p) => (p.layers[i][k] = v), opts);
+  const put = (patch) => edit((p) => Object.assign(p.layers[i], patch));
+  const shaped = !isImg && Math.abs(clip.display_w / clip.display_h - 9 / 16) > 0.01;   // its picture is not 9:16: something is cut, or it is shown whole
+  const whole = RC.layerWhole(L), win = isWindow(L), zoomOn = !whole && L.zoom !== "none";
+  const num = (value, step, min, max, fn) => h("input", { type: "number", step, min, max, value: Number(value).toFixed(2), onchange: (e) => fn(clamp(parseFloat(e.target.value) || 0, min, max)) });
+  let media, P = null;
+  if (isImg) media = h("div", { class: "src lyimg" }, h("img", { src: ((S.project.images || {})[L.image] || {}).url, alt: L.image }));
+  else { P = playerFor(L, "L" + i); P.follow = () => {}; media = h("div", { class: "src" }, P.video); }
+  return [
+    h("div", { class: "ihead" },
+      h("button", { class: "btn icon ghost", title: "חזרה לכל הקטעים (Esc)", onclick: () => select(null) }, icon("back")),
+      h("h2", {}, isImg ? "תמונה מעל התמונה" : "שכבה מעל התמונה"),
+      h("span", { class: "chip one", title: layerName(L) }, `${layerName(L)} · ${secs(len)}`),
+      h("button", { class: "btn icon ghost", title: "שכפול השכבה (D)", onclick: duplicateSel }, icon("copy")),
+      h("button", { class: "btn icon ghost danger", title: "מחיקת השכבה (Delete)", onclick: deleteSel }, icon("trash"))),
+    h("div", { class: "why" }, isImg ? "התמונה מופיעה מעל הסרטון. הקטעים שמתחתיה ממשיכים כרגיל." : "השכבה מכסה את התמונה, והקטעים שמתחתיה ממשיכים להישמע."),
+    h("div", { class: "piece" },
+      h("div", { class: "stack" }, h("div", { class: "srcwrap" }, media),
+        isImg ? null : h("div", { class: "row" },
+          h("button", { class: "btn sm", onclick: () => { P.video.currentTime = L.start; P.stopAt = L.end; P.video.play(); } }, icon("play", 12), "ניגון השכבה"),
+          h("button", { class: "btn sm", title: "השכבה תתחיל במקום שבו הנגן עומד", onclick: () => set("start", Math.min(r2(P.video.currentTime), L.end - 0.3 * sp)) }, "התחלה כאן"),
+          h("button", { class: "btn sm", title: "השכבה תסתיים במקום שבו הנגן עומד", onclick: () => set("end", Math.max(r2(P.video.currentTime), L.start + 0.3 * sp)) }, "סיום כאן")),
+        h("div", { class: "small muted", id: "lyhint" }, win ? "כדי למקם: גוררים את החלון בתצוגה החיה. גרירת פינה שלו משנה את הגודל." : "גרירת פינה של המסגרת בתצוגה החיה מקטינה את השכבה לחלון."),
+        h("div", { class: "small muted" }, "השכבה צמודה לתמונה שמתחתיה: כשמקצרים, מזיזים או מוחקים קטעים, היא זזה איתם.")),
+      h("div", { class: "stack" },
+        h("div", { class: "grid2" },
+          h("div", { class: "field" }, "מופיעה בשנייה", num(L.at, 0.05, 0, Math.max(0, total - RC.LAYER_MIN), (v) => set("at", v))),
+          isImg ? h("div", { class: "field" }, "נשארת (שניות)", num(len, 0.1, 0.3, 600, (v) => set("end", v))) : h("div", { class: "field" }, "מהירות", segc(SPEEDS, L.speed, (v) => set("speed", +v)))),
+        isImg ? h("div", { class: "row" }, h("button", { class: "btn sm", id: "lyalways", disabled: L.at <= 0.05 && L.at + len >= total - 0.05, title: "מתאים ללוגו: התמונה נשארת מההתחלה ועד הסוף, גם כשהסרטון מתארך או מתקצר", onclick: () => put({ at: 0, end: r2(total) }) }, "לאורך כל הסרטון"))
+          : h("div", { class: "grid2" },
+            h("div", { class: "field" }, "מתחילה בשנייה (בצילום)", num(L.start, 0.05, 0, clip.duration, (v) => set("start", Math.min(v, L.end - 0.3 * sp)))),
+            h("div", { class: "field" }, "מסתיימת בשנייה (בצילום)", num(L.end, 0.05, 0, clip.duration, (v) => set("end", Math.max(v, L.start + 0.3 * sp))))),
+        h("div", { class: "field", "data-f": "lymode" }, "איך היא מוצגת", segc([["full", "על כל המסך"], ["win", "בחלון"]], win ? "win" : "full",
+          (v) => { if ((v === "win") !== win) put(v === "win" ? { size: 0.4, x: 0.72, y: 0.22, corner: isImg ? 0 : 0.08 } : { size: 1, x: 0.5, y: 0.5, corner: 0 }); })),
+        win ? slider("גודל החלון", L.size, { min: 0.08, max: 1, step: 0.01, k: "lysize" }, (v) => set("size", v)) : null,
+        win ? slider("פינות מעוגלות", L.corner, { min: 0, max: 0.5, step: 0.01, k: "lycorner", show: (v) => (v ? pct(v * 2) : "ללא") }, (v) => set("corner", v)) : null,
+        shaped ? h("div", { class: "field", "data-f": "lyframe" }, "מסגור: איזה חלק מהתמונה נראה",
+          segc(Object.entries(REFRAME).filter(([k]) => k !== "track"), L.reframe, (v) => (v === "fit" ? put({ reframe: "fit", zoom: "none" }) : set("reframe", v)))) : null,
+        slider("עמעום בכניסה וביציאה", L.fade, { min: 0, max: 1, step: 0.05, k: "lyfade", show: (v) => (v ? secs(v) : "ללא") }, (v) => set("fade", v)),
+        !isImg && clip.has_audio ? sw("להשמיע גם את הסאונד של השכבה", L.keep_audio, (v) => set("keep_audio", v)) : null,
+        !isImg && clip.has_audio && L.keep_audio ? slider("עוצמת הסאונד", L.volume, { min: 0, max: 2, step: 0.05, k: "lyvol" }, (v) => set("volume", v)) : null,
+        isImg ? null : h("div", { class: "field", "data-f": "lylook" }, "צבע", segc(Object.entries(LOOKS).map(([k, v]) => [k, v[0]]), L.look, (v) => set("look", v))),
+        isImg || whole ? null : h("div", { class: "field", "data-f": "lyzoom" }, "זום", segc(ZOOMS, L.zoom, (v) => set("zoom", v))),
+        zoomOn ? slider("עוצמת הזום", L.zoom_amount, { min: 1.05, max: 3, step: 0.05, k: "lyzoomamt" }, (v) => set("zoom_amount", v)) : null)),
+  ];
+}
+/* The selected layer's frame, drawn over the live view while the playhead is on it: dragging it moves the
+   layer inside the picture, dragging a corner changes its size. A click on it plays, as anywhere on the view. */
+function paintLayerBox() {
+  const phone = $(".phone.live"), i = selLayer(), L = i == null ? null : S.plan.layers[i];
+  let box = $("#lybox");
+  const on = !!phone && !!L && S.view === "live" && !(S.live && S.live.playing) && S.playhead >= L.at - 1e-6 && S.playhead < L.at + RC.layerDur(L) + 1e-6;
+  if (!on) { if (box) box.remove(); return; }
+  if (!box || box.parentNode !== phone) {
+    if (box) box.remove();
+    box = h("div", { class: "lybox", id: "lybox", title: "גרירה מזיזה את השכבה · גרירת פינה משנה את הגודל" }, ["tl", "tr", "bl", "br"].map((c) => h("i", { class: "c " + c })));
+    box.addEventListener("pointerdown", lyBoxPointer);
+    box.addEventListener("click", (e) => e.stopPropagation());
+    phone.append(box);
+  }
+  const b = RCLive.math.boxOf(L, layerPic(L));
+  Object.assign(box.style, { left: `${b.x / 10.8}%`, top: `${b.y / 19.2}%`, width: `${b.w / 10.8}%`, height: `${b.h / 19.2}%` });
+}
+function lyBoxPointer(e) {
+  if (e.button !== 0) return;
+  e.preventDefault(); e.stopPropagation();
+  const i = selLayer();
+  if (i == null) return;
+  if (claudeBusy()) return toast(BUSY, true);
+  const view = $(".phone.live").getBoundingClientRect(), L0 = clone(S.plan.layers[i]), pic = layerPic(L0);
+  const b0 = RCLive.math.boxOf(L0, pic), x0 = e.clientX, y0 = e.clientY, corner = e.target.classList.contains("c");
+  const cx = (b0.x + b0.w / 2) / 1080, cy = (b0.y + b0.h / 2) / 1920;   // where its middle really is: the frame keeps it inside the picture
+  const shape = RC.layerWhole(L0) ? (pic.w / pic.h) / (9 / 16) : 1;      // how much wider than the frame's own shape
+  const r3 = (v) => Math.round(v * 1000) / 1000;
+  let moved = false;
+  const onMove = (ev) => {
+    if (!moved && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 3) return;
+    if (!moved) { snap(); moved = true; }
+    const L = S.plan.layers[i];
+    if (corner) {   // the middle stays where it is; the corner under the pointer says how large the window is
+      const px = Math.abs((ev.clientX - view.left) / view.width - cx), py = Math.abs((ev.clientY - view.top) / view.height - cy);
+      Object.assign(L, { x: r3(cx), y: r3(cy), size: Math.round(clamp(2 * Math.max(px, py * shape), 0.08, 1) * 100) / 100 });
+    } else {
+      const hw = b0.w / 2160, hh = b0.h / 3840;
+      let x = clamp(cx + (ev.clientX - x0) / view.width, hw, 1 - hw), y = clamp(cy + (ev.clientY - y0) / view.height, hh, 1 - hh);
+      if (!ev.altKey) { if (Math.abs(x - 0.5) < 0.02) x = 0.5; if (Math.abs(y - 0.5) < 0.012) y = 0.5; }   // the middle holds on a little; Alt = free
+      L.x = r3(x); L.y = r3(y);
+    }
+    paintLayerBox(); syncLive();
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
+    if (moved) afterEdit({ tl: false }); else togglePlay();
+  };
+  window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
+}
+
 // ================================================================== commands
 function segAt(t) {
   const tl = timeline(S.plan);
@@ -2040,6 +2283,11 @@ function duplicateSel() {
   if (!S.sel) return;
   if (S.sel.kind === "segs") return toast("שכפול עובד על קטע אחד");
   if (S.sel.kind === "seg") edit((p) => { const i = S.sel.i; p.segments.splice(i + 1, 0, clone(p.segments[i])); S.sel = { kind: "seg", i: i + 1 }; });
+  else if (S.sel.kind === "ly") edit((p) => {   // the copy comes right after, where there is room for it
+    const L = clone(p.layers[S.sel.i]), len = RC.layerDur(L);
+    L.at = r2(clamp(L.at + len, 0, Math.max(0, totalDur(p) - len)));
+    p.layers.push(L); S.sel = { kind: "ly", i: p.layers.length - 1 };
+  });
   else edit((p) => { const o = clone(p.overlays[S.sel.i]); const len = o.end - o.start; o.start = r2(o.end); o.end = r2(o.start + len); p.overlays.push(o); S.sel = { kind: "ov", i: p.overlays.length - 1 }; });
 }
 function deleteSel() {
@@ -2051,7 +2299,8 @@ function deleteSel() {
   } else if (S.sel.kind === "seg") {
     if (S.plan.segments.length <= 1) return toast("חייב להישאר לפחות קטע אחד");
     edit((p) => p.segments.splice(S.sel.i, 1), { dropOrphans: true });
-  } else edit((p) => { p.overlays.splice(S.sel.i, 1); S.sel = null; });  // deselect before the redraw, or the next text looks selected
+  } else if (S.sel.kind === "ly") edit((p) => { p.layers.splice(S.sel.i, 1); S.sel = null; });
+  else edit((p) => { p.overlays.splice(S.sel.i, 1); S.sel = null; });  // deselect before the redraw, or the next text looks selected
 }
 function addText() {
   const total = totalDur(S.plan), t = Math.min(S.playhead, Math.max(0, total - 1));
@@ -2060,7 +2309,19 @@ function addText() {
     S.sel = { kind: "ov", i: p.overlays.length - 1 }; S.tool = "text";
   });
 }
-function insertAtPlayhead(cid, start, end) {
+// footage or an image over the picture, from the playhead. Footage covers the frame; an image starts as a small window in a corner.
+function addLayer(base) {
+  if (claudeBusy()) return toast(BUSY, true);
+  const total = totalDur(S.plan), at = r2(clamp(S.playhead, 0, Math.max(0, total - 0.3)));
+  const L = { ...LAYER0, ...base, at };
+  if (L.kind === "image") Object.assign(L, { start: 0, end: 3, size: 0.3, x: 0.78, y: 0.14 });
+  else { const c = S.index.clips[L.clip_id]; L.start = r2(clamp(L.start, 0, Math.max(0, c.duration - 0.2))); L.end = r2(Math.min(c.duration, L.end)); }
+  L.end = r2(Math.min(L.end, L.start + (total - at)));
+  if (RC.layerDur(L) < RC.LAYER_MIN) return toast("הסמן בסוף הסרטון: אין שם מקום לשכבה");
+  edit((p) => { p.layers.push(L); S.sel = { kind: "ly", i: p.layers.length - 1 }; });
+  toast(L.kind === "image" ? "התמונה נוספה מעל התמונה. גוררים אותה בתצוגה החיה כדי למקם." : "נוסף מעל התמונה. הקטעים שמתחת ממשיכים להישמע.");
+}
+function insertPiece(cid, start, end) {
   const c = S.index.clips[cid];
   const i = segAt(S.playhead);
   const at = i < 0 ? S.plan.segments.length : i + 1;

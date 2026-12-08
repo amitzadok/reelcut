@@ -14,9 +14,10 @@ import pytest
 
 from reelcut import media
 from reelcut.export import export_bundle
-from reelcut.plan import Segment
+from reelcut.plan import Layer, Segment, layer_box
 from reelcut.captions import output_words
-from reelcut.render import BACK_DIM, BACK_H, BACK_W, FPS, Framing, crop_window, fit_height, frame_layout, render, render_segment, zoom_rect
+from reelcut.render import (BACK_DIM, BACK_H, BACK_W, FPS, Framing, corner_mask, crop_window, fit_height, frame_layout,
+                            layer_frames, render, render_segment, zoom_rect)
 from reelcut.track import STEP, Tracks, clean_target, track
 
 from conftest import (FH, FLEN, FW, GREEN, ITEM, SPEECH, STRIPES, TARGET, ZH, ZW, colour_xy, ff, footage_clips, item_xy,
@@ -298,6 +299,76 @@ def test_a_small_reel_renders(footage, index, tmp_path):
     assert (info.width, info.height) == (1080, 1920) and info.duration == pytest.approx(1.0, abs=0.1)
     assert (proj / "reel_cover.jpg").exists()
     assert (proj / "reel_post.txt").read_text(encoding="utf-8") == "בוקר טוב\n\n#reels #ים\n"
+
+
+# ------------------------------------------------------------------ layers over the picture
+def frames_of(path):
+    cap, out = cv2.VideoCapture(str(path)), []
+    while True:
+        ok, img = cap.read()
+        if not ok:
+            return out
+        out.append(img)
+
+
+def apart(a, b) -> float:
+    """How far two pictures are from each other: the mean difference of their levels, after a light blur."""
+    return float(np.abs(cv2.blur(a, (5, 5)).astype(int) - cv2.blur(b, (5, 5)).astype(int)).mean())
+
+
+def test_layers_are_shown_over_the_picture_and_heard_with_it(footage, index, tmp_path):
+    proj = tmp_path / "proj"
+    (proj / "images").mkdir(parents=True)
+    logo = np.zeros((100, 200, 4), np.uint8)
+    logo[:, :, :] = (200, 40, 220, 255)       # BGRA: a flat purple...
+    logo[:, 150:, 3] = 0                      # ...whose right quarter is see-through
+    cv2.imwrite(str(proj / "images" / "logo.png"), logo)
+    main = seg("c3", 0.0, 2.4, keep_audio=False)
+    cover = {"kind": "clip", "clip_id": "c2", "start": 0.5, "end": 1.3, "at": 0.5}                    # over the whole frame
+    window = {"kind": "clip", "clip_id": "c1", "start": 1.0, "end": 1.8, "at": 1.4, "reframe": "fit", "size": 0.5, "x": 0.7, "y": 0.25,
+              "corner": 0.12, "keep_audio": True}                                                     # a window, with its sound
+    image = {"kind": "image", "image": "logo.png", "end": 1.0, "at": 0.2, "size": 0.4, "x": 0.3, "y": 0.8, "fade": 0.3}
+    plain = render(make_plan([main], []), index, proj, proj / "plain.mp4", log=lambda m: None, preview=True)
+    out = render(make_plan([main], [], layers=[cover, window, image]), index, proj, proj / "layers.mp4", log=lambda m: None, preview=True)
+    a, b = frames_of(plain), frames_of(out)
+    assert len(a) == len(b) == 72
+
+    # the cover: exactly its frames show the other footage, the frames around it the main picture
+    alone = proj / "alone.mp4"
+    render_segment(Segment.model_validate(seg("c2", 0.5, 1.3, keep_audio=False, reframe="center")), index["clips"]["c2"], alone, tmp_path, preview=True)
+    c = frames_of(alone)
+    top = slice(0, 700)                       # the part of the frame the image is not on
+    assert layer_frames(Layer.model_validate(cover), 72) == (15, 24)
+    assert apart(b[14][top], a[14][top]) < 2 and apart(b[39][top], a[39][top]) < 2
+    for n in (15, 27, 38):
+        assert apart(b[n][top], c[n - 15][top]) < 4 and apart(b[n][top], a[n][top]) > 25
+
+    # the window: the whole wide picture in its own shape, where the plan puts it, with round corners
+    left, tp, w, h = layer_box(0.5, 0.7, 0.25, 1280, 720, 540, 960)
+    assert (left, tp, w, h) == (243, 164, 270, 152)
+    n = 50
+    src = frames_of(footage / "h.mp4")[30 + (n - 42)]
+    inside = b[n][tp + 20:tp + h - 20, left + 20:left + w - 20]
+    assert apart(inside, cv2.resize(src, (w, h), interpolation=cv2.INTER_AREA)[20:-20, 20:-20]) < 6
+    corner = (slice(tp, tp + 6), slice(left, left + 6))
+    assert apart(b[n][corner], a[n][corner]) < 4 and apart(b[n][tp:tp + 6, left + 100:left + 106], a[n][tp:tp + 6, left + 100:left + 106]) > 8
+    assert apart(b[41][tp:tp + h, left:left + w], a[41][tp:tp + h, left:left + w]) < 2          # one frame before it appears
+    assert corner_mask(270, 152, 0.12)[0, 0] == 0 and corner_mask(270, 152, 0.12)[76, 135] == 255 and corner_mask(270, 152, 0)[0, 0] == 255
+
+    # the image: its own colour where it is solid, the picture where it is see-through, fading in and out
+    left, tp, w, h = layer_box(0.4, 0.3, 0.8, 200, 100, 540, 960)
+    mid, clear = (tp + h // 2, left + w // 4), (tp + h // 2, left + w - 12)
+    solid = b[20][mid].astype(int)            # 0.47s after it appeared: past its fade
+    assert np.abs(solid - (200, 40, 220)).max() < 14, solid
+    assert np.abs(b[20][clear].astype(int) - c[5][clear].astype(int)).max() < 12    # under it: the cover, which is on by now
+    half = b[10][mid].astype(int)             # 0.13s in: less than half way through the fade
+    assert np.abs(half - a[10][mid]).max() > 15 and np.abs(half - solid).max() > 15
+    assert np.abs(b[5][mid].astype(int) - a[5][mid].astype(int)).max() < 8 and np.abs(b[37][mid].astype(int) - c[22][mid].astype(int)).max() < 12
+
+    # the sound: the main piece is silent, so the tone of the window is heard exactly while it is on
+    rms = loudness_over_time(out)[0]
+    assert max(rms(t) for t in (0.3, 0.8, 1.2)) < 0.002 and min(rms(t) for t in (1.5, 1.8, 2.0)) > 0.05 and rms(2.3) < 0.002
+    assert media.probe(plain).has_audio
 
 
 def tone_ratio(path, music_hz=1000.0, voice_hz=330.0) -> float:

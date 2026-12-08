@@ -794,6 +794,161 @@ const NAME = 'boker-bayam';
   await saved();
   check('and ⌘Z takes Claude\'s change back', (await page.evaluate(() => JSON.stringify(S.plan))) === planW);
 
+  // ---------------------------------------------------------------- over the picture: footage over speech, a window, a logo
+  {
+    await page.keyboard.press('Escape');
+    const layers = () => page.evaluate(() => JSON.parse(JSON.stringify(S.plan.layers)));
+    const hOf = (sel) => page.evaluate((q) => document.querySelector(q).getBoundingClientRect().height, sel);
+    // the playhead on second t, and the live view showing that moment with `n` layers over the picture
+    const seekL = async (t, n, pg = page) => {
+      await pg.evaluate((t) => setPlayhead(t), t);
+      await pg.waitForFunction((n) => { const d = S.live.debug(); return d.late.length > 0 && d.late.every((x) => x !== null && Math.abs(x) < 0.05) && d.layers.length === n && d.layers.every((x) => Math.abs(x.late) < 0.05); }, n, { timeout: 15000 });
+      await pg.waitForTimeout(250);
+    };
+    const pullL = async (sel, mx, my, free) => {
+      const b = await page.locator(sel).boundingBox(), x = b.x + b.width / 2, y = b.y + b.height / 2;
+      if (free) await page.keyboard.down('Alt');
+      await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x + mx, y + my, { steps: 6 }); await page.mouse.up();
+      if (free) await page.keyboard.up('Alt');
+      await page.waitForTimeout(250);
+    };
+    const nPieces = await clips(), tlPlain = await hOf('#tl');
+    await tool('media');
+    check('nothing about layers is on the timeline before there is one', (await page.locator('.track.h-over').count()) === 0 && (await layers()).length === 0);
+    await page.click('#addwhere .segc button:has-text("מעל התמונה")');
+    await seek(0.8);
+    await page.locator('.mclip:has-text("v.mp4") .mframe').first().click();
+    await page.waitForTimeout(400);
+    let ly = await layers();
+    check('a click on the raw footage puts it over the picture, at the playhead, without its sound', ly.length === 1 && ly[0].clip_id === 'c2' && Math.abs(ly[0].at - 0.8) < 0.011 && ly[0].size === 1 && ly[0].keep_audio === false && (await clips()) === nPieces, JSON.stringify(ly));
+    check('its lane appears, and the timeline grows to hold it', (await page.locator('.track.h-over .tly').count()) === 1 && Math.round((await hOf('#tl')) - tlPlain) === 30, `${tlPlain} -> ${await hOf('#tl')}`);
+    check('the new layer is selected and its settings are open', (await page.evaluate(() => S.sel.kind)) === 'ly' && (await page.locator('.ihead h2').innerText()) === 'שכבה מעל התמונה');
+    await seekL(1.3, 1);
+    lv = await live();
+    check('the live view draws it over the whole frame', lv.layers[0].box.w === 1080 && lv.layers[0].box.h === 1920 && lv.layers[0].alpha === 1, JSON.stringify(lv.layers));
+    await seek(0.9);
+    await page.evaluate(() => S.live.play());
+    await page.waitForTimeout(800);
+    lv = await live();
+    await page.evaluate(() => S.live.pause());
+    check('while playing the layer keeps time, silent, and the piece under it goes on sounding',
+      lv.layers.length === 1 && Math.abs(lv.layers[0].late) < 0.09 && lv.layers[0].level === 0 && lv.elements.some((e) => !e.key.startsWith('over:') && e.level > 0.3), JSON.stringify([lv.time, lv.layers, lv.elements.map((e) => [e.key, e.level])]));
+    // into a window, and around the frame by hand
+    await seekL(1.3, 1);
+    await page.click('[data-f="lymode"] button:has-text("בחלון")');
+    await page.waitForTimeout(300);
+    ly = await layers(); lv = await live();
+    const frameOf = () => page.evaluate(() => { const a = document.querySelector('#lybox').getBoundingClientRect(), b = document.querySelector('.phone.live').getBoundingClientRect(); return [(a.left - b.left) / b.width, (a.top - b.top) / b.height, a.width / b.width, a.height / b.height]; });
+    let fr = await frameOf();
+    check('as a window it is smaller, with round corners, and the live view draws it there', ly[0].size === 0.4 && ly[0].corner > 0 && lv.layers[0].box.w === 432 && lv.layers[0].box.h === 768, JSON.stringify(lv.layers[0].box));
+    check('a frame marks the window on the live view', Math.abs(fr[0] - lv.layers[0].box.x / 1080) < 0.02 && Math.abs(fr[1] - lv.layers[0].box.y / 1920) < 0.02 && Math.abs(fr[2] - 0.4) < 0.02, JSON.stringify(fr));
+    await pullL('#lybox', -36, 90, true);
+    const moved = (await layers())[0], lvMoved = (await live()).layers[0];
+    check('dragging the frame moves the window in the picture', moved.x < ly[0].x - 0.05 && moved.y > ly[0].y + 0.1 && lvMoved.box.x < lv.layers[0].box.x && lvMoved.box.y > lv.layers[0].box.y, JSON.stringify([ly[0].x, ly[0].y, moved.x, moved.y]));
+    await page.keyboard.press('Control+KeyZ');
+    check('one ⌘Z puts it back', (await layers())[0].x === ly[0].x && (await layers())[0].y === ly[0].y);
+    await page.keyboard.press('Control+Shift+KeyZ');
+    await pullL('#lybox .c.br', -24, -24);
+    check('dragging a corner of the frame changes its size', (await layers())[0].size < 0.4 && (await layers())[0].size > 0.1, String((await layers())[0].size));
+    // on its lane: moved in time, and trimmed from its end
+    const pps = await page.evaluate(() => S.pps);
+    ly = await layers();
+    await pullL('.tly', 40, 0, true);
+    check('dragging it along its lane moves it in time', Math.abs((await layers())[0].at - (ly[0].at + 40 / pps)) < 0.011, `${ly[0].at} -> ${(await layers())[0].at}`);
+    await pullL('.tly .hdl.r', -30, 0, true);
+    check('dragging its edge trims it', Math.abs((await layers())[0].end - (ly[0].end - 30 / pps)) < 0.011 && (await layers())[0].start === ly[0].start, `${ly[0].end} -> ${(await layers())[0].end}`);
+    // a logo: uploaded, kept for the next projects, over the whole reel
+    await page.locator('#images .switch').click();
+    await page.setInputFiles('#imgfile', `${MEDIA}/logo.png`);
+    await page.waitForFunction(() => S.plan.layers.length === 2, null, { timeout: 15000 });
+    await page.waitForTimeout(300);
+    p = await project();
+    check('an uploaded image goes over the picture as a small window, and is kept for the next projects',
+      !!p.images['logo.png'] && p.images['logo.png'].w === 300 && (await layers())[1].kind === 'image' && (await layers())[1].size < 0.5 && (await get('/api/brand/images')).images.some((b) => b.name === 'logo.png'), JSON.stringify(p.images));
+    await page.click('#lyalways');
+    await page.waitForTimeout(300);
+    const totalL = await page.evaluate(() => RC.totalDur(S.plan));
+    ly = await layers();
+    const tops = await page.locator('.tly').evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().top)));
+    check('"along the whole reel" lays it from the first frame to the last', ly[1].at === 0 && Math.abs(ly[1].end - totalL) < 0.011);
+    check('layers that are on screen together get a row each', tops.length === 2 && tops[0] !== tops[1] && Math.round((await hOf('#tl')) - tlPlain) === 54, JSON.stringify(tops));
+    // the layer is tied to the picture under it; the logo stays over everything
+    await page.evaluate(() => edit((pl) => { const tl = RC.timeline(pl); Object.assign(pl.layers[0], { x: 0.3, y: 0.48, start: 0.2, end: 0.2 + Math.min(1.5, tl[0].dur - 0.7), at: RC.r2(tl[0].start + 0.3) }); }));
+    ly = await layers();
+    await page.evaluate(() => edit((pl) => { pl.segments[0].start = RC.r2(pl.segments[0].start + 0.2); }));
+    let after = await layers();
+    check('when the piece under a layer is trimmed, the layer moves with its picture', Math.abs(after[0].at - (ly[0].at - 0.2)) < 0.011, `${ly[0].at} -> ${after[0].at}`);
+    check('and the logo still covers the whole reel', after[1].at === 0 && Math.abs(after[1].end - (totalL - 0.2)) < 0.011, JSON.stringify([after[1].at, after[1].end]));
+    await page.keyboard.press('Control+KeyZ');
+    await saved();
+    // the rendered video shows the same thing
+    await page.evaluate(() => doRender(true));
+    await idle();
+    p = await project();
+    const lyUrl = `${p.outputs.preview.url}?v=${p.outputs.preview.mtime}`, tWin = ly[0].at + 0.6, tLogo = 4.0;
+    await seekL(tWin, 2);
+    lv = await live();
+    const inBox = (b, fx, fy) => [(b.x + b.w * fx) / 1080, (b.y + b.h * fy) / 1920];
+    const WIN = [], LOGO = [];
+    // the window shows eight colour bars: the points are in the middle of bars, where half a pixel does not change the colour
+    for (const fy of [0.3, 0.4, 0.5, 0.6]) for (const fx of [0.1875, 0.3125, 0.4375, 0.5625, 0.6875]) WIN.push(inBox(lv.layers[0].box, fx, fy));
+    for (const fy of [0.4, 0.5, 0.6]) for (const fx of [0.35, 0.5, 0.65]) LOGO.push(inBox(lv.layers[1].box, fx, fy));
+    const winLive = await liveColours(WIN), gridLive = await liveColours(), winFile = await fileColours(lyUrl, tWin, WIN), gridFile = await fileColours(lyUrl, tWin);
+    const underFile = await fileColours(lyUrl, ly[0].at + (ly[0].end - ly[0].start) + 0.3, WIN);   // the same place, after the layer has gone
+    check('the preview with layers is fresh', p.outputs.preview.key === p.render_key);
+    check('the window in the rendered video is the window of the live view', apart(winLive, winFile) < 8 && apart(winFile, underFile) > 30, `${apart(winLive, winFile).toFixed(1)} levels apart (without it: ${apart(winFile, underFile).toFixed(1)})`);
+    check('and so is the picture around it', apart(gridLive, gridFile) < 8, `${apart(gridLive, gridFile).toFixed(1)} levels apart`);
+    await seekL(tLogo, 1);
+    const logoLive = await liveColours(LOGO), logoFile = await fileColours(lyUrl, tLogo, LOGO);
+    const yellow = (px) => px.every((c) => Math.abs(c[0] - 250) < 22 && Math.abs(c[1] - 210) < 22 && Math.abs(c[2] - 40) < 30);
+    check('the logo has its own colours, in the live view and in the video', yellow(logoLive) && yellow(logoFile) && apart(logoLive, logoFile) < 8, JSON.stringify([logoLive[4], logoFile[4]]));
+    const cornerPt = [inBox(lv.layers.find((x) => x.i === 1).box, 0.04, 0.04)];
+    check('its see-through corners show the picture under it', !yellow(await liveColours(cornerPt)) && apart(await liveColours(cornerPt), await fileColours(lyUrl, tLogo, cornerPt)) < 12);
+    await seekL(tWin, 2);
+    await shot('11c-layers');
+    // without WebGL the layers are drawn all the same
+    const flatL = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+    flatL.on('pageerror', (e) => errs.push('no WebGL: ' + String(e)));
+    await flatL.addInitScript(() => {
+      const get = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (kind, ...rest) { return /webgl/i.test(kind) ? null : get.call(this, kind, ...rest); };
+    });
+    await flatL.goto(`${BASE}/#/p/${NAME}`);
+    await flatL.waitForFunction(() => typeof S !== 'undefined' && S.live && !liveWait(), null, { timeout: 120000 });
+    await seekL(tWin, 2, flatL);
+    const flL = await flatL.evaluate(({ win, grid }) => ({ webgl: S.live.debug().webgl, win: S.live.pixels(win), grid: S.live.pixels(grid) }), { win: WIN, grid: GRID });
+    await flatL.close();
+    check('without WebGL the layers are drawn too', !flL.webgl && apart(flL.win, winFile) < 10 && apart(flL.grid, gridFile) < 10, `${apart(flL.win, winFile).toFixed(1)} and ${apart(flL.grid, gridFile).toFixed(1)} levels apart`);
+    // Claude knows layers: asked for B-roll over the speech, it adds one by the footage it goes over, and leaves the others alone
+    ly = await layers();
+    const want = await page.evaluate(() => { const tl = RC.timeline(S.plan), k = S.plan.segments.map((s) => s.clip_id).lastIndexOf('c1'), s = S.plan.segments[k]; return tl[k].start + 0.5 / (s.speed || 1); });
+    await tool('chat');
+    await page.fill('.composer textarea', 'תוסיף בי-רול מעל הדיבור בסוף');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.msg.ai:has-text("שכב")', { timeout: 60000 });
+    await page.waitForTimeout(400);
+    after = await layers();
+    check('Claude, told about layers, adds one', (await page.locator('.msg.ai').last().innerText()).includes('הוספתי שכבת בי-רול') && after.length === 3, `${after.length} layers`);
+    check('the clean-up puts it on the moment of the footage Claude named', after.length === 3 && after[2].clip_id === 'c2' && Math.abs(after[2].at - want) < 0.011 && after[2].over_clip === null, JSON.stringify([want, after[2]]));
+    check('and the layers that were there stay as they were', JSON.stringify(after.slice(0, 2)) === JSON.stringify(ly));
+    await page.keyboard.press('Control+KeyZ');
+    await saved();
+    // duplicate and delete; a layer goes with the piece it lies on
+    await page.locator('.tly').first().click();
+    await page.keyboard.press('KeyD');
+    after = await layers();
+    check('D makes a copy of the layer right after it', after.length === 3 && Math.abs(after[2].at - (ly[0].at + (ly[0].end - ly[0].start))) < 0.011, JSON.stringify(after.map((x) => x.at)));
+    await page.keyboard.press('Delete');
+    check('Delete removes the selected layer only', (await layers()).length === 2 && (await clips()) === nPieces);
+    await page.locator('.tclip').first().click();
+    await page.keyboard.press('Delete');
+    check('deleting a piece takes the layer that lay on it along, and says so', (await layers()).length === 1 && (await layers())[0].kind === 'image' && (await toastText()).includes('השכבה'), await toastText());
+    await page.keyboard.press('Control+KeyZ');
+    check('⌘Z brings the piece back with its layer', (await layers()).length === 2 && (await clips()) === nPieces);
+    await page.keyboard.press('Escape');
+    await saved();
+  }
+
   // ---------------------------------------------------------------- post: CSV import, learning, export
   await tool('post');
   await page.setInputFiles('#csvfile', `${MEDIA}/posts.csv`);

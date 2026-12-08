@@ -146,7 +146,18 @@ class Project:
         targets = {cid: t for cid, t in (m.get("targets") or {}).items() if cid in tracked}
         payload = {"segments": segs, "overlays": d["overlays"], "captions": d["captions"], "fade_in": d["fade_in"],
                    "fade_out": d["fade_out"], "words": words, "style": self.style(), "music": music, "targets": targets}
+        if d["layers"]:  # only then, so the key of an edit without layers stays what it was
+            payload["layers"] = [{k: v for k, v in x.items() if k not in ("over_clip", "over_time")} for x in d["layers"]]
         return hashlib.sha1(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+    def images(self) -> dict:
+        """The images uploaded to this project (logos, stickers): {file name: {"w", "h"}}."""
+        known = self.meta().get("images") or {}
+        return {n: v for n, v in known.items() if (self.dir / "images" / n).is_file()}
+
+    def add_image(self, path: Path, size: tuple) -> None:
+        with self.edit_meta() as m:
+            m.setdefault("images", {})[path.name] = {"w": int(size[0]), "h": int(size[1])}
 
     def mark_rendered(self, kind: str, key: str) -> None:
         with self.edit_meta() as m:

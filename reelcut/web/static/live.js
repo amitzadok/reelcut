@@ -4,7 +4,8 @@
    The picture is drawn on a canvas from <video> elements that hold light copies of the raw clips
    (proxies): crop, zoom, colour look, transitions and a wide picture shown whole over its own
    blurred picture are done in a WebGL shader with the formulas of the renderer (reelcut/render.py,
-   ffmpeg's xfade). Texts and subtitles are HTML laid
+   ffmpeg's xfade). What the edit puts over the picture (footage over speech, a window, a logo) is
+   drawn on top of that, each layer in its own box. Texts and subtitles are HTML laid
    over the canvas, in the 1080x1920 coordinates of the subtitle file. Sound goes through Web
    Audio: a gain per piece, the music with its own level, lowered while someone speaks.
 
@@ -17,7 +18,7 @@
   else root.RCLive = api;
 })(typeof self !== "undefined" ? self : this, function (RC) {
   "use strict";
-  const W = 1080, H = 1920;
+  const W = 1080, H = 1920, FPS = 30;
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   const LOOKS = ["none", "warm", "cool", "bw", "vivid", "cinematic", "vintage"];  // rows of /api/looks.png (render.LOOK_ORDER)
   const LUT_N = 16;
@@ -136,13 +137,70 @@
     if (anim === "none") return { opacity: 1, scale: 1, dy: 0 };
     return { opacity: ramp(0.15, 0.15), scale: 1, dy: 0 };
   }
+  // ---- layers over the picture
+  /* Where a layer's window sits in a frame of fw x fh: {x, y, w, h} in pixels, even sizes. size: its width
+     as a part of the frame's width; x, y: its middle; aw:ah: its shape (plan.layer_box). */
+  function layerBox(size, x, y, aw, ah, fw, fh) {
+    fw = fw || W; fh = fh || H;
+    let w = Math.min(fw, Math.max(2, Math.floor(size * fw / 2 + 0.5) * 2));
+    let h = Math.max(2, Math.floor(w * ah / aw / 2 + 0.5) * 2);
+    if (h > fh) { h = fh; w = Math.min(fw, Math.max(2, Math.floor(h * aw / ah / 2 + 0.5) * 2)); }
+    return { x: Math.floor(clamp(x * fw - w / 2, 0, fw - w) + 0.5), y: Math.floor(clamp(y * fh - h / 2, 0, fh - h) + 0.5), w, h };
+  }
+  // the box of layer L; pic: {w, h} of its picture (the clip as it is seen, or the image)
+  const boxOf = (L, pic) => (RC.layerWhole(L) ? layerBox(L.size ?? 1, L.x ?? 0.5, L.y ?? 0.5, pic.w, pic.h) : layerBox(L.size ?? 1, L.x ?? 0.5, L.y ?? 0.5, W, H));
+  const FULL = { x: 0, y: 0, w: 1, h: 1 };
+  // the radius of a window's corners, in its own pixels (render.corner_mask)
+  const cornerRadius = (corner, w, h) => Math.min((corner || 0) * w, w / 2, h / 2);
+  /* When a layer is on screen in a reel of `total` seconds, to the frame: {start, end}, or null when it
+     starts after the end (render.layer_frames). */
+  function layerSpan(L, total) {
+    const f0 = Math.max(0, Math.floor(L.at * FPS + 0.5)), n = Math.max(1, Math.floor(RC.layerDur(L) * FPS + 0.5));
+    const m = Math.min(n, Math.floor(total * FPS + 0.5) - f0);
+    return m > 0 ? { start: f0 / FPS, end: (f0 + m) / FPS } : null;
+  }
+  // how solid a layer is t seconds after it appeared: 1, or less inside its fades (plan.Layer.alpha_at).
+  // d: how long it is on screen, when the end of the reel cut it short.
+  function layerAlpha(L, t, d) {
+    d = d ?? RC.layerDur(L);
+    const f = Math.min(L.fade || 0, d / 2);
+    if (t < 0 || t >= d) return 0;
+    return f <= 1e-6 ? 1 : clamp(Math.min(t / f, (d - t) / f), 0, 1);
+  }
+  // the picture of a layer as a piece, for everything that frames and zooms pieces (plan.Layer.as_segment)
+  function layerSeg(L) {
+    const whole = RC.layerWhole(L);
+    return { clip_id: L.clip_id, start: L.start, end: L.end, speed: L.speed || 1, reframe: whole ? "center" : L.reframe || "auto",
+      zoom: whole ? "none" : L.zoom || "none", zoom_amount: L.zoom_amount ?? 1.15, zoom_x: L.zoom_x ?? 0.5, zoom_y: L.zoom_y ?? 0.5, look: L.look || "none" };
+  }
+  // how solid the pixel at (px, py) of a w x h window with corners of radius `rad` is (render.corner_mask, the shader's edge)
+  function cornerAlpha(px, py, w, h, rad) {
+    if (rad <= 0) return 1;
+    const qx = Math.abs(px - w / 2) - (w / 2 - rad), qy = Math.abs(py - h / 2) - (h / 2 - rad);
+    return clamp(0.5 - (Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - rad), 0, 1);
+  }
+  /* Which video element of its clip plays each layer: layers that are on screen together, or right after
+     one another, get different ones (each has to be on its mark before it comes on); the rest share. */
+  function layerSlots(pl) {
+    const out = [], free = {};   // free[clip][slot]: when that element is done with its last layer
+    (pl.layers || []).map((L, k) => [L, k]).filter(([L]) => L.kind !== "image").sort((a, b) => a[0].at - b[0].at)
+      .forEach(([L, k]) => {
+        const f = (free[L.clip_id] = free[L.clip_id] || []);
+        let n = f.findIndex((t) => t + 1 <= L.at);
+        if (n < 0) n = f.length;
+        f[n] = L.at + RC.layerDur(L);
+        out[k] = n;
+      });
+    return out;
+  }
   // one element per raw clip, and a second one where two neighbouring pieces come from the same clip
   function slots(pl) {
     const out = [];
     pl.segments.forEach((s, i) => out.push(i > 0 && pl.segments[i - 1].clip_id === s.clip_id ? 1 - out[i - 1] : 0));
     return out;
   }
-  const math = { cropWindow, followsSubject, showsWhole, fitHeight, blur5, backdrop, BACK_W, BACK_H, along, zoomAt, zoomRect, zoomFocus, stretch, layout, fades, duck, pose, slots, KINDS, LOOKS };
+  const math = { cropWindow, followsSubject, showsWhole, fitHeight, blur5, backdrop, BACK_W, BACK_H, along, zoomAt, zoomRect, zoomFocus, stretch, layout, fades, duck, pose, slots,
+    layerBox, boxOf, layerSpan, layerAlpha, layerSeg, layerSlots, cornerAlpha, cornerRadius, FPS, KINDS, LOOKS };
 
   // ================================================================== the shader
   const VERT = "attribute vec2 pos; varying vec2 v; void main() { v = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5); gl_Position = vec4(pos, 0.0, 1.0); }";
@@ -214,6 +272,39 @@ void main() {
   }
   gl_FragColor = vec4(c * fade, 1.0);
 }`;
+  /* A layer: one textured box over the picture. box: where it sits (parts of the frame); r: the part of its
+     picture that fills it; px: its size and rad its corner radius, in the frame's pixels; sc: screen pixels
+     for one of those. */
+  const VERT_L = "attribute vec2 pos; uniform vec4 box; varying vec2 v; void main() { v = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5); vec2 q = box.xy + v * box.zw; gl_Position = vec4(q.x * 2.0 - 1.0, 1.0 - q.y * 2.0, 0.0, 1.0); }";
+  const FRAG_L = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying vec2 v;
+uniform sampler2D A, LUT;
+uniform vec4 r;
+uniform vec2 px;
+uniform float la, lut, alpha, fade, rad, sc;
+const float N = ${LUT_N}.0;
+const float ROWS = ${LOOKS.length}.0;
+vec3 look(vec3 c, float row) {
+  if (lut < 0.5 || row < 0.5) return c;
+  c = clamp(c, 0.0, 1.0);
+  float bl = c.b * (N - 1.0), b0 = floor(bl), b1 = min(b0 + 1.0, N - 1.0);
+  float x = (c.r * (N - 1.0) + 0.5) / (N * N), y = (row * N + c.g * (N - 1.0) + 0.5) / (N * ROWS);
+  return mix(texture2D(LUT, vec2(x + b0 / N, y)).rgb, texture2D(LUT, vec2(x + b1 / N, y)).rgb, bl - b0);
+}
+void main() {
+  vec4 c = texture2D(A, r.xy + v * r.zw);
+  float a = c.a * alpha;
+  if (rad > 0.0) {
+    vec2 q = abs(v - 0.5) * px - (px * 0.5 - rad);
+    a *= clamp(0.5 - (length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad) * sc, 0.0, 1.0);
+  }
+  gl_FragColor = vec4(look(c.rgb, la) * fade, a);
+}`;
 
   // ================================================================== the player
   /* opts: onTime(t), onState(), framing(seg) -> Promise<{points}>, looksUrl */
@@ -237,6 +328,10 @@ void main() {
     doc.body.append(poolEl);
 
     let pl = null, tl = [], total = 0, slot = [], clips = {}, info = {}, style = null, targets = {};
+    // what is over the picture: the layers, which element plays each, their pictures as pieces, when each is on screen, their order in time
+    let layers = [], lslot = [], lsegs = [], spans = [], lorder = [], tops = [];
+    let images = {};          // the uploaded images: name -> {w, h, url}
+    const pics = new Map();   // an uploaded image, ready to draw: name -> {url, img, ok, tex, cv, size}
     let music = { on: false, volume: 0.35 };
     let sources = { clips: {}, music: null };
     let T = 0, playing = false, waiting = false, raf = 0, drawQueued = false, lastNow = 0, waitSince = 0, dead = false;
@@ -249,15 +344,24 @@ void main() {
     let frameTimer = 0, frameBusy = 0;
 
     // ---------------------------------------------------------------- drawing surface
-    let gl = null, g2 = null, U = {}, lutTex = null, lutOk = false, blank = null;
+    let gl = null, g2 = null, U = {}, UL = {}, prog = null, progL = null, lutTex = null, lutOk = false, blank = null;
     try { gl = canvas.getContext("webgl", { alpha: false, antialias: false, preserveDrawingBuffer: true }); } catch { gl = null; }
     if (gl) {
       const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
       try {
-        const prog = gl.createProgram();
-        gl.attachShader(prog, sh(gl.VERTEX_SHADER, VERT)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FRAG));
-        gl.linkProgram(prog);
-        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+        const build = (vs, fs) => {
+          const pr = gl.createProgram();
+          gl.attachShader(pr, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, fs));
+          gl.bindAttribLocation(pr, 0, "pos");   // both programs draw the same square
+          gl.linkProgram(pr);
+          if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
+          return pr;
+        };
+        progL = build(VERT_L, FRAG_L);
+        gl.useProgram(progL);
+        for (const n of ["A", "LUT", "box", "r", "px", "la", "lut", "alpha", "fade", "rad", "sc"]) UL[n] = gl.getUniformLocation(progL, n);
+        gl.uniform1i(UL.A, 0); gl.uniform1i(UL.LUT, 2);
+        prog = build(VERT, FRAG);
         gl.useProgram(prog);
         gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
@@ -312,8 +416,11 @@ void main() {
     }
     function drop(e) { try { e.el.pause(); e.el.removeAttribute("src"); e.el.load(); } catch {} e.el.remove(); if (e.tex && gl) gl.deleteTexture(e.tex); if (e.bgTex && gl) gl.deleteTexture(e.bgTex); }
     // the element that plays piece i (made when first needed), or null while its proxy is not there
-    function elemFor(i) {
-      const s = pl.segments[i], key = `${s.clip_id}#${slot[i]}`, src = (sources.clips[s.clip_id] || {}).src;
+    const elemFor = (i) => element(`${pl.segments[i].clip_id}#${slot[i]}`, pl.segments[i].clip_id);
+    // the element that plays the footage of layer k: its own, since the same clip may be playing underneath
+    const layerElem = (q) => element(`over:${layers[q].clip_id}#${lslot[q] || 0}`, layers[q].clip_id);
+    function element(key, cid) {
+      const src = (sources.clips[cid] || {}).src;
       if (!src) return null;
       let e = pool.get(key);
       if (e && e.src !== src) { drop(e); pool.delete(key); e = null; }
@@ -407,8 +514,10 @@ void main() {
       for (const [key, f] of frames) if (f && f[k] && key.startsWith(pre)) found = f[k];
       return found;
     }
-    function windowOf(i, tSrc) {
-      const s = pl.segments[i], c = info[s.clip_id] || { display_w: 9, display_h: 16 };
+    const windowOf = (i, tSrc) => windowFor(pl.segments[i], tSrc);
+    const shownOf = (i, tSrc, u) => shownFor(pl.segments[i], tSrc, u);
+    function windowFor(s, tSrc) {
+      const c = info[s.clip_id] || { display_w: 9, display_h: 16 };
       const r = cropWindow(c.display_w, c.display_h, s.reframe);
       if (!followsSubject(c.display_w, c.display_h, s.reframe)) return r;
       const pts = pathOf(s, "points");
@@ -416,8 +525,8 @@ void main() {
       return r;
     }
     // what fills the screen: the 9:16 window, zoomed in as far as the piece is at `u` (0..1) of its length
-    function shownOf(i, tSrc, u) {
-      const s = pl.segments[i], base = windowOf(i, tSrc);
+    function shownFor(s, tSrc, u) {
+      const base = windowFor(s, tSrc);
       if (s.zoom === "none") return base;
       const pts = s.reframe === "track" ? pathOf(s, "focus") : null;
       const item = pts && pts.length ? { x: along(pts, tSrc), y: along(pts.map((q) => [q[0], q[2]]), tSrc) } : null;
@@ -429,7 +538,8 @@ void main() {
       frameTimer = setTimeout(() => {
         if (dead || !pl) return;
         const cur = layout(pl, tl, T).a;
-        const want = pl.segments.map((s, i) => [s, i]).filter(([s]) => { const c = info[s.clip_id]; return c && asksServer(s, c) && !frames.has(frameKey(s)); })
+        const want = pl.segments.map((s, i) => [s, i]).concat(lsegs.filter(Boolean).map((s) => [s, cur]))
+          .filter(([s]) => { const c = info[s.clip_id]; return c && asksServer(s, c) && !frames.has(frameKey(s)); })
           .sort((x, y) => Math.abs(x[1] - cur) - Math.abs(y[1] - cur));
         const next = () => {
           if (dead || frameBusy >= 2 || !want.length) return;
@@ -553,22 +663,79 @@ void main() {
       }
       e.bgKey = key;
     }
-    function layer(i) {
-      const e = elemFor(i), want = srcTime(i, T), s = pl.segments[i];
-      if (!e) return null;
+    // Take the frame element e shows now, when it really is on its piece (in-point `from`) and near `want`
+    // (not still on its way there). Returns whether the frame it holds is close enough to `want` to show.
+    function fresh(e, want, from) {
       const m = e.el;
-      // a new frame is taken only when the element really is on this piece (not still on its way to it)
-      if (ready(e) && m.videoWidth && m.currentTime >= s.start - 0.03 && Math.abs(m.currentTime - want) < 0.3) {
+      if (ready(e) && m.videoWidth && m.currentTime >= from - 0.03 && Math.abs(m.currentTime - want) < 0.3) {
         if (gl) {
           if (!e.tex) e.tex = newTex();
           gl.bindTexture(gl.TEXTURE_2D, e.tex);
           try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, m); e.texT = m.currentTime; } catch {}
         } else e.texT = m.currentTime;
       }
-      if (Math.abs(e.texT - want) > 0.3) return null;
+      return Math.abs(e.texT - want) <= 0.3;
+    }
+    function layer(i) {
+      const e = elemFor(i), want = srcTime(i, T), s = pl.segments[i];
+      if (!e || !fresh(e, want, s.start)) return null;
       const u = tl[i].dur > 0 ? (T - tl[i].start) / tl[i].dur : 0, fit = fitOf(i);
       if (fit) background(e, windowOf(i, want));   // the whole picture, no zoom: its window is its background
       return { e, rect: fit ? { x: 0, y: 0, w: 1, h: 1 } : shownOf(i, want, u), fit, look: Math.max(0, LOOKS.indexOf(s.look)) };
+    }
+    // ---- what is over the picture
+    // seconds since layer q came on, or -1 when it is not on screen now (the last frame stays when the reel is over)
+    function since(q) {
+      const sp = spans[q], now = Math.min(T, total - 0.5 / FPS);
+      return sp && now >= sp.start && now < sp.end ? now - sp.start : -1;
+    }
+    // an uploaded image, loaded once
+    function pic(name) {
+      const url = (images[name] || {}).url;
+      if (!url) return null;
+      let p = pics.get(name);
+      if (p && p.url !== url) { if (p.tex && gl) gl.deleteTexture(p.tex); p = null; }
+      if (!p) {
+        p = { url, img: new Image(), ok: false, tex: null, cv: null, size: "" };
+        p.img.onload = () => { p.ok = true; if (!dead) queueDraw(); };
+        p.img.src = url;
+        pics.set(name, p);
+      }
+      return p;
+    }
+    // the image at the size of its window on the canvas, bw x bh (made again when the window changes size)
+    function sized(p, bw, bh) {
+      const size = `${bw}x${bh}`;
+      if (p.size === size) return;
+      if (!p.cv) p.cv = doc.createElement("canvas");
+      p.cv.width = bw; p.cv.height = bh;
+      const g = p.cv.getContext("2d");
+      g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
+      g.drawImage(p.img, 0, 0, bw, bh);
+      if (gl) {
+        if (!p.tex) p.tex = newTex();
+        gl.bindTexture(gl.TEXTURE_2D, p.tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, p.cv);
+      }
+      p.size = size;
+    }
+    // layer q as it is drawn at this moment, or null when it is not on screen or its picture is not there yet
+    function over(q) {
+      const L = layers[q], t = since(q);
+      if (t < 0) return null;
+      const sp = spans[q], alpha = layerAlpha(L, t, sp.end - sp.start), cv = surface();
+      if (L.kind === "image") {
+        const p = pic(L.image), im = images[L.image];
+        if (!p || !p.ok) return null;
+        const box = boxOf(L, { w: im.w || p.img.naturalWidth, h: im.h || p.img.naturalHeight });
+        sized(p, Math.max(1, Math.round(box.w * cv.width / W)), Math.max(1, Math.round(box.h * cv.height / H)));
+        return { q, box, alpha, rect: FULL, look: 0, rad: cornerRadius(L.corner, box.w, box.h), p, late: 0 };
+      }
+      const c = info[L.clip_id], e = c ? layerElem(q) : null, want = L.start + t * (L.speed || 1);
+      if (!e || !fresh(e, want, L.start)) return null;
+      const box = boxOf(L, { w: c.display_w, h: c.display_h }), dur = RC.layerDur(L);
+      return { q, box, alpha, rect: RC.layerWhole(L) ? FULL : shownFor(lsegs[q], want, dur > 0 ? clamp(t / dur, 0, 1) : 0),
+        look: Math.max(0, LOOKS.indexOf(L.look)), rad: cornerRadius(L.corner, box.w, box.h), e, late: e.texT - want };
     }
     function draw() {
       drawQueued = false;
@@ -576,6 +743,7 @@ void main() {
       drawTexts();
       const lay = layout(pl, tl, T);
       const A = layer(lay.a), B = lay.b >= 0 ? layer(lay.b) : null;
+      tops = layers.map((L, q) => over(q)).filter(Boolean);   // in the plan's order: a later layer lies over an earlier one
       if (!A && !B) return;                       // nothing new to show: the last picture stays
       const fd = fades(pl, total, T).picture;
       const first = A || B, second = A && B ? B : null;
@@ -596,6 +764,22 @@ void main() {
         gl.uniform1f(U.lut, lutOk ? 1 : 0);
         gl.uniform1i(U.kind, kind); gl.uniform1f(U.p, second ? lay.p : 0); gl.uniform1f(U.fade, fd);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        if (tops.length) {
+          gl.useProgram(progL);
+          gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+          gl.uniform1f(UL.lut, lutOk ? 1 : 0); gl.uniform1f(UL.fade, fd); gl.uniform1f(UL.sc, canvas.width / W);
+          gl.activeTexture(gl.TEXTURE0);
+          for (const O of tops) {
+            gl.bindTexture(gl.TEXTURE_2D, (O.p ? O.p.tex : O.e.tex) || blank);
+            gl.uniform4f(UL.box, O.box.x / W, O.box.y / H, O.box.w / W, O.box.h / H);
+            gl.uniform4f(UL.r, O.rect.x, O.rect.y, O.rect.w, O.rect.h);
+            gl.uniform2f(UL.px, O.box.w, O.box.h);
+            gl.uniform1f(UL.rad, O.rad); gl.uniform1f(UL.la, O.look); gl.uniform1f(UL.alpha, O.alpha);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          }
+          gl.disable(gl.BLEND);
+          gl.useProgram(prog);
+        }
       } else {
         const cw = g2.canvas.width, ch = g2.canvas.height;
         const put = (L, alpha) => {
@@ -610,6 +794,19 @@ void main() {
         };
         put(first, 1);
         if (second) put(second, lay.p);
+        for (const O of tops) {
+          const bx = O.box.x / W * cw, by = O.box.y / H * ch, bw = O.box.w / W * cw, bh = O.box.h / H * ch, r = O.rad / W * cw;
+          g2.save();
+          g2.globalAlpha = O.alpha;
+          if (r > 0) {
+            g2.beginPath(); g2.moveTo(bx + r, by);
+            g2.arcTo(bx + bw, by, bx + bw, by + bh, r); g2.arcTo(bx + bw, by + bh, bx, by + bh, r); g2.arcTo(bx, by + bh, bx, by, r); g2.arcTo(bx, by, bx + bw, by, r);
+            g2.closePath(); g2.clip();
+          }
+          if (O.p) g2.drawImage(O.p.img, bx, by, bw, bh);
+          else { const m = O.e.el; g2.drawImage(m, O.rect.x * m.videoWidth, O.rect.y * m.videoHeight, O.rect.w * m.videoWidth, O.rect.h * m.videoHeight, bx, by, bw, bh); }
+          g2.restore();
+        }
         g2.globalAlpha = 1 - fd; g2.fillStyle = "#000"; g2.fillRect(0, 0, cw, ch); g2.globalAlpha = 1;
       }
     }
@@ -627,6 +824,14 @@ void main() {
         e.live = false; e.pre = -1;
         if (!e.el.paused) e.el.pause();
         aim(e, srcTime(i, T));
+      }
+      for (const q of lorder) {
+        const t = since(q), e = t < 0 ? null : layerElem(q);
+        if (!e || need.has(e)) continue;
+        need.add(e);
+        e.live = false; e.pre = -1;
+        if (!e.el.paused) e.el.pause();
+        aim(e, layers[q].start + t * (layers[q].speed || 1));
       }
       for (const e of pool.values()) if (!need.has(e)) { e.live = false; e.aim = null; e.pre = -1; if (!e.el.paused) e.el.pause(); }
       if (mus && !mus.el.paused) mus.el.pause();
@@ -684,23 +889,27 @@ void main() {
       // the piece that comes next: on its mark before the cut
       if (i + 1 < n) {
         const j = i + 1, sj = pl.segments[j], spj = sj.speed || 1, ej = elemFor(j), gap = tl[j].start - T;
-        if (ej && !live.has(ej) && !ej.failed) {
-          const m = ej.el;
-          if (gap > PRE) {  // far ahead: wait near the in-point, paused
-            ej.live = false; ej.pre = -1;
-            if (!m.paused) m.pause();
-            aim(ej, Math.max(0, sj.start - PRE * spj));
-          } else {
-            const wantj = sj.start - gap * spj - 0.012;   // a hair late rather than early: nothing from before the in-point is ever shown
-            ej.live = true; ej.aim = null;
-            if (m.readyState >= 2 && !m.seeking) {
-              if (wantj < 0) { if (!m.paused) m.pause(); if (Math.abs(m.currentTime - sj.start) > 0.02) m.currentTime = sj.start; }
-              else if (ej.pre !== j) { ej.pre = j; if (Math.abs(m.currentTime - wantj) > 0.25) m.currentTime = wantj + 0.06 * spj; }
-              else steer(ej, wantj, spj);
-            }
-            live.set(ej, 0);
-          }
+        if (ej && !live.has(ej) && !ej.failed && lead(ej, j, sj.start, spj, gap)) live.set(ej, 0);
+      }
+      // what is over the picture: its footage follows the clock, and is on its mark before it comes on
+      const taken = new Set();
+      for (const q of lorder) {
+        const L = layers[q], sp = spans[q];
+        if (T >= sp.end || sp.start - T > 4) continue;
+        const x = layerElem(q);
+        if (!x || x.failed || taken.has(x)) continue;   // an element plays one layer at a time: the earlier one
+        taken.add(x);
+        const spd = L.speed || 1, id = "L" + q, m = x.el;
+        if (T < sp.start) { if (lead(x, id, L.start, spd, sp.start - T)) live.set(x, 0); continue; }
+        const wantq = L.start + (T - sp.start) * spd, heard = !!L.keep_audio && (L.volume ?? 1) > 0;
+        x.live = true; x.aim = null;
+        if (m.readyState >= 2 && !m.seeking && !m.ended) {
+          if (m.paused && x.pre !== id && Math.abs(m.currentTime - wantq) > 0.04) m.currentTime = clamp(wantq, 0, isFinite(m.duration) ? m.duration : wantq);
+          else (heard ? follow : steer)(x, wantq, spd);
         }
+        x.pre = id;
+        const on = !m.paused && m.currentTime >= L.start - 0.005;
+        live.set(x, on && heard ? (L.volume ?? 1) * layerAlpha(L, T - sp.start, sp.end - sp.start) : 0);
       }
       const fd = fades(pl, total, T), own = master ? 1 : fd.sound;   // without Web Audio every element carries the fade itself
       for (const x of pool.values()) {
@@ -718,6 +927,36 @@ void main() {
       draw();
       if (opts.onTime) opts.onTime(T);
       raf = requestAnimationFrame(tick);
+    }
+    /* An element that comes on in `gap` seconds, at second `from` of its footage: far ahead it waits near
+       that moment, paused; then it runs up to it, to be exactly there when its moment comes. `id` says
+       what it is getting ready for. Returns whether it is running. */
+    function lead(e, id, from, sp, gap) {
+      const m = e.el;
+      if (gap > PRE) {
+        e.live = false; e.pre = -1;
+        if (!m.paused) m.pause();
+        aim(e, Math.max(0, from - PRE * sp));
+        return false;
+      }
+      const want = from - gap * sp - 0.012;   // a hair late rather than early: nothing from before the in-point is ever shown
+      e.live = true; e.aim = null;
+      if (m.readyState >= 2 && !m.seeking) {
+        if (want < 0) { if (!m.paused) m.pause(); if (Math.abs(m.currentTime - from) > 0.02) m.currentTime = from; }
+        else if (e.pre !== id) { e.pre = id; if (Math.abs(m.currentTime - want) > 0.25) m.currentTime = want + 0.06 * sp; }
+        else steer(e, want, sp);
+      }
+      return true;
+    }
+    // like steer, for an element that is heard: its speed is touched as little as possible, so its pitch stays
+    function follow(e, want, sp) {
+      const m = e.el;
+      if (m.readyState < 2 || m.seeking) return;
+      if (m.paused) { m.playbackRate = sp; return start(e); }
+      const err = m.currentTime - want;
+      if (Math.abs(err) > 0.3) m.currentTime = Math.max(0, want);
+      else if (Math.abs(err) > 0.035 || (m.playbackRate !== sp && Math.abs(err) > 0.008)) m.playbackRate = sp * (err > 0 ? 0.96 : 1.04);
+      else m.playbackRate = sp;
     }
     // keep a running element on `want` by small changes of its speed (it is silent, or fading, while steered)
     function steer(e, want, sp) {
@@ -764,6 +1003,7 @@ void main() {
       audio();
       if (ac && ac.state === "suspended") ac.resume();
       // every element is made now, inside the click, so that it may start by itself later (see prime)
+      for (const q of lorder.filter((q) => spans[q].end > T).slice(0, 3)) layerElem(q);
       for (let i = layout(pl, tl, T).a; i < pl.segments.length && pool.size < 10; i++) elemFor(i);
       prime();
       for (const e of pool.values()) e.pre = -1;
@@ -787,11 +1027,18 @@ void main() {
       else cue();
       drawTexts();
     }
-    /* d: {plan, clips (the words), info (display size of every clip), style, targets, music: {on, volume}} */
+    /* d: {plan, clips (the words), info (display size of every clip), style, targets, music: {on, volume},
+           images: {name: {w, h, url}} (the uploaded images a layer can show)} */
     function setEdit(d) {
       pl = d.plan; clips = d.clips || {}; info = d.info || {}; style = d.style; targets = d.targets || {};
       music = d.music || { on: false, volume: 0.35 };
+      images = d.images || {};
       tl = pl ? RC.timeline(pl) : []; total = pl ? RC.totalDur(pl) : 0; slot = pl ? slots(pl) : [];
+      layers = (pl && pl.layers) || [];
+      lslot = pl ? layerSlots(pl) : [];
+      lsegs = layers.map((L) => (L.kind === "image" ? null : layerSeg(L)));
+      spans = layers.map((L) => layerSpan(L, total));
+      lorder = layers.map((L, q) => q).filter((q) => spans[q] && layers[q].kind !== "image").sort((x, y) => spans[x].start - spans[y].start);
       T = clamp(T, 0, total);
       buildTexts();
       askFraming();
@@ -813,6 +1060,8 @@ void main() {
       if (ro) ro.disconnect();
       for (const e of pool.values()) drop(e);
       pool.clear();
+      for (const p of pics.values()) if (p.tex && gl) gl.deleteTexture(p.tex);
+      pics.clear();
       if (mus) drop(mus);
       poolEl.remove(); el.remove();
       if (ac) ac.close().catch(() => {});
@@ -838,6 +1087,8 @@ void main() {
         texts: ovEls.filter((o) => !o.el.hidden).map((o) => o.o.text),
         window: lay ? windowOf(lay.a, srcTime(lay.a, T)) : null,
         whole: lay ? fitOf(lay.a) : null,   // the piece on screen shown whole: its band, as parts of the height
+        // what is over the picture now: which layer, its window in the 1080x1920 frame, how solid, how far from its moment, how loud
+        layers: tops.map((O) => ({ i: O.q, box: O.box, alpha: O.alpha, late: O.late, rect: O.rect, level: O.e ? O.e.level ?? 0 : 0 })),
         // the part of the picture that fills the screen (the window, zoomed), as parts of the picture
         shown: lay ? shownOf(lay.a, srcTime(lay.a, T), tl[lay.a].dur > 0 ? (T - tl[lay.a].start) / tl[lay.a].dur : 0) : null,
         // how far the picture on screen is from the moment it should show, in seconds, per piece on screen

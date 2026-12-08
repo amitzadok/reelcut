@@ -6,6 +6,9 @@ turns it into a video. Times in `Segment` are in the *source* clip; times in
 
 A segment's `transition` joins it to the NEXT segment; the two overlap by the
 transition's duration, so the reel gets shorter by that much.
+
+A `Layer` is shown over the main picture while the segments (and their sound) go on underneath:
+footage over speech, a picture inside the picture, a logo. Its `at` is on the output timeline.
 """
 from __future__ import annotations
 
@@ -32,6 +35,9 @@ Transition = Literal[
 Zoom = Literal["none", "punch", "in", "out"]
 Look = Literal["none", "warm", "cool", "bw", "vivid", "cinematic", "vintage"]
 Animation = Literal["fade", "pop", "slide", "none"]
+
+Reframe = Literal["auto", "center", "left", "right", "track", "fit"]
+FRAME_W, FRAME_H = 1080, 1920  # the reel, in pixels
 
 MUSIC_VOLUME = 0.35  # default level of the music track (1.0 = as loud as the file); it ducks under speech
 ZOOM_MIN, ZOOM_MAX, ZOOM_DEFAULT = 1.05, 3.0, 1.15  # how close a zoom gets: 1.15 = 15% closer
@@ -60,7 +66,7 @@ class Segment(BaseModel):
     start: float = Field(description="In-point in the source clip, seconds")
     end: float = Field(description="Out-point in the source clip, seconds")
     role: Literal["hook", "beat", "payoff", "cta", "broll"] = Field(description="What this shot does in the story")
-    reframe: Literal["auto", "center", "left", "right", "track", "fit"] = Field(
+    reframe: Reframe = Field(
         description=("How to crop a horizontal shot to 9:16. 'auto' follows faces. 'track' follows an item the creator "
                      "marked on that clip in the editor: keep it where it is already set, never choose it yourself. "
                      "'fit' does not crop: the whole horizontal picture across the width, with the same picture enlarged "
@@ -136,6 +142,105 @@ class Segment(BaseModel):
         self.levels = kept[:MAX_LEVEL_POINTS]
 
 
+MAX_LAYERS = 40
+LAYER_MIN = 0.2  # a layer is on screen for at least this long, seconds
+
+
+def layer_box(size: float, x: float, y: float, aw: float, ah: float, fw: int = FRAME_W, fh: int = FRAME_H) -> Tuple[int, int, int, int]:
+    """Where a layer's window sits in a frame of fw x fh: (left, top, width, height) in pixels, even
+    sizes. `size`: its width as a part of the frame's width; `x`, `y`: its middle; aw:ah: its shape.
+    The window never leaves the frame. live.js (layerBox) does the same."""
+    w = min(fw, max(2, int(size * fw / 2 + 0.5) * 2))
+    h = max(2, int(w * ah / aw / 2 + 0.5) * 2)
+    if h > fh:  # a tall picture: as high as the frame, at most
+        h = fh
+        w = min(fw, max(2, int(h * aw / ah / 2 + 0.5) * 2))
+    left = int(min(max(x * fw - w / 2, 0), fw - w) + 0.5)
+    top = int(min(max(y * fh - h / 2, 0), fh - h) + 0.5)
+    return left, top, w, h
+
+
+class Layer(BaseModel):
+    kind: Literal["clip", "image"] = Field(default="clip", description=(
+        "clip: footage from the raw clips (B-roll over speech, a picture inside the picture). "
+        "image: an uploaded image such as a logo, only when the creator asks for it"))
+    clip_id: str = Field(default="", description="kind 'clip': id of the source clip the picture comes from")
+    image: str = Field(default="", description="kind 'image': file name of the uploaded image")
+    start: float = Field(default=0.0, description="In-point in the source clip, seconds (an image: 0)")
+    end: float = Field(default=0.0, description=(
+        "Out-point in the source clip, seconds. The layer stays on screen for (end - start) / speed; "
+        "for an image, `end` is simply how many seconds it stays"))
+    at: float = Field(default=0.0, description=(
+        "Output-timeline second at which the layer appears. Keep it as it is on layers already in the plan"))
+    over_clip: Optional[str] = Field(default=None, description=(
+        "For a layer you add: the clip id of the MAIN footage (a segment's clip) that is on screen when the layer "
+        "appears. Together with `over_time` it replaces `at`, which is then worked out for you"))
+    over_time: Optional[float] = Field(default=None, description=(
+        "For a layer you add: the second in `over_clip` (source time, from the transcript) at which the layer appears"))
+    speed: float = Field(default=1.0, description="Playback speed, 1.0 = normal (0.5-2.0)")
+    reframe: Reframe = Field(default="auto", description=(
+        "How the layer's picture is framed: as for a segment (a 9:16 window: auto / center / left / right), "
+        "or 'fit': the whole picture in its own shape, which suits a small window of a horizontal shot"))
+    zoom: Zoom = Field(default="none", description="As for a segment; most layers: none")
+    zoom_amount: float = Field(default=ZOOM_DEFAULT, description="As for a segment (1.05-3.0)")
+    zoom_x: float = Field(default=0.5, description="As for a segment")
+    zoom_y: float = Field(default=0.5, description="As for a segment")
+    look: Look = Field(default="none", description="Colour look, the same as the segments around it")
+    keep_audio: bool = Field(default=False, description=(
+        "Play the layer's own sound on top of the sound underneath. Usually false: the speech underneath is the point"))
+    volume: float = Field(default=1.0, description="Volume of the layer's own sound when it is kept (0-2)")
+    size: float = Field(default=1.0, description=(
+        "Width of the layer as a part of the frame's width: 1.0 covers the whole frame (B-roll), "
+        "0.3-0.5 is a window inside the picture, 0.15-0.3 a logo"))
+    x: float = Field(default=0.5, description="Where the middle of a window sits across the frame: 0 = left edge, 1 = right edge")
+    y: float = Field(default=0.5, description="Where the middle of a window sits down the frame: 0 = top, 1 = bottom")
+    corner: float = Field(default=0.0, description="Rounded corners of a window: 0 = square, 0.5 = a circle's curve (0-0.5)")
+    fade: float = Field(default=0.0, description="Seconds the layer takes to fade in and to fade out; 0 = it cuts in and out (0-1)")
+
+    def out_duration(self) -> float:
+        return max(0.0, self.end - self.start) / (self.speed or 1.0)
+
+    def whole(self) -> bool:
+        """Is the whole picture shown, in its own shape (never cropped, never zoomed)?"""
+        return self.kind == "image" or self.reframe == "fit"
+
+    def as_segment(self) -> Segment:
+        """The layer's picture and sound as a shot, for everything that frames, zooms and renders shots."""
+        return Segment(clip_id=self.clip_id, start=self.start, end=self.end, role="broll",
+                       reframe="center" if self.whole() else self.reframe, keep_audio=self.keep_audio, speed=self.speed,
+                       reason="", zoom="none" if self.whole() else self.zoom, zoom_amount=self.zoom_amount, zoom_x=self.zoom_x,
+                       zoom_y=self.zoom_y, look=self.look, volume=self.volume)
+
+    def box(self, pic_w: float, pic_h: float, fw: int = FRAME_W, fh: int = FRAME_H) -> Tuple[int, int, int, int]:
+        """(left, top, width, height) of the layer in a frame of fw x fh; pic_w x pic_h: its picture."""
+        aw, ah = (pic_w, pic_h) if self.whole() else (FRAME_W, FRAME_H)
+        return layer_box(self.size, self.x, self.y, aw, ah, fw, fh)
+
+    def alpha_at(self, t: float) -> float:
+        """How solid the layer is `t` seconds after it appeared: 1, or less inside its fades."""
+        d, f = self.out_duration(), min(self.fade, self.out_duration() / 2)
+        if t < 0 or t >= d:
+            return 0.0
+        return 1.0 if f <= 1e-6 else max(0.0, min(1.0, t / f, (d - t) / f))
+
+    def tidy(self) -> None:
+        ok = lambda v, d: v if isinstance(v, (int, float)) and v == v else d  # noqa: E731
+        self.speed = 1.0 if self.kind == "image" else min(2.0, max(0.5, ok(self.speed, 1.0) or 1.0))
+        self.volume = round(min(2.0, max(0.0, ok(self.volume, 1.0))), 3)
+        self.size = round(min(1.0, max(0.08, ok(self.size, 1.0))), 4)
+        self.x = round(min(1.0, max(0.0, ok(self.x, 0.5))), 4)
+        self.y = round(min(1.0, max(0.0, ok(self.y, 0.5))), 4)
+        self.corner = round(min(0.5, max(0.0, ok(self.corner, 0.0))), 3)
+        self.fade = round(min(1.0, max(0.0, ok(self.fade, 0.0))), 2)
+        self.zoom_amount = round(min(ZOOM_MAX, max(ZOOM_MIN, ok(self.zoom_amount, ZOOM_DEFAULT))), 3)
+        self.zoom_x = round(min(1.0, max(0.0, ok(self.zoom_x, 0.5))), 4)
+        self.zoom_y = round(min(1.0, max(0.0, ok(self.zoom_y, 0.5))), 4)
+        if self.whole():
+            self.zoom = "none"
+        if self.kind == "image":
+            self.keep_audio, self.start, self.look = False, 0.0, "none"
+
+
 class TextOverlay(BaseModel):
     text: str = Field(description="On-screen text, short, in the reel's language")
     start: float = Field(description="Output timeline start, seconds")
@@ -150,6 +255,9 @@ class EditPlan(BaseModel):
     concept: str = Field(description="The story this edit tells: one sentence, at most 15 words, in the creator's language")
     segments: List[Segment]
     overlays: List[TextOverlay]
+    layers: List[Layer] = Field(default_factory=list, description=(
+        "What is shown OVER the main picture while the segments and their sound go on underneath: "
+        "B-roll over speech, a picture inside the picture, a logo. Empty for a reel that needs none"))
     captions: bool = Field(description="Burn word-by-word subtitles of the speech")
     music_mood: Optional[str] = Field(
         description="Suggested music mood, or null if the reel should rely on its own sound")

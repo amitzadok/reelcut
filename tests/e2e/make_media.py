@@ -4,11 +4,14 @@ h.mp4      horizontal 1280x720, 10s, with sound and a red square that moves from
            (something for the item tracker to follow)
 v.mp4      vertical 720x1280, 6s, no sound
 music.wav  a 120 BPM click track, 30s (something for the beat detector to find)
+logo.png   300x300, a yellow disc with a dark rim on a see-through background (something to lay over the picture)
 posts.csv  a spreadsheet export with performance numbers
 """
+import struct
 import subprocess
 import sys
 import wave
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +42,15 @@ with wave.open(str(out / "music.wav"), "wb") as w:
     w.setsampwidth(2)
     w.setframerate(sr)
     w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
+
+yy, xx = np.mgrid[0:300, 0:300]
+far = np.hypot(xx - 149.5, yy - 149.5)
+logo = np.zeros((300, 300, 4), np.uint8)
+logo[far <= 140] = (20, 20, 20, 255)
+logo[far <= 118] = (250, 210, 40, 255)
+chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+(out / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 300, 300, 8, 6, 0, 0, 0))
+                               + chunk(b"IDAT", zlib.compress(b"".join(b"\x00" + row.tobytes() for row in logo))) + chunk(b"IEND", b""))
 
 (out / "posts.csv").write_text(
     "sep=,\nPost ID,Description,Publish time,Permalink,Views,Reach,Likes,Comments,Saves,Shares,Follows,Average watch time\n"

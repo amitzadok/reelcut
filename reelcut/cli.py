@@ -309,6 +309,10 @@ def _print_plan(pl: EditPlan) -> None:
     console.print(t)
     for o in pl.overlays:
         console.print(f"  text {o.start:.1f}-{o.end:.1f}s ({o.style}, {o.position}): {o.text}")
+    for x in pl.layers:
+        what = x.image if x.kind == "image" else f"{x.clip_id} {x.start:.2f}-{x.end:.2f}"
+        where = "over the whole frame" if x.size >= 0.999 else f"window {x.size:.0%} at {x.x:.2f},{x.y:.2f}"
+        console.print(f"  layer {x.at:.1f}-{x.at + x.out_duration():.1f}s: {what}, {where}{', with its sound' if x.keep_audio else ''}")
     if pl.music_mood:
         console.print(f"  music: {pl.music_mood}")
     if pl.notes:

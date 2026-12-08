@@ -36,6 +36,43 @@ const tests = {
     near(pl.cover_time, 3.7);                       // the cover frame is still the same picture
   },
 
+  "what is over the picture follows the piece under it"() {
+    const lay = (at, start, end, extra) => Object.assign({ kind: "clip", clip_id: "c2", start, end, at, speed: 1 }, extra);
+    const make = () => Object.assign(plan([seg("c1", 0, 2), seg("c2", 0, 2), seg("c1", 4, 6)]),
+      { layers: [lay(0.5, 1, 2), lay(4.4, 0, 1.2), lay(1.5, 0, 2, { speed: 2 }), { kind: "image", image: "logo.png", start: 0, end: 6, at: 0, speed: 1 }] });
+    let pl = make(), an = RC.anchors(pl);
+    pl.segments[0].end = 1.5;                       // the first piece got 0.5s shorter
+    assert.equal(RC.reattach(pl, an), 0);
+    assert.equal(an.goneLayers, 0);
+    // the ones that begin on the first piece stay on their moment of it; the one over a later piece moves
+    // with that piece; the image that lay over the whole reel still does
+    assert.deepEqual(pl.layers.map((L) => [L.at, L.end]), [[0.5, 2], [3.9, 1.2], [1.5, 2], [0, 5.5]]);
+    // the piece under a layer is deleted: the layer goes with it, and the count says so. One that only
+    // began on that piece, and lay mostly over the next, stays.
+    pl = make(); an = RC.anchors(pl);
+    pl.segments.splice(0, 1);
+    RC.reattach(pl, an, { dropOrphans: true });
+    assert.equal(an.goneLayers, 1);
+    assert.deepEqual(pl.layers.map((L) => [L.at, L.end]), [[2.4, 1.2], [1.5, 2], [0, 4]]);
+    // pieces change places: each layer goes along with its own piece
+    pl = make(); an = RC.anchors(pl);
+    pl.segments.push(pl.segments.shift());
+    RC.reattach(pl, an);
+    assert.deepEqual(pl.layers.map((L) => L.at), [4.5, 2.4, 5.5, 0]);
+    assert.equal(pl.layers[2].end, 1);              // at double speed half a second of the reel is left: it ends with the reel
+    // a layer may not begin as the reel ends, and never runs past it
+    const short = lay(3.9, 0, 2), late = lay(5.9, 0, 2);
+    assert.equal(RC.fitLayer(short, 6), true); near(RC.layerDur(short), 2);
+    assert.equal(RC.fitLayer(short, 5), true); near(short.end, 1.1);
+    assert.equal(RC.fitLayer(late, 6), false);
+    near(RC.layerDur(lay(0, 1, 3, { speed: 2 })), 1);
+    assert.equal(RC.layerWhole({ kind: "image" }), true); assert.equal(RC.layerWhole(lay(0, 0, 1, { reframe: "fit" })), true); assert.equal(RC.layerWhole(lay(0, 0, 1)), false);
+    // a plan from before there were layers
+    pl = plan([seg("c1", 0, 2)]); an = RC.anchors(pl);
+    assert.deepEqual(an.layers, []);
+    assert.equal(RC.reattach(pl, an), 0);
+  },
+
   "texts follow their shot when shots change places"() {
     const a = seg("c1", 0, 2), b = seg("c2", 0, 3);
     const pl = plan([a, b], [text("on b", 2.5, 3.5)]);
