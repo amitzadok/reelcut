@@ -69,6 +69,11 @@ _PROGRESS = [(re.compile(a), b) for a, b in [
     (r"^\[\w+\] sampling frames$", "דוגם תמונות מהחומר"),
     (r"^(?:shot|segment) (\d+)/(\d+).*$", r"קטע \1 מתוך \2"),
     (r"^transitions$", "מחבר את המעברים"),
+    (r"^layer (\d+)/(\d+).*$", r"שכבה \1 מתוך \2"),
+    (r"^layer \d+: the image '?(.+?)'? is missing, left out$", r"התמונה \1 חסרה בפרויקט, והסרטון נוצר בלעדיה"),
+    (r"^sound (.+): the file is missing, left out$", r"הצליל \1 חסר בפרויקט, והסרטון נוצר בלעדיו"),
+    (r"^voice clean-up$", "מודד ומנקה את הקול"),
+    (r"^this ffmpeg has no afftdn filter.*$", "ב-ffmpeg הזה חסר הרכיב afftdn, ורעש הרקע נשאר כמו שהוא"),
     (r"^final mix:.*$", "שלב אחרון: כתוביות, עוצמה ומוזיקה"),
     (r"^item tracking failed, following faces instead: (.*)$", r"המעקב אחרי הפריט לא הצליח, והמסגור עוקב אחרי הפנים (\1)"),
     (r"^\w+: the marked item was not found in this shot.*$", "הפריט המסומן לא נמצא בקטע הזה, והמסגור עוקב אחרי הפנים"),
@@ -643,20 +648,40 @@ def item_track(name: str, cid: str, start: float, end: float):
 # --------------------------------------------------------------------------- live preview
 # The editor plays the edit straight from light copies of the footage (see proxy.py). They are
 # made in the background, one file at a time, and are not a job: editing never waits for them.
-PROXY: Dict[str, dict] = {}            # project -> {"running": bool, "clips": {cid: {"progress", "error"}}}
+PROXY: Dict[str, dict] = {}            # project -> {"running": bool, "clips": {cid: {"progress", "error"}}, "clean": the same}
 _proxy_lock = threading.Lock()
 _proxy_gate = threading.Semaphore(1)   # one ffmpeg at a time, whatever the number of open projects
 _framing_locks: Dict[str, threading.Lock] = {}
 _look_table: Optional[bytes] = None
 
 
-def start_proxies(p: Project) -> None:
-    """Make the proxies this project still lacks. Does nothing when they exist or are being made."""
+def _spoken(index: Optional[dict]) -> set:
+    """The clips in which words are heard: the ones the voice clean-up works on."""
+    return {cid for cid, c in ((index or {}).get("clips") or {}).items()
+            if c.get("has_audio") and any(s.get("words") for s in c.get("transcript") or [])}
+
+
+def _clean_filter(levels: dict, cid: str) -> str:
+    from ..render import clean_filter
+
+    return clean_filter(levels[cid]["noise"])
+
+
+def _clean_copy(work: Path, cid: str, levels: dict) -> Path:
+    return proxy.clean_path(work, cid, _clean_filter(levels, cid))
+
+
+def start_proxies(p: Project, voice: bool = False, clean: bool = False) -> None:
+    """Make the proxies this project still lacks. Does nothing when they exist or are being made.
+    voice: also measure the speech of every clip, for the voice clean-up. clean: and make the copies
+    with a cleaned voice, which the live preview plays while the edit asks for one."""
     m = p.meta()
     work = p.dir / "work"
     music = _music_file(m)
+    index = p.index() if (voice or clean) and p.analyzed else None
     with _proxy_lock:
         st = PROXY.setdefault(p.name, {"running": False, "clips": {}})
+        st.setdefault("clean", {})
         todo = [cid for cid, c in m["clips"].items()
                 if not proxy.is_ready(Path(c["path"]), proxy.proxy_path(work, cid)) and not st["clips"].get(cid, {}).get("error")]
         try:
@@ -667,7 +692,12 @@ def start_proxies(p: Project) -> None:
             used = {s.clip_id for s in plan.segments}
             todo.sort(key=lambda cid: cid not in used)
         need_music = music is not None and not proxy.is_ready(music, proxy.music_path(work, music)) and not st.get("music_error")
-        if st["running"] or not (todo or need_music):
+        levels = audio.voice_levels(work, index["clips"], measure=False) if index and not st.get("voice_error") else {}
+        need_voice = levels is None
+        need_clean = bool(index) and clean and (need_voice or bool(todo) or any(
+            not proxy.is_ready(proxy.proxy_path(work, cid), _clean_copy(work, cid, levels)) and not st["clean"].get(cid, {}).get("error")
+            for cid in levels if cid in m["clips"]))
+        if st["running"] or not (todo or need_music or need_voice or need_clean):
             return
         st["running"] = True
         for cid in todo:
@@ -689,6 +719,28 @@ def start_proxies(p: Project) -> None:
                 except Exception as e:
                     traceback.print_exc()
                     info["error"] = friendly_error(e)
+            if need_voice or need_clean:
+                try:
+                    known = audio.voice_levels(work, index["clips"])
+                except Exception as e:
+                    traceback.print_exc()
+                    st["voice_error"] = friendly_error(e)
+                    known = {}
+                for cid in (known if need_clean else []):
+                    c, src = m["clips"].get(cid), proxy.proxy_path(work, cid)
+                    if not c or not proxy.is_ready(Path(c["path"]), src) or st["clean"].get(cid, {}).get("error"):
+                        continue
+                    af = _clean_filter(known, cid)
+                    dst = proxy.clean_path(work, cid, af)
+                    if proxy.is_ready(src, dst):
+                        continue
+                    info = st["clean"][cid] = {"progress": 0.0, "error": None}
+                    try:
+                        with _proxy_gate:
+                            proxy.build_clean(src, dst, af, float(c.get("duration") or 0), lambda f: info.__setitem__("progress", f))
+                    except Exception as e:
+                        traceback.print_exc()
+                        info["error"] = friendly_error(e)
         finally:
             with _proxy_lock:
                 st["running"] = False
@@ -697,13 +749,19 @@ def start_proxies(p: Project) -> None:
 
 
 @app.get("/api/projects/{name}/live")
-def live_sources(name: str):
-    """What the live preview plays from: the proxy of every clip (or how far it is), and the music."""
+def live_sources(name: str, clean: bool = False, even: bool = False):
+    """What the live preview plays from: the proxy of every clip (or how far it is), and the music.
+    clean / even: the edit asks for the voice clean-up. With `clean`, a clip with speech is played
+    from its cleaned copy, and is not ready before that copy is. With `even`, `voice` says by how
+    many dB the sound of each clip is raised or lowered (None while the clips are being measured)."""
     p = get_project(name)
-    start_proxies(p)
+    start_proxies(p, voice=clean or even, clean=clean)
     m = p.meta()
     work = p.dir / "work"
     st = PROXY.get(name) or {}
+    index = p.index() if (clean or even) and p.analyzed else None
+    levels = {} if not index or st.get("voice_error") else audio.voice_levels(work, index["clips"], measure=False)
+    spoken = _spoken(index) if clean and levels is None else set()
     clips = {}
     for cid, c in m["clips"].items():
         path = proxy.proxy_path(work, cid)
@@ -714,18 +772,36 @@ def live_sources(name: str):
             "error": None if ready else info.get("error"),
             "src": f"/proxy/{name}/{cid}?v={int(path.stat().st_mtime)}" if ready else None,
         }
+        if not (clean and ready):
+            continue
+        if cid in spoken:  # its voice is still being measured
+            clips[cid].update(ready=False, progress=0.0, src=None, cleaning=True)
+        elif levels and cid in levels:
+            copy, made = _clean_copy(work, cid, levels), (st.get("clean") or {}).get(cid) or {}
+            if proxy.is_ready(path, copy):
+                clips[cid]["src"] = f"/proxy/{name}/{cid}?clean={copy.stem.rsplit('_', 1)[1]}&v={int(copy.stat().st_mtime)}"
+            elif made.get("error"):  # the plain copy is played, and the editor says so
+                clips[cid]["clean_error"] = made["error"]
+            else:
+                clips[cid].update(ready=False, progress=round(made.get("progress") or 0.0, 3), src=None, cleaning=True)
     music = _music_file(m)
     mp = proxy.music_path(work, music) if music else None
     return {"clips": clips,
             "music": {"src": f"/music/{name}?v={int(mp.stat().st_mtime)}"} if mp and proxy.is_ready(music, mp) else None,
-            "music_error": st.get("music_error")}
+            "music_error": st.get("music_error"),
+            "voice": audio.voice_gains(levels) if even and levels is not None else None,
+            "voice_error": st.get("voice_error")}
 
 
 @app.get("/proxy/{name}/{cid}")
-def proxy_clip(name: str, cid: str):
+def proxy_clip(name: str, cid: str, clean: str = ""):
     p = get_project(name)
     c = p.meta()["clips"].get(cid)
     path = proxy.proxy_path(p.dir / "work", cid)
+    if clean:  # the copy with a cleaned voice, by the mark of its filters
+        if not re.fullmatch(r"[0-9a-f]{8}", clean):
+            raise HTTPException(404)
+        path = path.with_name(f"{cid}_clean_{clean}.mp4")
     if not c or not path.is_file():
         raise HTTPException(404)
     return FileResponse(path, media_type="video/mp4")

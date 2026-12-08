@@ -17,7 +17,7 @@ from xml.etree import ElementTree as ET
 
 from .captions import build_srt
 from .plan import EditPlan
-from .render import FPS, H, W, FaceCache, render_segment
+from .render import FPS, H, W, FaceCache, render_segment, voice_filters
 from .track import Tracks
 
 README = """reelcut export
@@ -123,11 +123,13 @@ def export_bundle(plan: EditPlan, index: dict, proj: Path, out_zip: Path, name: 
     (work / "README.txt").write_text(README, encoding="utf-8")
     faces = FaceCache(proj / "work" / "faces.json")
     tracks = Tracks(proj / "work", targets)
+    voice = voice_filters(plan, index, proj / "work")
     files = []
     for n, seg in enumerate(plan.segments, 1):
         log(f"shot {n}/{len(plan.segments)}")
         f = shots / f"{n:02d}_{seg.role}.mp4"
-        render_segment(seg, index["clips"][seg.clip_id], f, work, False, faces, seg.clip_id, log, tracks)
+        render_segment(seg, index["clips"][seg.clip_id], f, work, False, faces, seg.clip_id, log, tracks,
+                       voice=voice.get(seg.clip_id, ""))
         files.append(f)
     faces.save()
     with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_STORED) as z:

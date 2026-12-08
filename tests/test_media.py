@@ -12,16 +12,16 @@ import cv2
 import numpy as np
 import pytest
 
-from reelcut import media
+from reelcut import audio, media, proxy
 from reelcut.export import export_bundle
 from reelcut.plan import Layer, Segment, layer_box
 from reelcut.captions import output_words
 from reelcut.render import (BACK_DIM, BACK_H, BACK_W, FPS, Framing, corner_mask, crop_window, fit_height, frame_layout,
-                            layer_frames, render, render_segment, zoom_rect)
+                            clean_filter, layer_frames, render, render_segment, voice_filters, zoom_rect)
 from reelcut.track import STEP, Tracks, clean_target, track
 
 from conftest import (FH, FLEN, FW, GREEN, ITEM, SPEECH, STRIPES, TARGET, ZH, ZW, colour_xy, ff, footage_clips, item_xy,
-                      make_plan, needs_ffmpeg, red_x, seg, square_x)
+                      make_plan, needs_ffmpeg, red_x, seg, square_x, talking_clip)
 
 pytestmark = needs_ffmpeg
 
@@ -479,6 +479,66 @@ def test_effects_and_voice_over_are_heard_where_the_plan_puts_them(footage, inde
     song = tone_over_time(out, 1000)
     assert song(1.8) < 0.6 * song(1.0) and song(0.7) == pytest.approx(song(0.3), rel=0.08)
     assert tone_over_time(out, 2500)(0.6) > 30 * tone_over_time(out, 2500)(0.3)
+
+
+def rms_over_time(path, win=0.1):
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "s16le", "-ac", "1", "-ar", "48000", "-"],
+                         check=True, capture_output=True).stdout
+    x = np.frombuffer(raw, dtype=np.int16).astype(float) / 32768
+    n = int(48000 * win)
+    rms = np.sqrt((x[: len(x) // n * n].reshape(-1, n) ** 2).mean(axis=1))
+    return lambda *ts: float(np.mean([rms[int(round(t / win))] for t in ts]))
+
+
+def test_the_voice_clean_up(tmp_path):
+    """Two clips with a voice over a hiss, one of them recorded much quieter, and a clip of hiss alone."""
+    index = {"language": "he", "clips": {
+        "c1": talking_clip(tmp_path / "near.mp4", 0.3, 0.006, 1),
+        "c2": talking_clip(tmp_path / "far.mp4", 0.1, 0.003, 2),
+        "c3": talking_clip(tmp_path / "sea.mp4", 0.0, 0.02, 3, said=False)}}
+    proj = tmp_path / "proj"
+    work = proj / "work"
+    # what is measured: the level of the voice and of the hiss under it; a clip without words is not measured
+    levels = audio.voice_levels(work, index["clips"])
+    assert set(levels) == {"c1", "c2"} and audio.voice_levels(work, index["clips"], measure=False) == levels
+    assert levels["c1"]["speech"] == pytest.approx(20 * np.log10(0.3 / np.sqrt(2)), abs=1.0)
+    assert levels["c1"]["noise"] == pytest.approx(20 * np.log10(0.006), abs=1.5)
+    assert levels["c2"]["speech"] == pytest.approx(20 * np.log10(0.1 / np.sqrt(2)), abs=1.0) and levels["c1"]["spoken"] == pytest.approx(2.0, abs=0.2)
+    # the two talk as long as each other: the quiet one comes up to the loud one
+    assert audio.voice_gains(levels) == {"c1": 0.0, "c2": pytest.approx(9.5, abs=0.5)}
+    assert voice_filters(make_plan([seg("c1", 0, 1)], []), index, work) == {}
+    said, gap = (0.15, 0.25, 0.95, 1.05), (0.55, 0.65, 1.35, 1.45)     # inside the words of a piece, and between them
+
+    def reel(name, **kw):   # the last piece opens in the middle of a word
+        plan = make_plan([seg("c1", 0.0, 1.6), seg("c2", 0.0, 1.6), seg("c3", 0.0, 1.0), seg("c1", 0.9, 1.5)], [], captions=False, **kw)
+        out = render(plan, index, proj, tmp_path / f"{name}.mp4", preview=True, log=lambda line: None)
+        return rms_over_time(out), rms_over_time(out, 0.005)
+
+    (plain, _), (clean, fine), (even, _) = reel("plain"), reel("clean", clean_voice=True), reel("even", even_voice=True)
+    hiss = lambda r: r(*gap) / r(*said)
+    # a clean voice: the hiss between the words is at most a third of what it was next to the voice, the voice is as it was
+    # next to the sound of the clip nobody speaks in, which is left alone
+    assert hiss(clean) < 0.36 * hiss(plain)
+    assert clean(*said) / clean(3.5, 3.9) == pytest.approx(plain(*said) / plain(3.5, 3.9), rel=0.06)
+    # and it is on time: a word starts where it started (the noise filter holds the sound back, and that is made up
+    # for), and a piece that opens inside a word is heard from its first moment
+    assert fine(0.8025) > 0.6 * fine(0.9) and fine(0.7925) < 0.15 * fine(0.9)
+    assert fine(4.2025) > 0.6 * fine(4.3)
+    # an even voice: the second clip is as loud as the first, where it was a third of it; the hiss comes up with it
+    far = tuple(t + 1.6 for t in said)
+    assert plain(*far) / plain(*said) == pytest.approx(1 / 3, rel=0.08) and even(*far) / even(*said) == pytest.approx(1.0, abs=0.08)
+    assert even(*said) / even(3.5, 3.9) == pytest.approx(plain(*said) / plain(3.5, 3.9), rel=0.06)
+    # the copy the live view plays: the same picture, and the same cleaning as the video got
+    light = proxy.build(index["clips"]["c1"], proxy.proxy_path(work, "c1"))
+    af = clean_filter(levels["c1"]["noise"])
+    copy = proxy.build_clean(light, proxy.clean_path(work, "c1", af), af, 4.0)
+    assert copy != proxy.clean_path(work, "c1", clean_filter(-33.0)) and proxy.is_ready(light, copy)
+    a, b = media.probe(light), media.probe(copy)
+    assert (b.width, b.height) == (a.width, a.height) and b.duration == pytest.approx(a.duration, abs=0.03)
+    before, after, fine = rms_over_time(light), rms_over_time(copy), rms_over_time(copy, 0.005)
+    assert after(*said) == pytest.approx(before(*said), rel=0.03)
+    assert fine(0.8025) > 0.6 * fine(0.9) and fine(0.7925) < 0.15 * fine(0.9)
+    assert hiss(after) / hiss(before) == pytest.approx(hiss(clean) / hiss(plain), rel=0.25)
 
 
 def loudness_over_time(path, win=0.1):

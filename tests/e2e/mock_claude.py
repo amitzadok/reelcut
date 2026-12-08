@@ -87,6 +87,12 @@ def answer(system: str, texts: list, schema: str = "") -> dict:
                                            {"file": "invented.m4a", "at": 1.0, "end": 2.0}])
         told = "`sounds`" in system and "list of uploaded sounds" in system and "over_clip" in schema
         return {"reply": "הוספתי את האפקט על החיתוך." if told else "לא סופר לי על צלילים.", "changed": True, "plan": p}
+    if "רעש" in msg:
+        # noise behind the voice: the switch of the voice clean-up, and nothing else. Said only when Claude was told about it.
+        p = copy.deepcopy(current)
+        p["clean_voice"] = True
+        told = "`clean_voice`" in system and "clean_voice" in schema and "even_voice" in schema
+        return {"reply": "הפעלתי את הפחתת רעש הרקע." if told else "לא סופר לי על ניקוי קול.", "changed": True, "plan": p}
     if "?" in msg.split("\n\n", 1)[1].split("\n")[0]:
         # longer than Claude is asked to write: the chat has to fold it
         return {"reply": "אפשר לחזק את הפתיחה: לקצר את השנייה הראשונה ולהוסיף קירוב. " + "עוד פרט שאפשר לשקול בהמשך העריכה. " * 8 +

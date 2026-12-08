@@ -98,6 +98,9 @@ Editing tools (use with taste; restraint looks professional):
   the footage under it by itself when you trim or reorder segments. Add, move or remove a sound only when the
   creator asks, and use only a `file` named in the list of uploaded sounds. Say where a new sound starts with
   `over_clip` and `over_time`, as for a layer (a whoosh on the cut into a shot: that shot's clip and its in-point).
+- `clean_voice` and `even_voice` are switches of the voice clean-up; you cannot hear the footage, so return both
+  as they are. Turn one on or off only when the creator asks (noise, hiss or hum behind the voice: `clean_voice`;
+  one clip quieter or louder than the others: `even_voice`).
   `kind` "voice" is narration the creator recorded: the music goes quieter under it, as it does under speech.
 
 Talking with the creator:
@@ -601,6 +604,9 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
     _place_sounds(plan, keep, sounds)
     if keep:
         _keep_music(plan, keep)
+        for f in ("clean_voice", "even_voice"):  # a revision that does not mention a switch leaves it as the creator set it
+            if f not in plan.model_fields_set:
+                setattr(plan, f, getattr(keep, f))
     plan.tidy_music()
     plan.cover_time = min(max(0.0, plan.cover_time), max(0.0, total - 0.1))
     return plan

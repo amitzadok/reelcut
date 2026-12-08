@@ -6,6 +6,7 @@ import json
 import math
 import shutil
 import subprocess
+import wave
 from pathlib import Path
 
 import cv2
@@ -119,6 +120,28 @@ def footage_clips(footage: Path) -> dict:
         "c3": {"path": str(footage / "z.mp4"), "duration": ZLEN, "display_w": ZW, "display_h": ZH, "fps": 30.0,
                "has_audio": False, "transfer": "bt709"},
     }
+
+
+def talking_clip(path, level, hiss, seed, said=True):
+    """4 seconds of grey with a voice over a steady hiss: the voice is a 440 Hz tone that says a word
+    of 0.4 seconds every 0.8 seconds (as loud as `level`), the hiss is white noise (`hiss`)."""
+    sr = 48000
+    t = np.arange(4 * sr) / sr
+    x = hiss * np.random.default_rng(seed).standard_normal(len(t))
+    if said:
+        x = x + level * np.sin(2 * np.pi * 440 * t) * ((t % 0.8) < 0.4)
+    wav = path.with_suffix(".wav")
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
+    ff("-f", "lavfi", "-i", "color=c=gray:s=320x180:d=4:r=30", "-i", str(wav), "-c:v", "libx264", "-preset", "veryfast",
+       "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", str(path))
+    words = [{"start": round(0.8 * k, 2), "end": round(0.8 * k + 0.4, 2), "word": "מילה"} for k in range(5)] if said else []
+    return {"path": str(path), "duration": 4.0, "display_w": 320, "display_h": 180, "fps": 30.0, "has_audio": True, "transfer": "bt709",
+            "scene_cuts": [], "silences": [], "frames": [], "sheets": [],
+            "transcript": [{"start": 0.0, "end": 3.6, "text": "", "words": words}] if said else []}
 
 
 def make_index(folder: Path) -> dict:

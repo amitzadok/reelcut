@@ -1,14 +1,18 @@
-"""Audio analysis with numpy only: waveform peaks for the timeline, and beats of the music track."""
+"""Audio analysis with numpy only: waveform peaks for the timeline, beats of the music track, and how
+loud the speech and the background noise of a clip are (for the voice clean-up)."""
 from __future__ import annotations
 
 import json
+import math
+import subprocess
 import wave
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 from . import media
+from .plan import write_text_atomic
 
 PEAKS_PER_SEC = 50
 
@@ -145,3 +149,94 @@ def music_analysis(music: Path, work: Path) -> dict:
     cache.write_text(json.dumps(out), encoding="utf-8")
     wav.unlink(missing_ok=True)
     return out
+
+
+# ----------------------------------------------------------------------------- voice
+# The voice clean-up needs two numbers per clip: how loud its speech is, and how loud the steady
+# noise under it. Both are measured once per file, from the original sound, in 50 ms blocks.
+VOICE_BLOCK = 0.05   # seconds
+VOICE_RANGE = 12.0   # dB: the most a clip is raised or lowered to match the others
+VOICE_SR = 48000
+
+
+def block_powers(src: Path, block: float = VOICE_BLOCK) -> np.ndarray:
+    """Mean power (1.0 = full scale) of every `block` seconds of a file's sound, read as it is decoded."""
+    n = int(VOICE_SR * block)
+    proc = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", str(VOICE_SR), "-f", "s16le", "-"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    out = []
+    while True:
+        chunk = proc.stdout.read(n * 2 * 400)  # 20 seconds at a time, whatever the length of the file
+        if not chunk:
+            break
+        x = np.frombuffer(chunk[: len(chunk) // (2 * n) * (2 * n)], dtype="<i2").astype(np.float32) / 32768.0
+        if len(x):
+            out.append((x.reshape(-1, n) ** 2).mean(axis=1))
+    proc.wait()
+    return np.concatenate(out) if out else np.zeros(0, dtype=np.float32)
+
+
+def voice_of(powers: np.ndarray, words: List[Tuple[float, float]], block: float = VOICE_BLOCK) -> Optional[dict]:
+    """{"speech", "noise"} in dB under full scale and "spoken" seconds, from a clip's block powers and
+    the times of its words. None when less than half a second of speech is heard.
+    speech: the louder half of the blocks inside words (word times are rough, and a block of breath
+    between syllables is not the voice). noise: the quiet tenth of the whole clip, which is what is
+    heard between sentences; never taken to be closer than 10 dB to the speech."""
+    said = np.zeros(len(powers), dtype=bool)
+    for a, b in words:
+        said[max(0, int(a / block)): max(0, int(math.ceil(b / block)))] = True
+    loud = np.sort(powers[said & (powers > 0)])
+    if len(loud) * block < 0.5:
+        return None
+    speech = 10 * math.log10(float(loud[len(loud) // 2:].mean()))
+    noise = min(10 * math.log10(float(np.percentile(powers[powers > 0], 10))), speech - 10)
+    return {"speech": round(speech, 1), "noise": round(noise, 1), "spoken": round(len(loud) * block, 1)}
+
+
+def voice_levels(work: Path, clips: dict, measure: bool = True) -> Optional[Dict[str, dict]]:
+    """{clip id: {"speech", "noise", "spoken"}} for every clip of the index in which speech is heard.
+    Measured once per file and kept in <project>/work/voice.json. measure=False: only what is
+    already known, or None when a clip is still to be measured."""
+    cache = work / "voice.json"
+    try:
+        known = json.loads(cache.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        known = {}
+    out, changed = {}, False
+    for cid, c in clips.items():
+        words = [(float(w["start"]), float(w["end"])) for s in c.get("transcript") or [] for w in s.get("words") or []]
+        if not words or not c.get("has_audio"):
+            continue
+        src = Path(c["path"])
+        try:
+            stamp = f"{src.stat().st_size}:{int(src.stat().st_mtime)}:{len(words)}"
+        except OSError:
+            continue
+        got = known.get(cid)
+        if not got or got.get("stamp") != stamp:
+            if not measure:
+                return None
+            got = {"stamp": stamp, **(voice_of(block_powers(src), words) or {})}
+            known[cid], changed = got, True
+        if "speech" in got:
+            out[cid] = {k: got[k] for k in ("speech", "noise", "spoken")}
+    if changed:
+        work.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(cache, json.dumps(known))  # the editor reads it while a render may be measuring
+    return out
+
+
+def voice_gains(levels: Dict[str, dict]) -> Dict[str, float]:
+    """{clip id: dB} that brings the speech of every clip to one level: that of the clip in the
+    middle, counting every clip by the seconds spoken in it, so the footage that does most of the
+    talking stays as it is and the rest comes to it. Never more than VOICE_RANGE either way."""
+    if not levels:
+        return {}
+    order = sorted(levels.values(), key=lambda v: -v["speech"])  # from the loudest: of two that talk as long, the quiet one comes up
+    half, acc, ref = sum(v["spoken"] for v in order) / 2, 0.0, order[-1]["speech"]
+    for v in order:
+        acc += v["spoken"]
+        if acc >= half - 1e-9:
+            ref = v["speech"]
+            break
+    return {cid: round(max(-VOICE_RANGE, min(VOICE_RANGE, ref - v["speech"])), 1) for cid, v in levels.items()}

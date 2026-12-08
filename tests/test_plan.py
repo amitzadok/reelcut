@@ -291,6 +291,21 @@ def test_claude_is_told_about_sounds():
     assert "Uploaded sounds" not in _brief_text("רעיון", None)
 
 
+def test_the_voice_clean_up_stays_as_the_creator_set_it(index):
+    from reelcut.director import SYSTEM
+    from reelcut.plan import EditPlan
+
+    mine = sanitize(make_plan(clean_voice=True), index, snap=False)
+    assert mine.clean_voice and not mine.even_voice
+    # a revision that says nothing about the switches keeps them; one that names a switch sets it
+    assert sanitize(make_plan(), index, snap=False, keep=mine).clean_voice
+    asked = sanitize(make_plan(clean_voice=False, even_voice=True), index, snap=False, keep=mine)
+    assert not asked.clean_voice and asked.even_voice
+    assert not sanitize(make_plan(), index, snap=False).clean_voice          # a first edit has neither
+    assert "`clean_voice`" in SYSTEM and "`even_voice`" in SYSTEM and "cannot hear" in SYSTEM
+    assert all(EditPlan.model_json_schema()["properties"][f].get("description") for f in ("clean_voice", "even_voice"))
+
+
 def test_sanitize_moves_cuts_out_of_words(index):
     p = sanitize(make_plan([seg(start=0.7, end=1.3)], []), index)  # both cuts are inside a word
     assert p.segments[0].start == pytest.approx(0.45)   # before "שלום" (0.5)

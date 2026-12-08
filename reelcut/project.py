@@ -152,6 +152,8 @@ class Project:
             payload["layers"] = [{k: v for k, v in x.items() if k not in ("over_clip", "over_time")} for x in d["layers"]]
         if d["sounds"]:  # the same: an edit without effects or voice-over keeps its key
             payload["sounds"] = [{k: v for k, v in x.items() if k not in ("over_clip", "over_time")} for x in d["sounds"]]
+        if d["clean_voice"] or d["even_voice"]:  # and an edit without voice clean-up
+            payload["voice"] = [d["clean_voice"], d["even_voice"]]
         return hashlib.sha1(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
     def images(self) -> dict:

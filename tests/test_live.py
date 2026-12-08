@@ -21,7 +21,7 @@ from reelcut.project import LABEL_FIRST, Project
 from reelcut.render import LOOK_ORDER, LUT_N, crop_path, crop_window, look_table, render_segment
 from reelcut.web import server
 
-from conftest import FH, FLEN, FW, ITEM, TARGET, ff, footage_clips, item_xy, make_plan, needs_ffmpeg, red_x, seg, square_x
+from conftest import FH, FLEN, FW, ITEM, TARGET, ff, footage_clips, item_xy, make_plan, needs_ffmpeg, red_x, seg, square_x, talking_clip
 
 pytestmark = needs_ffmpeg
 API = "/api/projects/demo"
@@ -195,12 +195,12 @@ def client(home, footage):
     server.PROXY.clear()
 
 
-def live_when_done(client, timeout=60.0) -> dict:
+def live_when_done(client, timeout=60.0, query="") -> dict:
     end = time.time() + timeout
     while time.time() < end:
-        d = client.get(API + "/live").json()
+        d = client.get(API + "/live" + query).json()
         if all(c["ready"] or c["error"] for c in d["clips"].values()) and not server.PROXY["demo"]["running"]:
-            return client.get(API + "/live").json()
+            return client.get(API + "/live" + query).json()
         time.sleep(0.05)
     raise AssertionError("the proxies were not made")
 
@@ -230,6 +230,55 @@ def test_the_editor_is_given_its_light_copies(client, footage):
     stamp = {f.name: f.stat().st_mtime_ns for f in (Project("demo").dir / "work" / "proxy").iterdir()}
     live_when_done(client)                                                  # asking again makes nothing again
     assert {f.name: f.stat().st_mtime_ns for f in (Project("demo").dir / "work" / "proxy").iterdir()} == stamp
+
+
+def test_the_live_view_is_given_the_cleaned_voice(home, tmp_path):
+    """Two clips with a voice over a hiss, one of them much quieter, and a clip nobody speaks in."""
+    clips = {"c1": talking_clip(tmp_path / "near.mp4", 0.3, 0.006, 1), "c2": talking_clip(tmp_path / "far.mp4", 0.1, 0.003, 2),
+             "c3": talking_clip(tmp_path / "sea.mp4", 0.0, 0.02, 3, said=False)}
+    p = Project("demo")
+    p.dir.mkdir()
+    keys = ("path", "duration", "display_w", "display_h", "fps", "has_audio", "transfer")
+    p.save_meta({"name": "demo", "brief": "רילז קצר", "language": "he", "target_len": None,
+                 "clips": {cid: {k: c[k] for k in keys} for cid, c in clips.items()}})
+    p.save_index({"language": "he", "clips": clips})
+    p.store_plan(make_plan([seg("c1", 0.0, 1.6), seg("c2", 0.0, 1.6), seg("c3", 0.0, 1.0)], [], captions=False), LABEL_FIRST)
+    server.JOBS.clear()
+    server.PROXY.clear()
+    client = TestClient(server.app, base_url="http://127.0.0.1:8765")
+    try:
+        plain = live_when_done(client)
+        assert plain["voice"] is None and all("clean=" not in c["src"] for c in plain["clips"].values())
+        # a clean voice is asked for: the clips with speech are not ready before their cleaned copies are
+        first = client.get(API + "/live?clean=1").json()
+        assert not first["clips"]["c1"]["ready"] and first["clips"]["c1"]["cleaning"] and first["clips"]["c1"]["src"] is None
+        assert first["clips"]["c3"]["ready"] and first["clips"]["c3"]["src"] == plain["clips"]["c3"]["src"]
+        d = live_when_done(client, query="?clean=1&even=1")
+        assert "clean=" in d["clips"]["c1"]["src"] and "clean=" in d["clips"]["c2"]["src"]
+        assert d["clips"]["c3"]["src"] == plain["clips"]["c3"]["src"]                # nobody speaks in it: it is left alone
+        assert d["voice"] == {"c1": 0.0, "c2": pytest.approx(9.5, abs=0.5)} and d["voice_error"] is None
+        copy = client.get(d["clips"]["c1"]["src"])
+        assert copy.status_code == 200 and copy.headers["content-type"] == "video/mp4" and len(copy.content) > 5_000
+        assert copy.content != client.get(plain["clips"]["c1"]["src"]).content
+        assert client.get("/proxy/demo/c1?clean=00000000").status_code == 404 and client.get("/proxy/demo/c1?clean=..%2Fc2").status_code == 404
+        # an even voice alone: the plain copies, and by how much each clip is raised
+        even = client.get(API + "/live?even=1").json()
+        assert even["clips"]["c1"]["src"] == plain["clips"]["c1"]["src"] and even["voice"] == d["voice"]
+        assert client.get(API + "/live").json() == plain
+        stamp = {f.name: f.stat().st_mtime_ns for f in (p.dir / "work" / "proxy").iterdir()}
+        assert len(stamp) == 5
+        live_when_done(client, query="?clean=1&even=1")                             # asking again makes nothing again
+        assert {f.name: f.stat().st_mtime_ns for f in (p.dir / "work" / "proxy").iterdir()} == stamp
+        # the switches are part of the edit: saved with it, and a render made without them is no longer up to date
+        key = client.get(API).json()["render_key"]
+        pl = p.plan().model_dump()
+        pl["clean_voice"] = True
+        assert client.put(API + "/plan", json=pl).json()["render_key"] != key and client.get(API).json()["plan"]["clean_voice"] is True
+        pl["clean_voice"] = False
+        assert client.put(API + "/plan", json=pl).json()["render_key"] == key
+    finally:
+        server.JOBS.clear()
+        server.PROXY.clear()
 
 
 def test_the_files_of_the_edit_are_copied_first(client, monkeypatch):

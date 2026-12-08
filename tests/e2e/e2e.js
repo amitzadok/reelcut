@@ -1173,6 +1173,80 @@ const NAME = 'boker-bayam';
     check('with the sounds taken off, the lane is gone and the edit is what it was', (await page.locator('.track.h-snd').count()) === 0 && Math.round(await hOf('#tl')) === Math.round(tlPlain) && (await project()).render_key === keyQ);
   }
 
+  // ---------------------------------------------------------------- voice clean-up: less noise under the speech, one level in every file
+  {
+    const sources = () => page.evaluate(() => S.live.debug().sources);
+    const mode = (m) => page.waitForFunction((m) => S.liveSrc && S.liveSrc.mode === m && !liveWait(), m, { timeout: 60000 });
+    const heard = async () => {   // the piece of c1 at the start of the reel, playing: how loud its element is
+      await seek(0.3);
+      await page.evaluate(() => S.live.play());
+      await page.waitForTimeout(1100);
+      return page.evaluate(() => { const d = S.live.debug(), i = d.layout.a, e = d.elements.find((x) => !x.paused && x.level > 0); S.live.pause();
+        return { playing: d.playing, time: d.time, clip: S.plan.segments[i].clip_id, level: e ? e.level : 0, key: e ? e.key : '', late: d.late[0] }; });
+    };
+    await page.keyboard.press('Escape');
+    await view('live');
+    await tool('sound');
+    await saved();
+    const key0 = (await project()).render_key, src0 = await sources();
+    check('the voice clean-up is in the sound tool, with both switches off', (await page.locator('#voiceclean input').count()) === 2
+      && !(await page.locator('#voiceclean input').nth(0).isChecked()) && !(await page.locator('#voiceclean input').nth(1).isChecked()) && !src0.c1.includes('clean='), JSON.stringify(src0));
+    const base = await heard();
+    // a clean voice: the live view moves to a copy of the footage with its voice cleaned
+    await page.locator('#voiceclean .switch').nth(0).click();
+    await mode('10');
+    const src1 = await sources();
+    check('with a clean voice the live view plays a cleaned copy of the file with speech, and the file without speech as it was',
+      src1.c1.includes('clean=') && src1.c2 === src0.c2, JSON.stringify(src1));
+    await saved();
+    let pr = await project();
+    check('the switch is part of the edit, and a video made before it is no longer up to date', pr.plan.clean_voice === true && pr.plan.even_voice === false && pr.render_key !== key0);
+    const clean = await heard();
+    check('the cleaned copy plays in step with the reel, as loud as the plain one', clean.playing && clean.clip === 'c1' && clean.key.startsWith('c1#') && Math.abs(clean.level - base.level) < 0.02 && base.level > 0.3
+      && Math.abs(clean.late) < 0.12, JSON.stringify([base, clean]));
+    await shot('13d-voice');
+    await page.keyboard.press('Control+KeyZ');
+    await mode('00');
+    check('one ⌘Z switches it off, and the plain copies are back', JSON.stringify(await sources()) === JSON.stringify(src0) && !(await page.evaluate(() => S.plan.clean_voice)));
+    // an even voice: the server says by how much every file is raised or lowered, and the live view does it
+    await page.locator('#voiceclean .switch').nth(1).click();
+    await mode('01');
+    const gains = await page.evaluate(() => S.liveSrc.voice), note = await page.locator('#voicenote').innerText();
+    check('an even voice with speech in one file changes nothing, and the tool says so', JSON.stringify(gains) === '{"c1":0}' && note.includes('רק בקובץ אחד')
+      && JSON.stringify(await sources()) === JSON.stringify(src0), `${JSON.stringify(gains)} ${note}`);
+    await page.evaluate(() => { S.liveSrc.voice = { c1: -6, c2: 0 }; S.live.setSources(S.liveSrc); renderTools(); });
+    const low = await heard(), note2 = await page.locator('#voicenote').innerText();
+    check('a file the server lowers by 6 dB is heard at half its level in the live view, and the tool names it', Math.abs(low.level / base.level - 0.501) < 0.02 && note2.includes('h.mp4 הונמך ב־6.0 dB'), `${JSON.stringify([base.level, low.level])} ${note2}`);
+    // Claude knows the switches: asked about noise it turns the clean voice on, and the even voice stays as the creator set it
+    await tool('chat');
+    await page.fill('.composer textarea', 'יש רעש ברקע של הדיבור, תנקה אותו');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.msg.ai:has-text("רעש הרקע")', { timeout: 60000 });
+    await mode('11');
+    pr = await project();
+    check('Claude, told about the voice clean-up, switches the clean voice on and leaves the even voice on',
+      (await page.locator('.msg.ai').last().innerText()).includes('הפעלתי את הפחתת רעש הרקע') && pr.plan.clean_voice === true && pr.plan.even_voice === true, JSON.stringify([pr.plan.clean_voice, pr.plan.even_voice]));
+    check('and the live view is on the cleaned copy again', (await sources()).c1 === src1.c1);
+    // the video is made with both, and is up to date
+    await page.evaluate(() => doRender(true));
+    await idle();
+    pr = await project();
+    const made = await page.evaluate(async (url) => {
+      const au = await new OfflineAudioContext(1, 48000, 48000).decodeAudioData(await (await fetch(url)).arrayBuffer());
+      const x = au.getChannelData(0); let sum = 0; for (let k = 0; k < x.length; k++) sum += x[k] * x[k];
+      return { secs: au.duration, rms: Math.sqrt(sum / x.length) };
+    }, `${pr.outputs.preview.url}?v=${pr.outputs.preview.mtime}`);
+    check('the video rendered with the voice clean-up is fresh, as long as the reel, and has its sound', pr.outputs.preview.key === pr.render_key && Math.abs(made.secs - pr.duration) < 0.06 && made.rms > 0.01, JSON.stringify(made));
+    await view('live');
+    await tool('sound');
+    check('the switches show what Claude set', (await page.locator('#voiceclean input').nth(0).isChecked()) && (await page.locator('#voiceclean input').nth(1).isChecked()));
+    // both off: the edit is what it was
+    await page.evaluate(() => edit((pl) => { pl.clean_voice = false; pl.even_voice = false; }));
+    await mode('00');
+    await saved();
+    check('with the voice clean-up off, the edit and the live view are what they were', (await project()).render_key === key0 && JSON.stringify(await sources()) === JSON.stringify(src0));
+  }
+
   // ---------------------------------------------------------------- post: CSV import, learning, export
   await tool('post');
   await page.setInputFiles('#csvfile', `${MEDIA}/posts.csv`);

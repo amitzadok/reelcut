@@ -183,6 +183,7 @@ function normalize(pl) {
   pl.sounds = (pl.sounds || []).map((x) => ({ ...SOUND0, ...x }));
   pl.fade_in ??= false; pl.fade_out ??= false;
   pl.music_start ??= 0; pl.music_levels ??= [];
+  pl.clean_voice ??= false; pl.even_voice ??= false;
   return pl;
 }
 // what is shown over the picture (plan.Layer): footage or an uploaded image, at second `at` of the reel
@@ -588,7 +589,13 @@ function setRenderKey(k) { if (k) { S.renderKey = k; updateStale(); } }
 const liveData = () => ({ plan: S.plan, clips: S.index.clips, info: S.project.clip_info, style: S.project.style, targets: S.project.targets || {},
   music: { on: useMusic(), volume: S.project.music_volume }, images: S.project.images || {}, sounds: S.project.sounds || {} });
 // after every change of the edit, of the subtitle style or of the music: the live view shows it at once
-function syncLive() { if (S.live && S.plan && S.index) S.live.setEdit(liveData()); }
+function syncLive() {
+  if (!S.live || !S.plan || !S.index) return;
+  S.live.setEdit(liveData());
+  if (S.liveMode != null && S.liveMode !== voiceMode()) loadLive();   // the voice clean-up was switched: other copies, other levels
+}
+// which voice clean-up the edit asks for: the live view plays other copies of the footage for it
+const voiceMode = () => (S.plan ? `${+!!S.plan.clean_voice}${+!!S.plan.even_voice}` : "00");
 function startLive() {
   if (!S.plan || !S.index) return;
   if (!S.live) {
@@ -608,7 +615,7 @@ function killLive() {
   clearTimeout(S.liveTimer);
   if (S.rec) stopRecord();
   const l = S.live;
-  S.live = null; S.liveSrc = null;
+  S.live = null; S.liveSrc = null; S.liveMode = null;
   if (l) l.destroy();
 }
 // The live view plays light copies of the footage. The server makes them once per file, in the
@@ -618,22 +625,34 @@ async function loadLive() {
   const p = S.project;
   if (!p || !S.live) return;
   let d = null;
-  try { d = await api("GET", `/api/projects/${encodeURIComponent(p.name)}/live`); } catch { /* asked again below */ }
-  if (!S.project || S.project.name !== p.name || !S.live) return;
-  if (d) { S.liveSrc = d; S.live.setSources(d); paintLiveWait(); }
-  const pending = !d || Object.values(d.clips).some((c) => !c.ready && !c.error) || (!!p.music && !d.music && !d.music_error);
+  const mode = S.liveMode = voiceMode();
+  paintLiveWait();
+  try { d = await api("GET", `/api/projects/${encodeURIComponent(p.name)}/live` + (mode === "00" ? "" : `?clean=${mode[0]}&even=${mode[1]}`)); } catch { /* asked again below */ }
+  if (!S.project || S.project.name !== p.name || !S.live || mode !== S.liveMode) return;   // a later request is on its way
+  if (d) {
+    const was = JSON.stringify(S.liveSrc ? S.liveSrc.voice : null);
+    d.mode = mode;
+    S.liveSrc = d; S.live.setSources(d); paintLiveWait();
+    const bad = Object.keys(d.clips).find((c) => d.clips[c].clean_error);
+    if ((bad || d.voice_error) && !S.voiceTold) { S.voiceTold = true; toast("לא הצלחתי לנקות את הקול" + (bad ? ` של ${S.index.clips[bad].file}` : "") + ". בתצוגה החיה הוא נשמע כמו שהוא.", true); }
+    if (S.tool === "sound" && was !== JSON.stringify(d.voice)) renderTools();   // by how much every file was raised or lowered
+  }
+  const pending = !d || Object.values(d.clips).some((c) => !c.ready && !c.error) || (!!p.music && !d.music && !d.music_error)
+    || (mode[1] === "1" && !d.voice && !d.voice_error);
   if (pending) S.liveTimer = setTimeout(loadLive, 1500);
 }
 // null when the live view can play; otherwise what it is waiting for
 function liveWait() {
   if (!S.plan || !S.live) return null;
   const d = S.liveSrc, used = [...new Set(S.plan.segments.concat(S.plan.layers.filter((L) => L.kind !== "image")).map((s) => s.clip_id))];
-  if (!d) return { text: "טוען את התצוגה החיה…" };
+  if (!d || d.mode !== voiceMode()) return { text: "טוען את התצוגה החיה…" };
   const bad = used.find((c) => d.clips[c] && d.clips[c].error);
   if (bad) return { text: `לא הצלחתי להכין את ${S.index.clips[bad].file} לתצוגה חיה`, sub: d.clips[bad].error, err: true };
   const todo = used.filter((c) => !d.clips[c] || !d.clips[c].ready);
-  if (!todo.length) return null;
+  if (!todo.length) return S.plan.even_voice && !d.voice && !d.voice_error ? { text: "מודד את עוצמת הדיבור בקבצים…" } : null;
   const done = used.length - todo.length, cur = Math.max(...todo.map((c) => (d.clips[c] || {}).progress || 0));
+  if (todo.every((c) => d.clips[c] && d.clips[c].cleaning)) return { text: "מנקה את הקול בחומר הגלם", sub: used.length > 1 ? `קובץ ${done + 1} מתוך ${used.length} · ${pct(cur)}` : pct(cur),
+    frac: (done + cur) / used.length, note: "קורה פעם אחת לכל קובץ. אפשר להמשיך לערוך בינתיים." };
   return { text: "מכין את חומר הגלם לתצוגה חיה", sub: used.length > 1 ? `קובץ ${done + 1} מתוך ${used.length} · ${pct(cur)}` : pct(cur),
     frac: (done + cur) / used.length, note: "קורה פעם אחת לכל קובץ. אפשר להמשיך לערוך בינתיים." };
 }
@@ -998,6 +1017,11 @@ function soundTool() {
           h("button", { class: "btn sm", id: "fade-out", title: "הסאונד של הקטע יורד בהדרגה בסופו", onclick: () => fadeSound(idx[0], "out") }, "פייד אאוט"),
           h("button", { class: "btn sm ghost", id: "pt-add", title: "נקודת עוצמה חדשה בדיוק במקום שבו עומד הסמן", onclick: () => pointAtPlayhead(idx[0]) }, icon("plus", 13), "נקודה במקום הסמן"))] : null,
       on ? h("div", { class: "small muted" }, "בציר הזמן: גרירת הקו הלבן שעל הקטע משנה את העוצמה של כולו. לחיצה כפולה על הקו מוסיפה נקודה, גרירת נקודה יוצרת עלייה או ירידה, ולחיצה כפולה על נקודה מוחקת אותה.") : null],
+    h("h3", {}, "ניקוי קול"),
+    h("div", { id: "voiceclean", class: "stack" },
+      sw("הפחתת רעש רקע", !!pl.clean_voice, (v) => edit((q) => { q.clean_voice = v; })),
+      sw("עוצמת דיבור אחידה בין הקבצים", !!pl.even_voice, (v) => edit((q) => { q.even_voice = v; })),
+      h("div", { class: "small muted", id: "voicenote" }, voiceNote())),
     h("h3", {}, "מוזיקה"),
     p.music ? [
       h("div", { class: "row" }, h("span", { class: "chip one", title: p.music }, icon("music", 12), p.music),
@@ -1028,6 +1052,25 @@ function soundTool() {
     S.rec ? h("div", { class: "small rec", id: "recnote" }, "מקליט… הסרטון מתנגן בלי קול, כדי שלא ייכנס להקלטה. ההקלטה נעצרת גם כשעוצרים את הניגון.")
       : names.length ? h("div", { class: "small muted" }, "לחיצה על צליל מוסיפה אותו במקום הסמן. בציר הזמן גוררים אותו למקומו, ולחיצה עליו פותחת את ההגדרות שלו.") : null,
     musicIn, sndIn);
+}
+
+// what the voice clean-up does to this edit, in a line or two
+function voiceNote() {
+  const pl = S.plan, d = S.liveSrc, out = [];
+  if (!Object.values(S.index.clips).some((c) => c.words && c.words.length)) return "בחומר הגלם לא נמצא דיבור, ולכן אין כאן מה לנקות.";
+  if (!pl.clean_voice && !pl.even_voice) return "לקבצים שיש בהם דיבור: פחות רחש וזמזום מתחת לקול, ועוצמת דיבור אחת בכל הקבצים. קובץ בלי דיבור נשאר כמו שהוא.";
+  if (pl.clean_voice) out.push("רחש, זמזום ורעש קבוע מונמכים מתחת לדיבור.");
+  if (pl.even_voice) {
+    const g = d && d.mode === voiceMode() ? d.voice : null;
+    if (!g) out.push(d && d.voice_error ? "לא הצלחתי למדוד את עוצמת הדיבור." : "מודד את עוצמת הדיבור…");
+    else {
+      const moved = Object.keys(g).filter((c) => Math.abs(g[c]) >= 0.5 && S.index.clips[c]);
+      out.push(Object.keys(g).length < 2 ? "יש דיבור רק בקובץ אחד, ואין למה להשוות אותו."
+        : !moved.length ? "הדיבור כבר באותה עוצמה בכל הקבצים."
+        : moved.map((c) => `${S.index.clips[c].file} ${g[c] > 0 ? "הוגבר" : "הונמך"} ב־${Math.abs(g[c]).toFixed(1)} dB`).join(" · "));
+    }
+  }
+  return out.join(" ");
 }
 
 // ---- look: colour and zoom

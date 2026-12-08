@@ -1,18 +1,19 @@
 """EditPlan -> Instagram-ready MP4 (1080x1920, 30fps, H.264/AAC)."""
 from __future__ import annotations
 
+import functools
 import json
 import math
 import re
 import statistics
 import subprocess
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 
-from . import media
+from . import audio, media
 from .captions import build_ass
 from .track import Tracks
 from .plan import MUSIC_VOLUME, EditPlan, Layer, Segment, write_text_atomic
@@ -379,6 +380,55 @@ def _level_filter(seg: Segment) -> str:
     return f"asetnsamples=n=256:p=0,volume='{_piecewise(pts, 4)}':eval=frame,"
 
 
+DENOISE = 12  # dB taken off the steady noise under speech
+
+
+@functools.lru_cache(maxsize=None)
+def denoise_delay() -> int:
+    """How many samples (at 48 kHz) this ffmpeg's afftdn lets the sound out late. The filter does not
+    say, and it is not the same in every version, so it is measured once: a click goes in, and where
+    it comes out is the delay (25 ms in ffmpeg 6). Left as it is, every cut would open with that
+    much silence and the voice would trail the lips."""
+    try:
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "aevalsrc='if(eq(n\\,6000)\\,0.9\\,0)':s=48000:d=0.5",
+                              "-af", "afftdn=nr=12:nf=-80", "-f", "s16le", "-ac", "1", "-"], capture_output=True, timeout=30).stdout
+        y = np.abs(np.frombuffer(raw[: len(raw) // 2 * 2], dtype="<i2").astype(np.int32))
+        late = int(np.argmax(y)) - 6000 if len(y) and y.max() > 1000 else 0
+        return late if 0 < late < 9600 else 0
+    except (OSError, subprocess.SubprocessError):
+        return 0
+
+
+def clean_filter(noise: float) -> str:
+    """Less noise under a voice: what is below a voice is cut off (rumble, wind on the microphone),
+    and the steady hiss is taken down from where it sits in this clip (`noise`, dB under full scale).
+    The sound comes out on time: what the noise filter holds back is cut off the front."""
+    late = denoise_delay()
+    return (f"highpass=f=80,afftdn=nr={DENOISE}:nf={min(-20.0, max(-80.0, noise)):.1f}"
+            + (f",atrim=start_sample={late},asetpts=PTS-STARTPTS" if late else ""))
+
+
+def voice_filters(plan: EditPlan, index: dict, work: Path, log: Callable[[str], None] = lambda m: None) -> Dict[str, str]:
+    """{clip id: the filters its sound goes through first}, for the voice clean-up the plan asks for.
+    Only clips in which someone speaks have any: the sound of a shot of the sea is not noise."""
+    if not (plan.clean_voice or plan.even_voice):
+        return {}
+    clean = plan.clean_voice
+    if clean and not media.has_filter("afftdn"):
+        log("this ffmpeg has no afftdn filter: the background noise is left as it is")
+        clean = False
+    levels = audio.voice_levels(work, index["clips"])
+    gains = audio.voice_gains(levels) if plan.even_voice else {}
+    out = {}
+    for cid, v in levels.items():
+        f = [clean_filter(v["noise"])] if clean else []
+        if abs(gains.get(cid, 0.0)) >= 0.05:
+            f.append(f"volume={gains[cid]:.1f}dB")
+        if f:
+            out[cid] = ",".join(f) + ","
+    return out
+
+
 def _music_from(plan: EditPlan, music: Path) -> str:
     """The song from the second the creator chose, ending with a comma. The file is played in a
     loop, so after its end the song goes on from its beginning. The cut is made on the decoded
@@ -523,12 +573,13 @@ def frame_layout(plan: EditPlan) -> Tuple[List[int], List[int]]:
 def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool = False,
                    faces: Optional[FaceCache] = None, cid: str = "", log: Callable[[str], None] = lambda m: None,
                    tracks: Optional[Tracks] = None, frames: Optional[int] = None, intermediate: bool = False,
-                   size: Optional[Tuple[int, int]] = None, whole: bool = False) -> None:
+                   size: Optional[Tuple[int, int]] = None, whole: bool = False, voice: str = "") -> None:
     """Render one shot as a vertical clip of exactly `frames` frames, with sound of exactly the same
     length (to the sample). `intermediate`: uncompressed sound, for files that are joined later
     (AAC adds a few milliseconds at the start of every file, which would add up at every cut).
     `size`: the picture's size when it is not the frame's (a layer's window); `whole`: the whole
-    picture is scaled to that size, nothing is cropped (a layer that shows its picture in its own shape)."""
+    picture is scaled to that size, nothing is cropped (a layer that shows its picture in its own shape).
+    `voice`: the clean-up filters of this clip's sound (voice_filters), ahead of the shot's own level."""
     src = Path(clip["path"])
     cid = cid or seg.clip_id
     track, item = subject_path(seg, clip, tmp, faces, tracks, cid, preview, log)
@@ -559,7 +610,7 @@ def render_segment(seg: Segment, clip: dict, out: Path, tmp: Path, preview: bool
     cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{seg.start:.3f}", "-t", f"{dur * speed + 0.25:.3f}", "-i", str(src)]
     if seg.keep_audio and clip["has_audio"]:
         # async + first_pts: the sound starts at the in-point even when the file's audio track starts late
-        af = f"aresample=48000:async=1:first_pts=0,{_level_filter(seg)}{_atempo(speed)}{exact}"
+        af = f"aresample=48000:async=1:first_pts=0,{voice}{_level_filter(seg)}{_atempo(speed)}{exact}"
         cmd += ["-vf", vf, "-af", af]
     else:
         cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-vf", vf, "-af", exact, "-map", "0:v:0", "-map", "1:a:0"]
@@ -660,7 +711,7 @@ def layer_frames(layer: Layer, total_frames: int) -> Tuple[int, int]:
 
 
 def _render_layers(plan: EditPlan, index: dict, proj: Path, tmp: Path, preview: bool, faces: FaceCache, tracks: Tracks,
-                   total_frames: int, log: Callable[[str], None]) -> List[dict]:
+                   total_frames: int, log: Callable[[str], None], voice: Optional[Dict[str, str]] = None) -> List[dict]:
     """Make every layer ready for the final pass: its picture at the size of its window (footage: a
     file with picture and sound; an image: a PNG), and a mask when its corners are round.
     Returns [{layer, file, mask, left, top, w, h, f0, frames, sound}] in the plan's order."""
@@ -691,7 +742,8 @@ def _render_layers(plan: EditPlan, index: dict, proj: Path, tmp: Path, preview: 
             left, top, w, h = layer.box(clip["display_w"], clip["display_h"], fw, fh)
             f = tmp / f"lay_{k:03d}.mov"
             render_segment(layer.as_segment(), clip, f, tmp, preview, faces, layer.clip_id, log, tracks,
-                           frames=frames, intermediate=True, size=(w, h), whole=layer.whole())
+                           frames=frames, intermediate=True, size=(w, h), whole=layer.whole(),
+                           voice=(voice or {}).get(layer.clip_id, ""))
             item["sound"] = bool(layer.keep_audio and clip["has_audio"] and layer.volume > 0)
             if layer.corner > 0:
                 item["mask"] = tmp / f"lay_{k:03d}_mask.png"
@@ -829,15 +881,18 @@ def render(
     for old in list(tmp.glob("seg_*.mp4")) + list(tmp.glob("seg_*.mov")) + list(tmp.glob("body.*")) + list(tmp.glob("lay_*")):
         old.unlink()
     frames, tds = frame_layout(plan)
+    voice = voice_filters(plan, index, proj / "work", log)
+    if voice:
+        log("voice clean-up")
     parts = []
     for i, seg in enumerate(plan.segments, 1):
         log(f"segment {i}/{len(plan.segments)}: {seg.clip_id} {seg.start:.2f}-{seg.end:.2f} ({seg.role})")
         p = tmp / f"seg_{i:03d}.mov"
         render_segment(seg, index["clips"][seg.clip_id], p, tmp, preview, faces, seg.clip_id, log, tracks,
-                       frames=frames[i - 1], intermediate=True)
+                       frames=frames[i - 1], intermediate=True, voice=voice.get(seg.clip_id, ""))
         parts.append(p)
     total_frames = sum(frames) - sum(tds[: len(parts) - 1])
-    layers = _render_layers(plan, index, proj, tmp, preview, faces, tracks, total_frames, log)
+    layers = _render_layers(plan, index, proj, tmp, preview, faces, tracks, total_frames, log, voice)
     faces.save()
 
     if any(tds[: len(parts) - 1]):

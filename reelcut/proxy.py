@@ -26,6 +26,12 @@ def proxy_path(work: Path, cid: str) -> Path:
     return work / "proxy" / f"{cid}.mp4"
 
 
+def clean_path(work: Path, cid: str, af: str) -> Path:
+    """The proxy of a clip with its voice cleaned by the filters `af`: one file per clip and filter,
+    so a copy made with other settings is never played for these."""
+    return work / "proxy" / f"{cid}_clean_{hashlib.sha1(af.encode()).hexdigest()[:8]}.mp4"
+
+
 def music_path(work: Path, music: Path) -> Path:
     """One file per music track, so a replaced track never plays from the old copy."""
     return work / "proxy" / f"music_{hashlib.sha1(str(music).encode()).hexdigest()[:10]}.m4a"
@@ -75,6 +81,23 @@ def build(clip: dict, dst: Path, progress: Callable[[float], None] = lambda f: N
     cmd += ["-movflags", "+faststart", str(part)]
     try:
         _run(cmd, float(clip.get("duration") or 0), progress)
+        os.replace(part, dst)
+    finally:
+        part.unlink(missing_ok=True)
+    progress(1.0)
+    return dst
+
+
+def build_clean(src: Path, dst: Path, af: str, duration: float = 0, progress: Callable[[float], None] = lambda f: None) -> Path:
+    """A proxy with its sound cleaned: the same picture, not encoded again, and the sound through the
+    filters the renderer puts on this clip (render.clean_filter). The live preview plays this copy
+    while the edit asks for a clean voice, so what is heard there is what the video will have."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.with_name(dst.stem + ".part.mp4")
+    cmd = ["ffmpeg", "-y", "-v", "error", "-nostats", "-progress", "pipe:1", "-i", str(src), "-map", "0:v:0", "-c:v", "copy",
+           "-map", "0:a:0", "-af", af, "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-movflags", "+faststart", str(part)]
+    try:
+        _run(cmd, duration, progress)
         os.replace(part, dst)
     finally:
         part.unlink(missing_ok=True)

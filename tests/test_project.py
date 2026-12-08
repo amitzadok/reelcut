@@ -35,6 +35,9 @@ def test_render_key_follows_what_is_seen_and_heard(project):
     assert key(lambda pl: setattr(pl.overlays[0], "text", "אחר")) != base
     assert key(lambda pl: setattr(pl, "fade_out", True)) != base
     assert key(lambda pl: setattr(pl, "captions", False)) != base
+    # and so does the voice clean-up, each switch by itself
+    clean, even = key(lambda pl: setattr(pl, "clean_voice", True)), key(lambda pl: setattr(pl, "even_voice", True))
+    assert len({base, clean, even}) == 3
 
 
 def test_render_key_sees_style_words_music_and_targets(project):

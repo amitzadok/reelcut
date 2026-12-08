@@ -367,6 +367,10 @@ class EditPlan(BaseModel):
     music_levels: List[LevelPoint] = Field(default_factory=list, description=(
         "Level points on the music along the reel: `t` = second of the reel, `v` = how loud the music is there, "
         "1.0 = the level the creator set for the music, 0 = silent (0-2). Straight lines between the points. Empty = one steady level"))
+    clean_voice: bool = Field(default=False, description=(
+        "Voice clean-up: take the steady background noise (hiss, hum, an air conditioner) down under the speech of every clip"))
+    even_voice: bool = Field(default=False, description=(
+        "Voice clean-up: bring the speech of all the clips to one level, so a clip recorded quieter is not quieter in the reel"))
 
     # --- timing ---------------------------------------------------------
     def transition_at(self, i: int) -> float:

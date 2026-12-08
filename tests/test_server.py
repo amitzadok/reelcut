@@ -109,6 +109,9 @@ def test_progress_lines_are_shown_in_hebrew():
     assert progress_text("segment 3/7: c1 1.00-2.00 (hook)") == "קטע 3 מתוך 7"
     assert progress_text("[c1] talk.mp4: scenes & silences").startswith("talk.mp4:")
     assert progress_text("Claude כותב את התשובה…") == "Claude כותב את התשובה…"
+    assert progress_text("layer 2/3: c2 1.00-2.20") == "שכבה 2 מתוך 3" and progress_text("voice clean-up") == "מודד ומנקה את הקול"
+    assert progress_text("layer 1: the image 'logo.png' is missing, left out") == "התמונה logo.png חסרה בפרויקט, והסרטון נוצר בלעדיה"
+    assert progress_text("sound ding.m4a: the file is missing, left out") == "הצליל ding.m4a חסר בפרויקט, והסרטון נוצר בלעדיו"
 
 
 def test_fixing_words(client, project):

@@ -938,7 +938,7 @@ void main() {
         }
         e.pre = i;
         const on = !m.paused && m.currentTime >= s.start - 0.005;
-        live.set(e, on && s.keep_audio ? RC.levelAt(s, m.currentTime) : 0);
+        live.set(e, on && s.keep_audio ? RC.levelAt(s, m.currentTime) * evened(s.clip_id) : 0);
       }
       // the piece that is leaving, during a transition: it follows the clock
       let p = 0;
@@ -948,7 +948,7 @@ void main() {
         if (eo && eo !== e && !eo.failed) {
           eo.live = true; eo.aim = null;
           steer(eo, srcTime(i - 1, T), o.speed || 1);
-          live.set(eo, o.keep_audio ? RC.levelAt(o, eo.el.currentTime) * (1 - p) : 0);
+          live.set(eo, o.keep_audio ? RC.levelAt(o, eo.el.currentTime) * evened(o.clip_id) * (1 - p) : 0);
           if (live.has(e)) live.set(e, live.get(e) * p);
         }
       }
@@ -975,7 +975,7 @@ void main() {
         }
         x.pre = id;
         const on = !m.paused && m.currentTime >= L.start - 0.005;
-        live.set(x, on && heard ? (L.volume ?? 1) * layerAlpha(L, T - sp.start, sp.end - sp.start) : 0);
+        live.set(x, on && heard ? (L.volume ?? 1) * evened(L.clip_id) * layerAlpha(L, T - sp.start, sp.end - sp.start) : 0);
       }
       const fd = fades(pl, total, T), out = hushed ? 0 : fd.sound, own = master ? 1 : out;   // without Web Audio every element carries the fade itself
       for (const x of pool.values()) {
@@ -1141,6 +1141,9 @@ void main() {
       if (!playing) cue();
       else if (mus) level(mus, music.on ? music.volume * RC.musicLevelAt(pl, T) * duckNow : 0);
     }
+    // the voice clean-up of the edit: with an even voice, the sound of a clip is raised or lowered by
+    // the dB the server measured for it (audio.voice_gains); a clean voice comes in the clip's source
+    const evened = (cid) => (pl && pl.even_voice && sources.voice && sources.voice[cid] ? Math.pow(10, sources.voice[cid] / 20) : 1);
     function setSources(s) {
       sources = s || { clips: {}, music: null };
       if (!pl) return;
@@ -1183,6 +1186,7 @@ void main() {
         // every effect and voice-over of the plan: where its element is, how loud, and where it goes ("voice": the music ducks under it)
         sounds: sounds.map((x, q) => { const e = spool.get(soundKey(q)); return e ? { t: e.el.currentTime, paused: e.el.paused, ready: e.el.readyState, level: e.level ?? 0, bus: e.bus } : null; }),
         hushed,
+        sources: Object.fromEntries(Object.entries(sources.clips || {}).map(([cid, c]) => [cid, c.src || null])),
         audio: ac ? ac.state : "none",
         caption: evShown >= 0 ? { words: events[evShown].words, hi: events[evShown].hi, dir: capEl.dir, shift: events[evShown].shift || 0 } : null,
         texts: ovEls.filter((o) => !o.el.hidden).map((o) => o.o.text),
