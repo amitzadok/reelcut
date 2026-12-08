@@ -79,12 +79,19 @@ def test_a_photo_becomes_a_clip_that_stands_still(tmp_path):
     assert (v["width"], v["height"], v["pix_fmt"], v["avg_frame_rate"]) == (1600, 1200, "yuv420p", f"{media.PHOTO_FPS}/1")
     assert float(v["duration"]) == pytest.approx(media.PHOTO_SECONDS, abs=0.01)
     assert (v["color_space"], v["color_transfer"], v["color_range"]) == ("bt709", "bt709", "tv")
-    # the photo's own colours, at its start, its middle and its end
-    for n in (0, 50, 99):
+    # the photo's own colours, at its start, in its middle, where its stretches meet and at its end
+    for n in (0, 50, 99, 100, 345, 599):
         assert np.abs(np.array(quarters(frame(clip, n))) - np.array(quarters(src))).max() <= 4, n
     assert sorted(f.name for f in clip.parent.iterdir()) == ["c1.mp4"]           # nothing left of the making
     info = media.probe(clip)
-    assert info.display_size == (1600, 1200) and not info.has_audio and info.duration == pytest.approx(10.0, abs=0.01)
+    assert info.display_size == (1600, 1200) and not info.has_audio and info.duration == pytest.approx(60.0, abs=0.01)
+    # a frame every tenth of a second all the way, and a key frame every ten seconds: the picture is kept once per stretch
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(clip)],
+                         capture_output=True, text=True, check=True).stdout.split()
+    times = [float(x.split(",")[0]) for x in out]
+    assert len(times) == 600 and max(abs(b - a - 0.1) for a, b in zip(times, times[1:])) < 0.002
+    assert [round(float(x.split(",")[0])) for x in out if "K" in x.split(",")[1]] == [0, 10, 20, 30, 40, 50]
+    assert clip.stat().st_size < 1_500_000
 
     # a photo larger than a zoom can use is brought down, an odd size is made even, and a PNG is read as well
     photo(tmp_path / "huge.png", 5000, 3001)
@@ -133,7 +140,7 @@ def test_a_project_takes_photos_as_clips(home, footage, tmp_path):
     assert "photo" not in clips["c1"] and clips["c1"]["path"] == str((footage / "v.mp4").resolve())
     c2 = clips["c2"]
     assert c2["photo"] == str((tmp_path / "beach.jpg").resolve()) and c2["path"] == str((p.dir / "stills" / "c2.mp4").resolve())
-    assert (c2["duration"], c2["display_w"], c2["display_h"], c2["has_audio"], c2["fps"]) == (10.0, 1200, 1600, False, 10.0)
+    assert (c2["duration"], c2["display_w"], c2["display_h"], c2["has_audio"], c2["fps"]) == (60.0, 1200, 1600, False, 10.0)
 
     # the index: one frame of it, nothing to listen to or to look for, and Claude is told it is a photo
     logs = []
@@ -161,7 +168,7 @@ def photo_index(tmp_path) -> dict:
     base = {"scene_cuts": [], "silences": [], "frames": [], "sheets": [], "transcript": [], "has_audio": False, "transfer": "bt709"}
     return {"language": "he", "clips": {
         "c1": {**base, "path": str(tmp_path / "a.mp4"), "duration": 8.0, "display_w": 720, "display_h": 1280, "fps": 30.0},
-        "c2": {**base, "path": str(tmp_path / "stills" / "c2.mp4"), "photo": str(tmp_path / "p.jpg"), "duration": 10.0,
+        "c2": {**base, "path": str(tmp_path / "stills" / "c2.mp4"), "photo": str(tmp_path / "p.jpg"), "duration": 60.0,
                "display_w": 1200, "display_h": 1600, "fps": 10.0},
     }}
 
@@ -192,7 +199,7 @@ def test_a_photo_in_the_reel_moves_as_the_plan_says(tmp_path):
     photo(tmp_path / "p.jpg", 1080, 1920)
     clip = tmp_path / "stills" / "c1.mp4"
     media.photo_clip(tmp_path / "p.jpg", clip)
-    c = {"path": str(clip), "photo": str(tmp_path / "p.jpg"), "duration": 10.0, "display_w": 1080, "display_h": 1920, "fps": 10.0,
+    c = {"path": str(clip), "photo": str(tmp_path / "p.jpg"), "duration": 60.0, "display_w": 1080, "display_h": 1920, "fps": 10.0,
          "has_audio": False, "transfer": "bt709"}
     s = Segment.model_validate(seg("c1", 0, 2, keep_audio=False, zoom="in", zoom_amount=1.5, zoom_x=GREEN_AT[0], zoom_y=GREEN_AT[1]))
     logs = []
@@ -239,7 +246,7 @@ def test_photos_come_in_through_the_app(home, footage, tmp_path):
     assert r.status_code == 200, r.text
     info = client.get("/api/projects/trip").json()["clip_info"]
     assert (info["c1"]["file"], info["c1"]["photo"]) == ("v.mp4", False)
-    assert (info["c2"]["file"], info["c2"]["photo"], info["c2"]["duration"], info["c2"]["has_audio"]) == ("beach.jpg", True, 10.0, False)
+    assert (info["c2"]["file"], info["c2"]["photo"], info["c2"]["duration"], info["c2"]["has_audio"]) == ("beach.jpg", True, 60.0, False)
     # photos are added to footage that was analyzed, and not while something is running
     assert client.post("/api/projects/trip/photos", files=[up(tmp_path / "food.png", "image/png")]).status_code == 409
     assert client.post("/api/projects/trip/analyze").status_code == 200

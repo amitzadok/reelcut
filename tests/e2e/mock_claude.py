@@ -94,6 +94,15 @@ def answer(system: str, texts: list, schema: str = "") -> dict:
         p["clean_voice"] = True
         told = "`clean_voice`" in system and "clean_voice" in schema and "even_voice" in schema
         return {"reply": "הפעלתי את הפחתת רעש הרקע." if told else "לא סופר לי על ניקוי קול.", "changed": True, "plan": p}
+    if "מהחומר החדש" in msg:
+        # a piece of the footage that came in last goes in at the end: the list of footage Claude gets holds
+        # what was added while the reel was being edited too
+        p = copy.deepcopy(current)
+        ids = re.findall(r"## Clip (c\d+)  \(", "\n".join(texts))
+        if ids:
+            p["segments"].append({"clip_id": ids[-1], "start": 0.5, "end": 2.0, "role": "broll", "reframe": "auto",
+                                  "keep_audio": False, "speed": 1, "reason": "מהחומר החדש"})
+        return {"reply": f"הוספתי בסוף קטע מ-{ids[-1]}." if ids else "לא סופר לי על חומר הגלם.", "changed": True, "plan": p}
     if "את התמונה מ" in msg:
         # a photo of the footage goes in at the end, with not a word about its zoom (the clean-up gives a photo that is
         # new to the edit a slow push-in). Said only when Claude was told about photos, and which clip is one.

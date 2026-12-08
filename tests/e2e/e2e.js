@@ -1191,6 +1191,35 @@ const NAME = 'boker-bayam';
     check('with the sounds taken off, the lane is gone and the edit is what it was', (await page.locator('.track.h-snd').count()) === 0 && Math.round(await hOf('#tl')) === Math.round(tlPlain) && (await project()).render_key === keyQ);
   }
 
+  // ---------------------------------------------------------------- sounds kept for the next projects
+  {
+    await page.keyboard.press('Escape');
+    await tool('sound');
+    await saved();
+    const keyK = (await project()).render_key, kit0 = (await get('/api/brand/sounds')).sounds.length, mine0 = await page.evaluate(() => Object.keys(S.project.sounds).length);
+    check('a sound is kept for other projects only when asked', (await page.locator('#sndkept').count()) === 0 && (await page.locator('.switch:has-text("לשמור צלילים")').count()) === 1);
+    await page.locator('.switch:has-text("לשמור צלילים")').click();
+    await seek(1.0);
+    await page.setInputFiles('#soundfile', `${MEDIA}/ding.wav`);
+    await page.waitForFunction((n) => Object.keys(S.project.sounds).length === n + 1 && S.plan.sounds.length === 1, mine0, { timeout: 20000 });
+    const name = await page.evaluate(() => S.plan.sounds[0].file);
+    const kit = (await get('/api/brand/sounds')).sounds;
+    check('with the switch on, an uploaded sound goes to the kept sounds as well', kit.length === kit0 + 1 && kit.some((b) => b.name === name && Math.abs(b.duration - 0.6) < 0.05)
+      && (await page.locator('#sndkept').count()) === 0, JSON.stringify(kit));        // it is in this project already: not offered twice
+    // as another project sees it: the sound is not one of its own, and is offered from the kept ones
+    await page.evaluate((name) => { delete S.project.sounds[name]; edit((pl) => { pl.sounds = []; }); renderTools(); }, name);
+    check('a project that does not have the sound is offered it', (await page.locator('#sndkept .chip').count()) >= 1 && (await page.locator('#sndkept').innerText()).includes(name.replace('.m4a', '')));
+    await seek(2.0);
+    await page.locator(`#sndkept .chip:has-text("${name.replace('.m4a', '')}")`).first().click();
+    await page.waitForFunction(() => S.plan.sounds.length === 1, null, { timeout: 20000 });
+    const took = await page.evaluate(() => ({ snd: S.plan.sounds[0], mine: Object.keys(S.project.sounds), kept: document.querySelectorAll('#sndkept .chip').length }));
+    check('a click brings it into the project and onto the reel, at the playhead', took.snd.file === name && Math.abs(took.snd.at - 2.0) < 0.011 && took.mine.includes(name), JSON.stringify(took));
+    await page.locator('.switch:has-text("לשמור צלילים")').click();
+    await page.evaluate(() => edit((pl) => { pl.sounds = []; }));
+    await saved();
+    check('and with the sound taken off the edit is what it was', (await project()).render_key === keyK);
+  }
+
   // ---------------------------------------------------------------- voice clean-up: less noise under the speech, one level in every file
   {
     const sources = () => page.evaluate(() => S.live.debug().sources);
@@ -1463,9 +1492,10 @@ const NAME = 'boker-bayam';
     await tool('media');
     await saved();
     const n0 = await clips(), files0 = await page.locator('.mclip:not(#images)').count(), key0 = (await project()).render_key;
-    check('the raw footage tool offers to add photos', (await page.locator('#addphoto').count()) === 1 && (await page.locator('.mclip .chip:has-text("תמונה")').count()) === 0);
+    check('the raw footage tool offers to add photos', (await page.locator('#addclips').count()) === 1 && (await page.locator('#footagefile').getAttribute('accept')).includes('image/jpeg')
+      && (await page.locator('.mclip .chip:has-text("תמונה")').count()) === 0);
     await seek(0.5);
-    await page.setInputFiles('#photofile', `${MEDIA}/photo.jpg`);
+    await page.setInputFiles('#footagefile', `${MEDIA}/photo.jpg`);
     await page.waitForFunction((n) => S.plan.segments.length === n + 1, n0, { timeout: 60000 });
     const i = await page.evaluate(() => S.sel.i);
     let s = await piece(i);
@@ -1473,7 +1503,7 @@ const NAME = 'boker-bayam';
       i === 1 && s.photo && s.start === 0 && s.end === 3 && s.zoom === 'in' && s.amount === 1.12 && s.sound === false && (await toastText()).includes('התמונה נכנסה לסרטון'), JSON.stringify(s));
     const info = await page.evaluate((c) => ({ ...S.project.clip_info[c], frames: S.index.clips[c].frames.length, files: document.querySelectorAll('.mclip:not(#images)').length,
       chips: document.querySelectorAll('.mclip .chip').length }), s.clip);
-    check('it is listed with the footage, as a photo', info.file === 'photo.jpg' && info.photo === true && info.duration === 10 && info.display_w === 1200 && info.display_h === 1600
+    check('it is listed with the footage, as a photo', info.file === 'photo.jpg' && info.photo === true && info.duration === 60 && info.display_w === 1200 && info.display_h === 1600
       && info.frames === 1 && info.files === files0 + 1 && (await page.locator('.mclip .chip:has-text("תמונה")').count()) === 1, JSON.stringify(info));
     await liveReady();
     const t0 = await startOf(i);
@@ -1496,6 +1526,13 @@ const NAME = 'boker-bayam';
     check('typing a length makes the piece that long', (await piece(i)).start === 0 && (await piece(i)).end === 4.5);
     await page.keyboard.press('Control+KeyZ');
     check('and ⌘Z brings back the 3 seconds', (await piece(i)).end === 3);
+    await page.fill('#photolen input', '25');
+    await page.locator('#photolen input').blur();
+    await page.waitForFunction((i) => S.plan.segments[i].end === 25, i);
+    const long = [await part(t0 + 0.05), await part(t0 + 24.9)];
+    check('a photo can stay for up to a minute, moving in all the while', (await page.locator('#photolen').innerText()).includes('עד 60') && Math.abs(long[0] - 1) < 0.01 && Math.abs(long[1] - 1 / 1.12) < 0.01, JSON.stringify(long));
+    await page.keyboard.press('Control+KeyZ');
+    check('and ⌘Z brings back the 3 seconds again', (await piece(i)).end === 3);
     // the look tool moves it another way
     await page.locator('.tclip').nth(i).click();
     await tool('look');
@@ -1555,6 +1592,59 @@ const NAME = 'boker-bayam';
     check('Claude, told which clip is a photo, puts it in, and it moves in slowly though Claude said nothing about a zoom',
       (await page.locator('.msg.ai').last().innerText()).includes('הכנסתי את התמונה בסוף') && theirs.photo && theirs.clip === s.clip && theirs.end === 2.5 && theirs.zoom === 'in' && theirs.amount === 1.12, JSON.stringify(theirs));
     // out again: the reel is the reel from before the photo
+    await page.keyboard.press('Escape');
+    await view('live');
+    await page.locator('.tclip').nth(n0).click();
+    await page.keyboard.press('Delete');
+    await saved();
+    check('and with that piece deleted the edit is what it was', (await clips()) === n0 && (await project()).render_key === key0);
+  }
+
+  // ---------------------------------------------------------------- more footage while the reel is edited: a video is looked through, and joins the list
+  {
+    await page.keyboard.press('Escape');
+    await view('live');
+    await tool('media');
+    await page.click('#addwhere .segc button:has-text("לסרטון, כקטע")');
+    await saved();
+    const n0 = await clips(), files0 = await page.evaluate(() => Object.keys(S.index.clips).length), key0 = (await project()).render_key;
+    const before = await page.evaluate(() => JSON.stringify(S.plan));
+    check('the raw footage tool takes videos and photos', (await page.locator('#addclips').innerText()).includes('הוספת חומר גלם') && (await page.locator('#footagefile').getAttribute('accept')).includes('video/'));
+    await page.setInputFiles('#footagefile', `${MEDIA}/v.mp4`);
+    await page.waitForFunction(() => S.job && S.job.kind === 'footage', null, { timeout: 30000 });
+    const during = await page.evaluate(() => ({ status: S.job.status, pill: (document.querySelector('.jobpill') || {}).innerText || '', off: document.querySelector('#addclips').disabled, note: document.querySelector('#addfootage').innerText }));
+    check('a video that is added is looked through as a job, and the tool says the edit can go on meanwhile',
+      during.status === 'running' && during.pill.includes('מנתח את החומר החדש') && during.off && during.note.includes('אפשר להמשיך לערוך'), JSON.stringify(during));
+    await page.waitForFunction((n) => S.index && Object.keys(S.index.clips).length === n + 1 && !(S.job && S.job.status === 'running'), files0, { timeout: 120000 });
+    await page.waitForTimeout(400);
+    const cid = await page.evaluate(() => Object.keys(S.index.clips).slice(-1)[0]);
+    const got = await page.evaluate((cid) => ({ file: S.index.clips[cid].file, frames: S.index.clips[cid].frames.length, info: S.project.clip_info[cid], tool: S.tool,
+      toast: document.querySelector('#toast').innerText, rows: document.querySelectorAll('.mclip:not(#images)').length, same: JSON.stringify(S.plan) }), cid);
+    check('when the work is done the video is in the footage with its pictures, and the edit is what it was',
+      /^v_\d+\.mp4$/.test(got.file) && got.frames > 1 && !!got.info && got.info.duration === 6 && got.info.photo === false && got.tool === 'media' && got.toast.includes('החומר החדש נוסף')
+      && got.rows === files0 + 1 && got.same === before && (await project()).render_key === key0, JSON.stringify({ ...got, same: got.same === before }));
+    // a piece of it goes into the reel like a piece of any footage, and the live view plays it
+    await seek(0.5);
+    await page.locator('.mclip').filter({ hasText: got.file }).locator('.mframe').first().click();
+    await page.waitForFunction((n) => S.plan.segments.length === n + 1, n0);
+    const i = await page.evaluate(() => S.sel.i);
+    await page.waitForFunction((cid) => S.liveSrc && S.liveSrc.clips[cid] && S.liveSrc.clips[cid].ready, cid, { timeout: 120000 });
+    await liveReady();
+    await seek((await startOf(i)) + 0.3);
+    const lv = await live();
+    check('a piece is taken from it like from any footage, and the live view plays it', (await page.evaluate((i) => S.plan.segments[i].clip_id, i)) === cid
+      && lv.late.length > 0 && lv.late.every((x) => x !== null && Math.abs(x) < 0.05), JSON.stringify(lv.late));
+    await shot('13h-footage');
+    await page.keyboard.press('Control+KeyZ');
+    await saved();
+    check('⌘Z takes the piece out, and the video stays in the footage', (await clips()) === n0 && (await project()).render_key === key0 && (await page.evaluate((cid) => !!S.index.clips[cid], cid)));
+    // Claude is given the new footage with the rest
+    await tool('chat');
+    await page.fill('.composer textarea', 'תשלב בסוף קטע מהחומר החדש');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector(`.msg.ai:has-text("הוספתי בסוף קטע מ-${cid}")`, { timeout: 60000 });
+    await page.waitForFunction((n) => S.plan.segments.length === n + 1, n0, { timeout: 20000 });
+    check('Claude is given the new footage with the rest, and can use it', (await page.evaluate(() => S.plan.segments[S.plan.segments.length - 1].clip_id)) === cid);
     await page.keyboard.press('Escape');
     await view('live');
     await page.locator('.tclip').nth(n0).click();

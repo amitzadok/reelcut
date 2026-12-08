@@ -355,6 +355,37 @@ def test_sounds_for_effects_and_voice_over(client, project):
     assert client.put(API + "/plan", json=pl).json()["render_key"] == key
 
 
+@needs_ffmpeg
+def test_sounds_kept_for_the_next_projects(client, project, home):
+    """A sound uploaded with "keep" is offered in every project; taking it copies it into the project."""
+    assert client.get("/api/brand/sounds").json() == {"sounds": []}
+    r = client.post(API + "/sounds", files={"file": ("ding.wav", wav(0.6), "audio/wav")}).json()
+    assert r["name"] == "ding.m4a" and r["brand"] == [] and not (home / ".brand" / "sounds").exists()        # not kept unless asked
+    r = client.post(API + "/sounds", files={"file": ("whoosh.wav", wav(0.9), "audio/wav")}, data={"keep": "true"}).json()
+    assert [b["name"] for b in r["brand"]] == ["whoosh.m4a"] and abs(r["brand"][0]["duration"] - 0.9) < 0.06
+    assert (home / ".brand" / "sounds" / "whoosh.m4a").is_file()
+    assert client.get("/api/brand/images").json() == {"images": []} and [p["name"] for p in client.get("/api/projects").json()] == ["demo"]
+    # another project (here: this one, without the sound) takes it from the kit
+    (project.dir / "sounds" / "whoosh.m4a").unlink()
+    assert sorted(client.get(API).json()["sounds"]) == ["ding.m4a"]
+    r = client.post(API + "/sounds/brand", json={"file": "whoosh.m4a"}).json()
+    assert r["name"] == "whoosh.m4a" and abs(r["sounds"]["whoosh.m4a"]["duration"] - 0.9) < 0.06
+    assert client.get(r["sounds"]["whoosh.m4a"]["url"]).status_code == 200
+    assert client.post(API + "/sounds/brand", json={"file": "whoosh.m4a"}).json()["name"] == "whoosh.m4a"     # taken twice: still one file
+    assert sorted(f.name for f in (project.dir / "sounds").iterdir()) == ["ding.m4a", "whoosh.m4a"]
+    # a sound of the project that happens to have the kept sound's name stays what it was
+    (home / ".brand" / "sounds" / "ding.m4a").write_bytes((home / ".brand" / "sounds" / "whoosh.m4a").read_bytes())
+    was = (project.dir / "sounds" / "ding.m4a").read_bytes()
+    assert client.post(API + "/sounds/brand", json={"file": "ding.m4a"}).json()["name"] == "ding_1.m4a"
+    assert (project.dir / "sounds" / "ding.m4a").read_bytes() == was
+    # what is not there, or is not a sound of the kit
+    assert client.post(API + "/sounds/brand", json={"file": "missing.m4a"}).status_code == 404
+    assert client.post(API + "/sounds/brand", json={"file": "../profile.json"}).status_code == 404
+    (home / ".brand" / "sounds" / "broken.m4a").write_bytes(b"nothing")
+    assert [b["name"] for b in client.get("/api/brand/sounds").json()["sounds"]] == ["whoosh.m4a", "ding.m4a"]   # one that cannot be read is not offered
+    assert client.post(API + "/sounds/brand", json={"file": "broken.m4a"}).status_code == 400
+
+
 # ------------------------------------------------------------------ brand kit and profile
 def test_brand_kit_starts_new_projects(client, home, tmp_path, monkeypatch):
     r = client.put("/api/profile/brand", json={"style": {"font": "Heebo", "size": 96, "box": True}}).json()

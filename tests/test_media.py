@@ -699,6 +699,7 @@ def test_export_bundle(footage, index, tmp_path):
         names = sorted(zf.namelist())
         assert names == ["README.txt", "captions.srt", "shots/01_hook.mp4", "shots/02_broll.mp4", "timeline.xml"]
         assert "שלום" in zf.read("captions.srt").decode("utf-8") and b"<xmeml" in zf.read("timeline.xml")
+        assert b"sounds/" not in zf.read("README.txt")
         zf.extract("shots/01_hook.mp4", tmp_path / "x")
     info = media.probe(tmp_path / "x" / "shots" / "01_hook.mp4")
     assert (info.width, info.height) == (1080, 1920) and info.duration == pytest.approx(0.8, abs=0.1)
@@ -706,6 +707,20 @@ def test_export_bundle(footage, index, tmp_path):
     img = source_frame(tmp_path / "x" / "shots" / "01_hook.mp4", 12)
     assert red_x(img[656:656 + 608]) == pytest.approx(square_x(0.4 + 12 / FPS), abs=0.01)
     assert red_x(img[:650]) is None and red_x(img[1270:]) is None
+
+    # the effects and voice-over of the reel come along: as files, in the timeline, and listed with their moments
+    (tmp_path / "sounds").mkdir()
+    ff("-f", "lavfi", "-i", "sine=frequency=880:duration=0.5", "-c:a", "aac", str(tmp_path / "sounds" / "ding.m4a"))
+    plan.sounds = make_plan([seg()], [], sounds=[{"file": "ding.m4a", "at": 1.0, "end": 60}, {"file": "gone.m4a", "at": 0.2},
+                                                {"file": "ding.m4a", "kind": "voice", "at": 0.3, "end": 60}]).sounds
+    z = export_bundle(plan, index, tmp_path, tmp_path / "out2.zip", "demo", log=lambda m: None)
+    with zipfile.ZipFile(z) as zf:
+        assert sorted(zf.namelist()) == ["README.txt", "captions.srt", "shots/01_hook.mp4", "shots/02_broll.mp4", "sounds/ding.m4a", "timeline.xml"]
+        xml, readme = zf.read("timeline.xml").decode("utf-8"), zf.read("README.txt").decode("utf-8")
+    assert xml.count("<name>effect ding</name>") == 1 and xml.count("<name>voice-over ding</name>") == 1 and "gone" not in xml
+    assert xml.count("/sounds/ding.m4a</pathurl>") == 1
+    lines = [ln.strip() for ln in readme.split("sounds/")[1].splitlines()[1:]]
+    assert lines == ["0:00.3  ding.m4a  (voice-over)", "0:01.0  ding.m4a  (effect)"]
 
 
 def test_hdr_footage_comes_out_as_normal_video(tmp_path):

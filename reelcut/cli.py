@@ -133,6 +133,28 @@ def analyze(
 
 
 @app.command()
+def add(
+    name: str,
+    clips: List[Path] = typer.Argument(..., exists=True, dir_okay=False, help="Videos and photos to add to the footage"),
+    whisper_model: Optional[str] = typer.Option(None, help="faster-whisper model name or path (default: ivrit.ai for Hebrew)"),
+):
+    """Add raw footage (videos, photos) to a project that already exists."""
+    media.require_ffmpeg()
+    from .project import Project
+
+    _proj(name)
+    os.environ["REELCUT_HOME"] = str(_home().resolve())
+    proj = Project(name)
+    new = proj.add_clips([c.resolve() for c in clips], whisper_model, _log)
+    meta = proj.meta()["clips"]
+    for cid in new:
+        c = meta[cid]
+        console.print(f"  {cid}: {Path(c.get('photo') or c['path']).name}  {c['duration']:.1f}s  {c['display_w']}x{c['display_h']}"
+                      f"{'' if c['has_audio'] else '  (no audio)'}")
+    console.print("[green]Added to the footage.[/green]" + ("" if proj.analyzed else " Run `reelcut analyze` to index it."))
+
+
+@app.command()
 def plan(name: str):
     """Ask Claude for an edit plan."""
     from .director import make_plan

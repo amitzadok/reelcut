@@ -151,9 +151,9 @@ const OSTYLE = { hook: "כותרת", label: "תווית", cta: "קריאה לפ�
 const ANIMS = { fade: "עמעום", pop: "קפיצה", slide: "החלקה", none: "ללא" };
 // what is running now (shown next to the spinner), and the same thing as a noun (when it did not finish)
 const JOBNAME = { analyze: "מנתח את החומר", plan: "Claude עורך", revise: "Claude עורך", review: "Claude בודק את התוצאה", hooks: "Claude מחפש פתיחות",
-  preview: "מכין תצוגה מדויקת", render: "מייצא את הסרטון", learn: "לומד את הסגנון", export: "מכין חבילת עריכה" };
+  preview: "מכין תצוגה מדויקת", render: "מייצא את הסרטון", learn: "לומד את הסגנון", export: "מכין חבילת עריכה", footage: "מנתח את החומר החדש" };
 const JOBNOUN = { analyze: "ניתוח החומר", plan: "העריכה", revise: "העריכה", review: "הבדיקה", hooks: "הצעת הפתיחות",
-  preview: "התצוגה המדויקת", render: "ייצוא הסרטון", learn: "הלמידה", export: "חבילת העריכה" };
+  preview: "התצוגה המדויקת", render: "ייצוא הסרטון", learn: "הלמידה", export: "חבילת העריכה", footage: "ניתוח החומר החדש" };
 const CLAUDE_EDITS = ["plan", "revise", "review"];  // jobs that replace the plan when they finish
 const CAP_PRESETS = [
   ["קלאסי", { size: 84, color: "#FFFFFF", highlight: "#FFE500", position: "bottom", box: false, max_words: 3 }],
@@ -207,6 +207,7 @@ const S = {
   openMsgs: new Set(), openNotes: false, src: null,  // src: the source player of the piece being trimmed (kept across redraws)
   copied: null,                                      // the settings of a piece, copied with ⌘C: {seg, n (its number then), wide}
   addOver: false, brandImages: [], keepImages: false, // the raw-footage tool: a click puts footage over the picture; the images kept for every project
+  brandSounds: [], keepSounds: false,                 // and the sounds (effects) kept for every project
   rec: null,                                         // a voice-over being recorded: {mr (the recorder), at (where in the reel it began), project}
 };
 
@@ -252,6 +253,7 @@ async function renderHome() {
 }
 
 const PHOTO_FILE = /\.(jpe?g|png|webp|heic|heif)$/i;   // a photo in the raw footage becomes a piece that stands still (and moves slowly)
+const isVideo = (f) => !PHOTO_FILE.test(f.name) && (f.type.startsWith("video/") || /\.(mp4|mov|m4v|mkv|webm|avi|mts)$/i.test(f.name));
 function newProjectForm() {
   let files = [];
   const list = h("div", { class: "row", style: { justifyContent: "center", marginTop: "8px" } });
@@ -261,7 +263,7 @@ function newProjectForm() {
   ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
   drop.addEventListener("drop", (e) => add(e.dataTransfer.files));
   function add(fl) {
-    files = files.concat([...fl].filter((f) => f.type.startsWith("video/") || /\.(mp4|mov|m4v|mkv|webm|avi|mts)$/i.test(f.name) || PHOTO_FILE.test(f.name)));
+    files = files.concat([...fl].filter((f) => isVideo(f) || PHOTO_FILE.test(f.name)));
     fill(list, ...files.map((f, i) => h("span", { class: "chip" }, PHOTO_FILE.test(f.name) ? `${f.name} · תמונה` : `${f.name} · ${(f.size / 1e6).toFixed(0)}MB`,
       h("a", { href: "#", title: "הסרה", onclick: (e) => { e.preventDefault(); e.stopPropagation(); files.splice(i, 1); add([]); } }, "✕"))));
   }
@@ -362,6 +364,7 @@ async function openProject(name) {
         openMsgs: new Set(), openNotes: false, src: null, showKeys: false, copied: null, addOver: false });
       api("GET", "/api/profile").then((prof) => { S.brand = prof.brand || null; }).catch(() => {});
       api("GET", "/api/brand/images").then((r) => { S.brandImages = r.images || []; if (S.tool === "media") renderTools(); }).catch(() => {});
+      api("GET", "/api/brand/sounds").then((r) => { S.brandSounds = r.sounds || []; if (S.tool === "sound") renderTools(); }).catch(() => {});
     }
     fixSel();
     S.job = p.job;
@@ -833,7 +836,7 @@ function mediaTool() {
       segc([["seg", "לסרטון, כקטע"], ["over", "מעל התמונה"]], over ? "over" : "seg", (v) => { S.addOver = v === "over"; renderTools(); })),
     h("div", { class: "small muted" }, over ? "מה שנוסף מעל התמונה מכסה אותה במקום הסמן, והקטעים שמתחת ממשיכים להישמע. מתאים לתמונות המחשה מעל דיבור, או לחלון קטן בפינה."
       : `בסרטון ${mmss(used)} מתוך ${mmss(raw)} שצולמו. הקטע החדש נכנס אחרי הסמן.`),
-    photosRow(),
+    footageRow(),
     clips.map(([cid, c]) => {
       const u = usedOf(cid);
       return h("div", { class: "mclip" },
@@ -854,16 +857,33 @@ function mediaTool() {
     }),
     imagesBox()];
 }
-// photos for the reel itself: each becomes footage (a piece that stands still and moves in slowly), and goes in after the playhead
+// more raw footage while the reel is being edited. A photo becomes footage at once (a piece that stands still and
+// moves in slowly) and goes in after the playhead; a video is looked through and transcribed first, like the
+// footage the project began with, and is then in the list here, to take pieces from
 const PHOTO_LEN = 3, PHOTO_ZOOM = 1.12;   // how long a photo stays on screen when it is put in, and how far its slow push-in goes
-function photosRow() {
-  const file = h("input", { type: "file", id: "photofile", multiple: true, accept: "image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif", hidden: true,
-    onchange: () => { if (file.files.length) uploadPhotos([...file.files]); file.value = ""; } });
-  return h("div", { class: "row", id: "addphotos" }, h("span", { class: "small muted grow" }, "תמונה נכנסת לסרטון כקטע, עם התקרבות איטית."),
-    h("button", { class: "btn sm", id: "addphoto", title: "תמונות (JPG, PNG, HEIC) נוספות לחומר הגלם ונכנסות לסרטון אחרי הסמן", onclick: () => file.click() }, icon("plus", 13), "הוספת תמונות"), file);
+function footageRow() {
+  const busy = jobIs("footage");
+  const file = h("input", { type: "file", id: "footagefile", multiple: true, accept: "video/*,image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif", hidden: true,
+    onchange: () => { if (file.files.length) uploadFootage([...file.files]); file.value = ""; } });
+  return h("div", { class: "row", id: "addfootage" },
+    h("span", { class: "small muted grow" }, busy ? "החומר החדש מנותח ומתומלל. אפשר להמשיך לערוך בינתיים, והוא יופיע כאן כשיהיה מוכן."
+      : "סרטון חדש מנותח ומתומלל ואז מופיע כאן. תמונה נכנסת לסרטון כקטע, עם התקרבות איטית."),
+    h("button", { class: "btn sm", id: "addclips", disabled: busy, title: "סרטונים ותמונות (JPG, PNG, HEIC) שנוספים לחומר הגלם של הפרויקט", onclick: () => file.click() }, icon("plus", 13), "הוספת חומר גלם"), file);
+}
+async function uploadFootage(files) {
+  const photos = files.filter((f) => PHOTO_FILE.test(f.name)), videos = files.filter(isVideo);
+  if (photos.length + videos.length < files.length) toast("חלק מהקבצים אינם סרטון או תמונה, והם לא נוספו", true);
+  if (!photos.length && !videos.length) return;
+  if (running()) return toast(`עדיין בעבודה: ${(S.job && S.job.status === "running" && JOBNOUN[S.job.kind]) || "פעולה אחרת"}. נסו שוב כשזה יסתיים.`, true);
+  if (photos.length && !(await uploadPhotos(photos))) return;
+  if (!videos.length) return;
+  const fd = new FormData();
+  videos.forEach((f) => fd.append("files", f));
+  toast(videos.length === 1 ? "מעלה את הסרטון…" : `מעלה ${videos.length} סרטונים…`);
+  await startJob("footage", fd);
 }
 async function uploadPhotos(files) {
-  if (claudeBusy()) return toast(BUSY, true);
+  if (claudeBusy()) { toast(BUSY, true); return false; }
   const fd = new FormData();
   files.forEach((f) => fd.append("files", f));
   toast(files.length === 1 ? "מכין את התמונה…" : `מכין ${files.length} תמונות…`);
@@ -872,7 +892,8 @@ async function uploadPhotos(files) {
     S.index = await api("GET", `/api/projects/${enc()}/index`);
     await refreshMeta();          // the list of files, and the light copies the live view plays
     insertPhotos(r.clips);
-  } catch (e) { toast(e.message, true); }
+    return true;
+  } catch (e) { toast(e.message, true); return false; }
 }
 // the new photos as pieces, one after the other, after the piece under the playhead: one step for ⌘Z
 function insertPhotos(cids) {
@@ -1033,7 +1054,7 @@ function soundTool() {
     const fd = new FormData(); fd.append("file", musicIn.files[0]);
     try { await api("POST", `/api/projects/${enc()}/music`, fd); toast("המוזיקה נוספה"); await refreshMeta(); renderTimeline(); } catch (e) { toast(e.message, true); }
   } });
-  const mine = S.project.sounds || {}, names = Object.keys(mine);
+  const mine = S.project.sounds || {}, names = Object.keys(mine), kept = (S.brandSounds || []).filter((b) => !mine[b.name]);
   const sndIn = h("input", { type: "file", accept: "audio/*,.m4a,.mp3,.wav", class: "hidden", id: "soundfile", onchange: () => { if (sndIn.files[0]) uploadSound(sndIn.files[0]); sndIn.value = ""; } });
   return h("div", { class: "stack" },
     h("h3", { class: "first" }, "הסאונד המקורי"),
@@ -1086,6 +1107,10 @@ function soundTool() {
         icon(S.rec ? "stop" : "mic", 13), S.rec ? "עצירת ההקלטה" : "הקלטת קריינות")),
     S.rec ? h("div", { class: "small rec", id: "recnote" }, "מקליט… הסרטון מתנגן בלי קול, כדי שלא ייכנס להקלטה. ההקלטה נעצרת גם כשעוצרים את הניגון.")
       : names.length ? h("div", { class: "small muted" }, "לחיצה על צליל מוסיפה אותו במקום הסמן. בציר הזמן גוררים אותו למקומו, ולחיצה עליו פותחת את ההגדרות שלו.") : null,
+    sw("לשמור צלילים שאני מעלה גם לפרויקטים הבאים", S.keepSounds, (v) => { S.keepSounds = v; }),
+    kept.length ? [h("div", { class: "small muted" }, "נשמרו מפרויקטים קודמים:"),
+      h("div", { class: "row wrap", id: "sndkept" }, kept.map((b) => h("button", { class: "chip pick", title: `הוספת ״${b.name}״ לפרויקט ולסרטון, במקום הסמן`, onclick: () => useKeptSound(b.name) },
+        icon("wave", 11), b.name.replace(/\.[^.]+$/, ""), h("span", { class: "muted" }, secs(b.duration)))))] : null,
     musicIn, sndIn);
 }
 
@@ -1463,6 +1488,11 @@ function poll() {
         if (j.kind === "learn") toast(j.logs.some((l) => l.includes("כבר למדתי")) ? "כבר למדתי מהעריכה הזאת, אין מה לעדכן" : "״הסגנון שלי״ התעדכן");
         if (j.kind === "hooks") { S.tool = "chat"; toast("הפתיחות מחכות בשיחה עם Claude"); }
         if (j.kind === "export") { S.tool = "post"; toast("החבילה מוכנה להורדה"); }
+        if (j.kind === "footage") {
+          try { S.index = await api("GET", `/api/projects/${encodeURIComponent(name)}/index`); } catch { /* the list stays as it was until the page is opened again */ }
+          S.tool = "media";
+          toast("החומר החדש נוסף לחומר הגלם. אפשר לקחת ממנו קטעים, או לבקש מ-Claude לשלב אותו.");
+        }
       }
       await refreshMeta();
       renderTimeline();
@@ -2838,13 +2868,26 @@ function addSound(file, patch = {}) {
 }
 async function uploadSound(f, patch) {
   const fd = new FormData(); fd.append("file", f, f.name || "sound");
+  fd.append("keep", S.keepSounds && !patch ? "true" : "false");   // a file that was uploaded; a voice-over recorded here belongs to its reel
   const name = S.project.name;
   try {
     const r = await api("POST", `/api/projects/${enc()}/sounds`, fd);
     if (!S.project || S.project.name !== name) return;
-    S.project.sounds = r.sounds;
+    S.project.sounds = r.sounds; S.brandSounds = r.brand || S.brandSounds;
     syncLive();
     addSound(r.name, patch);
+  } catch (e) { toast(e.message, true); }
+}
+// a sound kept from an earlier project: into this project, and onto the reel at the playhead
+async function useKeptSound(file) {
+  if (claudeBusy()) return toast(BUSY, true);
+  const name = S.project.name;
+  try {
+    const r = await api("POST", `/api/projects/${enc()}/sounds/brand`, { file });
+    if (!S.project || S.project.name !== name) return;
+    S.project.sounds = r.sounds;
+    syncLive();
+    addSound(r.name);
   } catch (e) { toast(e.message, true); }
 }
 /* Recording a voice-over: the reel plays from the playhead without its sound (so nothing of it gets into

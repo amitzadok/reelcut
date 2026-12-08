@@ -26,6 +26,7 @@ LABEL_REVIEW = "תיקונים אחרי בדיקה"
 
 _index_cache: Dict[str, Tuple[float, dict]] = {}
 _meta_lock = threading.RLock()  # the web app changes project.json from several threads
+_add_lock = threading.Lock()   # new footage comes in one batch at a time: its clip ids are taken when the batch starts
 
 
 def home() -> Path:
@@ -91,27 +92,48 @@ class Project:
             info["photo"] = str(Path(src).resolve())
         return info
 
-    def add_photos(self, photos: List[Path], log=lambda m: None) -> List[str]:
-        """Photos added to a project that is already being edited: each becomes a new clip, in the
-        project's list and, once the footage was analyzed, in its index. -> the new clip ids."""
-        from .analyze import analyze_clip
+    def add_clips(self, files: List[Path], whisper_model: Optional[str] = None, log=lambda m: None) -> List[str]:
+        """Footage added to a project that is already being edited: every file becomes a new clip, in
+        the project's list and, once the footage was analyzed, in its index. A video is looked through
+        and transcribed like the footage the project began with, which takes a while; the project's
+        files are touched only at the end, and not at all when one of the new files fails.
+        -> the new clip ids."""
+        from .analyze import MAX_FRAMES_TOTAL, analyze_clip
 
-        with _meta_lock:
+        with _add_lock:
             m = self.meta()
             n = max([int(c[1:]) for c in m["clips"] if c[1:].isdigit()], default=0)
-            new = {}
-            for k, src in enumerate(photos, 1):
-                if not media.is_photo(src):
-                    raise ValueError(f"{Path(src).name} is not a photo")
-                new[f"c{n + k}"] = self.clip_info(f"c{n + k}", Path(src))
-            if self.analyzed:
-                idx = self.index()
-                for cid, c in new.items():
-                    idx["clips"][cid] = analyze_clip(self.dir / "work", cid, c, m.get("language", "he"), log=log)
-                self.save_index(idx)
-            m["clips"].update(new)
-            self.save_meta(m)
+            new: Dict[str, dict] = {}
+            done: Dict[str, dict] = {}
+            try:
+                for k, src in enumerate(files, 1):
+                    new[f"c{n + k}"] = self.clip_info(f"c{n + k}", Path(src))
+                if self.analyzed:
+                    total = sum(c["duration"] for c in {**m["clips"], **new}.values() if not c.get("photo"))
+                    for cid, c in new.items():
+                        done[cid] = analyze_clip(self.dir / "work", cid, c, m.get("language", "he"), whisper_model,
+                                                 max(1.5, total / MAX_FRAMES_TOTAL), log)
+            except Exception:
+                for cid in list(new) + [f"c{n + len(new) + 1}"]:   # the stills made so far, the one that failed too
+                    (self.dir / "stills" / f"{cid}.mp4").unlink(missing_ok=True)
+                raise
+            with _meta_lock:
+                if done:
+                    idx = self.index()
+                    self.save_index({**idx, "clips": {**idx["clips"], **done}})
+                with self.edit_meta() as now:
+                    now["clips"].update(new)
+                    if any(c["has_audio"] for c in new.values()):
+                        # new speech can move the one level the voice clean-up brings every clip to: see render_key
+                        now["added"] = int(now.get("added") or 0) + 1
         return list(new)
+
+    def add_photos(self, photos: List[Path], log=lambda m: None) -> List[str]:
+        """Photos added to a project that is already being edited (see add_clips). -> the new clip ids."""
+        for src in photos:
+            if not media.is_photo(src):
+                raise ValueError(f"{Path(src).name} is not a photo")
+        return self.add_clips(photos, log=log)
 
     # --- metadata ----------------------------------------------------------
     def meta(self) -> dict:
@@ -187,6 +209,8 @@ class Project:
             payload["sounds"] = [{k: v for k, v in x.items() if k not in ("over_clip", "over_time")} for x in d["sounds"]]
         if d["clean_voice"] or d["even_voice"]:  # and an edit without voice clean-up
             payload["voice"] = [d["clean_voice"], d["even_voice"]]
+            if d["even_voice"] and m.get("added"):  # footage with sound that was added later: the one speech level may have moved
+                payload["voice"].append(m["added"])
         return hashlib.sha1(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
     def images(self) -> dict:

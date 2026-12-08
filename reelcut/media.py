@@ -113,9 +113,10 @@ def probe(path: Path) -> ProbeInfo:
 
 # ---- photos: a photo in the raw footage becomes a clip of its own, a still picture without sound
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
-PHOTO_SECONDS = 10.0   # how long that clip is: the longest a photo can stay on screen as one piece
+PHOTO_SECONDS = 60.0   # how long that clip is: the longest a photo can stay on screen as one piece
 PHOTO_LONG = 3840      # its long side at most, in pixels: room for a zoom on a detail
 PHOTO_FPS = 10         # a picture that stands still needs few frames; whatever shows it brings it to its own pace
+PHOTO_ROUND = 10       # seconds between its key frames: the picture is coded once, and that stretch is repeated
 SRGB_PROFILE = Path("/System/Library/ColorSync/Profiles/sRGB Profile.icc")   # macOS
 
 
@@ -155,7 +156,10 @@ def read_photo(src: Path):
 def photo_clip(src: Path, dst: Path) -> None:
     """Make the clip a photo is edited as: the picture standing still for PHOTO_SECONDS, without
     sound, at the photo's own size (up to PHOTO_LONG on its long side). From there on it is footage
-    like any other: framed, zoomed, shown live and rendered by the same code."""
+    like any other: framed, zoomed, shown live and rendered by the same code.
+    The picture is coded once, as a stretch of PHOTO_ROUND seconds in which nothing changes (one
+    key frame, and frames that say "the same"), and the clip is that stretch several times over,
+    copied: a large photo takes a few seconds and a few megabytes, however long the clip is."""
     import cv2
 
     img = read_photo(src)
@@ -165,20 +169,21 @@ def photo_clip(src: Path, dst: Path) -> None:
     if (nw, nh) != (w, h):
         img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    png, part = dst.with_suffix(".png"), dst.with_name(dst.stem + ".part.mp4")
+    png, one, part = dst.with_suffix(".png"), dst.with_name(dst.stem + ".round.mp4"), dst.with_name(dst.stem + ".part.mp4")
     try:
         if not cv2.imwrite(str(png), img, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
             raise FFmpegError(f"cannot write {png}")
         # a photo's colours are full range RGB; video is bt709 in the narrow range, and says so
-        run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-framerate", str(PHOTO_FPS), "-i", str(png), "-t", f"{PHOTO_SECONDS}",
-             "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
-             "-tune", "stillimage", "-crf", "16", "-g", str(PHOTO_FPS // 2),   # a key frame every half second, for seeking
-             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-             "-movflags", "+faststart", "-an", str(part)])
+        run(["ffmpeg", "-y", "-v", "error", "-framerate", str(PHOTO_FPS), "-i", str(png),
+             "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,loop=loop=-1:size=1", "-t", str(PHOTO_ROUND),
+             "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-crf", "16", "-g", str(PHOTO_FPS * PHOTO_ROUND), "-bf", "0",
+             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-an", str(one)])
+        run(["ffmpeg", "-y", "-v", "error", "-stream_loop", str(round(PHOTO_SECONDS / PHOTO_ROUND) - 1), "-i", str(one),
+             "-c", "copy", "-movflags", "+faststart", str(part)])
         part.replace(dst)
     finally:
-        png.unlink(missing_ok=True)
-        part.unlink(missing_ok=True)
+        for f in (png, one, part):
+            f.unlink(missing_ok=True)
 
 
 def sound_length(path: Path) -> float:

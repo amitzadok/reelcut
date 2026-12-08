@@ -380,6 +380,50 @@ def add_photos(name: str, files: List[UploadFile] = File(...)):
     return {"clips": added}
 
 
+@app.post("/api/projects/{name}/footage")
+def add_footage(name: str, files: List[UploadFile] = File(...)):
+    """Videos added to the raw footage while the reel is being edited. They are looked through and
+    transcribed like the footage the project began with, and that takes a while: a job. The edit
+    goes on meanwhile; the new clips are in the footage when the job is done."""
+    p = get_project(name)
+    if not p.analyzed:
+        raise HTTPException(409, "אפשר להוסיף חומר גלם אחרי שניתוח החומר מסתיים")
+    job = JOBS.get(name)
+    if job and job.status == "running":
+        raise HTTPException(409, "יש פעולה שרצה בפרויקט הזה. נסו שוב כשהיא תסתיים.")
+    for up in files:
+        if Path(up.filename or "").suffix.lower() not in VIDEO_EXT:
+            raise HTTPException(400, f"זה לא קובץ וידאו: {up.filename}")
+    saved = [_save_upload(up, p.dir / "media") for up in files]
+
+    def forget():
+        for f in saved:
+            f.unlink(missing_ok=True)
+
+    try:  # a file that cannot be read is refused now, and not minutes into the work
+        for f in saved:
+            media.probe(f)
+    except Exception:
+        forget()
+        raise HTTPException(400, "לא הצלחתי לקרוא את אחד הקבצים")
+    model = os.environ.get("REELCUT_WHISPER_MODEL") or None
+
+    def work(job: Job):
+        job.log("מנתח את החומר החדש" if len(saved) == 1 else f"מנתח את החומר החדש ({len(saved)} קבצים)")
+        try:
+            p.add_clips(saved, model, log=job.log)
+        except Exception:
+            forget()
+            raise
+        job.log("החומר החדש נוסף לחומר הגלם")
+
+    try:
+        return start_job(name, "footage", work, after=lambda: start_proxies(p)).as_dict()
+    except HTTPException:
+        forget()
+        raise
+
+
 @app.get("/api/projects/{name}/index")
 def project_index(name: str):
     p = get_project(name)
@@ -548,11 +592,59 @@ def use_brand_image(name: str, body: BrandImageIn):
     return {"name": _take_image(p, dst), "images": _images(p)}
 
 
-# ---- sounds heard on top of the reel: effects, and voice-over recorded in the editor
+# ---- sounds heard on top of the reel: effects, and voice-over recorded in the editor.
+# Like the images, the ones to use again are kept in the brand kit.
+_kit_lengths: Dict[str, tuple] = {}   # {path: (mtime, seconds)}: a kept sound is measured once
+
+
+def _brand_sounds() -> list:
+    d = _brand_dir() / "sounds"
+    out = []
+    for f in sorted((f for f in d.iterdir() if f.suffix.lower() == ".m4a"), key=lambda f: f.stat().st_mtime) if d.is_dir() else []:
+        mtime = f.stat().st_mtime
+        hit = _kit_lengths.get(str(f))
+        if not hit or hit[0] != mtime:
+            hit = _kit_lengths[str(f)] = (mtime, media.sound_length(f))
+        if hit[1] >= 0.05:
+            out.append({"name": f.name, "duration": round(hit[1], 3)})
+    return out
+
+
+@app.get("/api/brand/sounds")
+def brand_sounds():
+    return {"sounds": _brand_sounds()}
+
+
+class BrandSoundIn(BaseModel):
+    file: str
+
+
+@app.post("/api/projects/{name}/sounds/brand")
+def use_brand_sound(name: str, body: BrandSoundIn):
+    """Bring a sound of the brand kit into this project (a copy: the project stays whole on its own)."""
+    p = get_project(name)
+    src = _brand_dir() / "sounds" / Path(body.file).name
+    if src.suffix.lower() != ".m4a" or not src.is_file():
+        raise HTTPException(404, "הצליל לא נמצא בין הצלילים השמורים")
+    length = media.sound_length(src)
+    if length < 0.05:
+        raise HTTPException(400, "לא הצלחתי לקרוא את הצליל")
+    dst, n = p.dir / "sounds" / src.name, 1
+    while dst.exists() and dst.stat().st_size != src.stat().st_size:   # another sound of the project has this name: it stays
+        dst = p.dir / "sounds" / f"{src.stem}_{n}.m4a"
+        n += 1
+    if not dst.exists():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+    p.add_sound(dst, length)
+    return {"name": dst.name, "sounds": _sounds(p)}
+
+
 @app.post("/api/projects/{name}/sounds")
-def upload_sound(name: str, file: UploadFile = File(...)):
-    """A sound for this project. It is kept as AAC in an MP4 file, whatever came in (an MP3, a WAV,
-    what the browser's recorder makes): every browser plays that and finds any moment of it exactly."""
+def upload_sound(name: str, file: UploadFile = File(...), keep: bool = Form(False)):
+    """A sound for this project; keep=True also puts it in the brand kit, for the next projects.
+    It is kept as AAC in an MP4 file, whatever came in (an MP3, a WAV, what the browser's recorder
+    makes): every browser plays that and finds any moment of it exactly."""
     p = get_project(name)
     if Path(file.filename or "").suffix.lower() not in SOUND_EXT:
         raise HTTPException(400, "קובץ צליל לא נתמך")
@@ -573,7 +665,11 @@ def upload_sound(name: str, file: UploadFile = File(...)):
         dst.unlink(missing_ok=True)
         raise HTTPException(400, "הצליל ארוך מדי (עד 10 דקות)" if length > MAX_SOUND else "לא הצלחתי לקרוא את הצליל")
     p.add_sound(dst, length)
-    return {"name": dst.name, "sounds": _sounds(p)}
+    if keep:
+        kit = _brand_dir() / "sounds"
+        kit.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(dst, kit / dst.name)
+    return {"name": dst.name, "sounds": _sounds(p), "brand": _brand_sounds()}
 
 
 @app.get("/api/projects/{name}/sound-peaks/{file}")
