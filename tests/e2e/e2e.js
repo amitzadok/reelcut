@@ -776,6 +776,9 @@ const NAME = 'boker-bayam';
   await idle();
   const chips = await page.locator('.msg.ai').last().locator('.chip').allInnerTexts();
   check('review without changes says so', chips.join(',') === 'בדיקה,ללא שינוי', chips.join(','));
+  const box = await page.locator('.composer textarea').boundingBox();
+  check('after a long conversation the box to write in is still on screen', !!box && box.y + box.height <= page.viewportSize().height,
+    JSON.stringify(box));
 
   // ---------------------------------------------------------------- versions: restoring keeps unsaved manual work as a version
   await page.locator('.tclip').nth(1).click();
