@@ -161,7 +161,7 @@ const CAP_PRESETS = [
   ["נקי", { size: 68, color: "#FFFFFF", highlight: "#FFFFFF", position: "bottom", box: true, max_words: 4 }],
   ["ניאון", { size: 92, color: "#FFFFFF", highlight: "#00E5FF", position: "bottom", box: false, max_words: 2 }],
 ];
-const CATS = { pacing: "קצב", structure: "מבנה", hook: "פתיחה", text: "טקסטים", captions: "כתוביות", look: "מראה", transitions: "מעברים", audio: "סאונד", length: "אורך", other: "כללי" };
+const CATS = { pacing: "קצב", structure: "מבנה", hook: "פתיחה", text: "טקסטים", captions: "כתוביות", look: "מראה", transitions: "מעברים", audio: "סאונד", layers: "שכבות", sounds: "אפקטים וקריינות", music: "מוזיקה", length: "אורך", other: "כללי" };
 const PERF = { views: "צפיות", reach: "חשיפה", likes: "לייקים", comments: "תגובות", saves: "שמירות", shares: "שיתופים", follows: "עוקבים חדשים", avg_watch_s: "זמן צפייה ממוצע (שנ׳)" };
 const KEYS = [
   ["רווח", "ניגון ועצירה"], ["S", "חיתוך הקטע במקום הסמן"], ["D", "שכפול הנבחר"], ["Delete", "מחיקת הנבחר"],
