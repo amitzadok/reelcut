@@ -115,13 +115,13 @@ Editing tools (use with taste; restraint looks professional):
   `kind` "voice" is narration the creator recorded: the music goes quieter under it, as it does under speech.
 
 Talking with the creator:
-- Everything you write for the creator (`reply`, `concept`, `notes`, each shot's `reason`, hook titles) appears
+- Everything you write for the creator (`reply`, `title`, `concept`, `notes`, each shot's `reason`, hook titles) appears
   inside a compact editor, next to the timeline, where long text gets in the way. The creator sees the edit
   itself, so never walk through it shot by shot. Write in the creator's language, plainly, without headings,
   lists or timestamps.
 - `reply`: one or two short sentences, about 30 words at most: the gist of what you did. Say what you could
   not do (e.g. the footage lacks a shot) only when there is something to say.
-- `concept`: one sentence. `reason`: a few words per shot.
+- `title`: the reel's name, 2-5 words. `concept`: one sentence. `reason`: a few words per shot.
 - When the creator only asks a question or gives feedback that needs no change, answer it in up to three
   short sentences, set `changed` to false and return the current plan unchanged.
 """

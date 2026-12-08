@@ -6,7 +6,7 @@ const { chromium } = require('playwright');
 const MEDIA = process.argv[2];
 const SHOTS = process.argv[3] || null;
 const BASE = process.argv[4] || 'http://127.0.0.1:8765';
-const NAME = 'boker-bayam';
+let NAME = null;   // the app names the project's folder (by the date): read from the address once the files are up
 
 (async () => {
   // a made-up microphone (it beeps), allowed without asking: for recording a voice-over
@@ -65,7 +65,7 @@ const NAME = 'boker-bayam';
 
   // ---------------------------------------------------------------- create, analyze, first edit (+ automatic review)
   await page.goto(BASE + '/');
-  await page.fill('input[placeholder^="שם"]', NAME);
+  check('a new reel asks for no name', (await page.locator('.startform input:not([type=file])').count()) === 0);
   await page.fill('textarea', 'רילז על הבוקר שלי בים, מהקפה הראשון ועד הגל הראשון');
   await page.setInputFiles('input[type=file]', [`${MEDIA}/h.mp4`, `${MEDIA}/photo.jpg`, `${MEDIA}/v.mp4`]);
   const chosen = await page.locator('.drop .chip').allInnerTexts();
@@ -74,13 +74,18 @@ const NAME = 'boker-bayam';
   check('a file can be taken out of the list', (await page.locator('.drop .chip').count()) === 2);
   await shot('01-home');
   await page.click('button[type=submit]');
-  await page.click('button:has-text("התחלת הניתוח")');
-  await page.waitForSelector('button:has-text("יצירת עריכה"):not([disabled])', { timeout: 120000 });
-  await page.click('button:has-text("יצירת עריכה")');
+  // one button: the footage is looked through, and Claude edits and reviews, with no other click
+  await page.waitForSelector('#making .step', { timeout: 60000 });
+  NAME = decodeURIComponent((await page.evaluate(() => location.hash)).split('/')[2]);
+  check('the folder is named by the date', /^\d{4}-\d{2}-\d{2}(-\d+)?$/.test(NAME), NAME);
+  const shown = await page.locator('#making .step').evaluateAll((els) => els.map((e) => e.dataset.step));
+  check('while the reel is made, its steps are shown', shown.join(',') === 'upload,listen,edit,review', shown.join(','));
+  check('and the reel is called by its idea', (await page.locator('.crumb').innerText()) === 'רילז על הבוקר שלי בים');
   await page.waitForSelector('.tclip', { timeout: 180000 });
   await page.waitForTimeout(500);
   let p = await project();
   log('first edit');
+  check('then by the name Claude gave it', (await page.locator('.crumb').innerText()) === 'בדיקה' && p.title === 'בדיקה');
   check('the plan dropped the clip that does not exist', (await clips()) === 3, `clips=${await clips()}`);
   check('automatic review answered in the chat', (await page.locator('.msg.ai').count()) === 2 && (await page.locator('.msg.ai .chip:has-text("בדיקה")').count()) === 1);
   check('review fix became its own version', p.versions.length === 2 && p.versions[1].label === 'תיקונים אחרי בדיקה', JSON.stringify(p.versions.map((v) => v.label)));

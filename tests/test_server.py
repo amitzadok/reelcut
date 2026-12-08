@@ -23,10 +23,10 @@ def client(project):
     server.JOBS.clear()
 
 
-def wait_job(client, timeout=10.0) -> dict:
+def wait_job(client, timeout=10.0, name="demo") -> dict:
     end = time.time() + timeout
     while time.time() < end:
-        job = client.get(API + "/job").json()
+        job = client.get(f"/api/projects/{name}/job").json()
         if job and job["status"] != "running":
             return job
         time.sleep(0.02)
@@ -193,6 +193,62 @@ def test_first_edit(client, project, monkeypatch):
     assert project.plan().title == "חדש" and project.version_label("v002") == LABEL_FIRST
     assert project.baseline_version().stem == "v002" and project.hooks() is None
     assert project.chat()[-1] | {"ts": 0} == {"role": "assistant", "text": "בניתי עריכה", "version": "v002", "ts": 0}
+
+
+def test_a_new_project_needs_no_name(client, project, monkeypatch):
+    from reelcut import media
+
+    monkeypatch.setattr(media, "probe", lambda path: media.ProbeInfo(
+        duration=3.0, width=1920, height=1080, rotation=0, fps=30.0, has_audio=True))
+    upload = lambda: [("files", ("a.mov", b"x", "video/quicktime"))]   # noqa: E731
+    today = time.strftime("%Y-%m-%d")
+    first = client.post("/api/projects", data={"brief": "הבוקר שלי בים: מהקפה הראשון ועד הגל"}, files=upload()).json()
+    second = client.post("/api/projects", data={"brief": "עוד ריל"}, files=upload()).json()
+    assert first["name"] == today and second["name"] == f"{today}-2"           # the folder: the date
+    assert first["title"] == "הבוקר שלי בים" and second["title"] == "עוד ריל"   # on screen: the idea's first words
+    assert first["job"] is None                                                 # nothing starts unless asked
+    assert client.get(API).json()["title"] == "demo"                            # a project with a name is called by it
+    assert client.put(f"/api/projects/{today}/settings", json={"title": "  הים בבוקר "}).json()["ok"]
+    assert client.get(f"/api/projects/{today}").json()["title"] == "הים בבוקר"
+    r = client.post("/api/projects", data={"brief": "  "}, files=upload())
+    assert r.status_code == 400 and "על מה הריל" in r.json()["detail"]
+
+
+def test_make_goes_from_the_footage_to_a_first_edit(client, project, monkeypatch):
+    import reelcut.analyze as analyze
+    from reelcut.project import Project
+
+    fresh = Project("fresh")
+    fresh.dir.mkdir()
+    fresh.save_meta({**project.meta(), "name": "fresh", "title": "רילז קצר", "title_auto": True, "review": False})
+    seen = []
+
+    def fake_analysis(proj, clips, language, model, log):
+        for cid in clips:
+            log(f"[{cid}] {cid}.mp4: scenes & silences")
+            seen.append(server.JOBS["fresh"].detail)
+        Project(proj.name).save_index(project.index())
+
+    monkeypatch.setattr(analyze, "analyze_project", fake_analysis)
+    monkeypatch.setattr(server, "start_proxies", lambda p: None)
+    monkeypatch.setattr(director, "make_plan", lambda *a, **k: Revision(reply="בניתי עריכה", changed=True, plan=make_plan(title="הים בבוקר")))
+    assert client.post("/api/projects/fresh/make").json()["kind"] == "make"
+    job = wait_job(client, name="fresh")
+    assert job["status"] == "done", job
+    assert [s["key"] for s in job["stages"]] == ["listen", "edit"] and seen == ["קובץ 1 מתוך 2", "קובץ 2 מתוך 2"]
+    d = client.get("/api/projects/fresh").json()
+    assert d["analyzed"] and d["has_plan"] and d["versions"][0]["label"] == LABEL_FIRST
+    assert d["title"] == "הים בבוקר"   # Claude named the reel
+
+    # once more, after the footage was looked at: straight to the edit; Claude failing says so, and the name stays
+    def boom(*a, **k):
+        raise RuntimeError("התשובה נקטעה")
+
+    monkeypatch.setattr(director, "make_plan", boom)
+    client.post("/api/projects/fresh/make")
+    job = wait_job(client, name="fresh")
+    assert job["status"] == "error" and "התשובה נקטעה" in job["error"] and [s["key"] for s in job["stages"]] == ["edit"]
+    assert fresh.chat()[-1].get("error") is True and client.get("/api/projects/fresh").json()["title"] == "הים בבוקר"
 
 
 def test_a_question_changes_nothing(client, project, monkeypatch):

@@ -155,7 +155,9 @@ REELCUT_HOME=/tmp/reelcut-e2e ANTHROPIC_BASE_URL=http://127.0.0.1:8799 ANTHROPIC
 node tests/e2e/e2e.js /tmp/reelcut-media /tmp/reelcut-shots
 ```
 
-`REELCUT_HOME` must be an empty folder (the test creates the project `boker-bayam`). The script
+`REELCUT_HOME` must be an empty folder (the test creates a project, which the app names by the date),
+and the fake Claude must be a fresh one: it answers the first review of the preview with a fix and
+every later one with none, so start it again before each run. The script
 prints one line per check and `ALL PASSED` at the end; screenshots of every stage go to the second
 argument (the folder must exist).
 

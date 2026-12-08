@@ -150,11 +150,11 @@ const POS = { top: "למעלה", center: "באמצע", bottom: "למטה" };
 const OSTYLE = { hook: "כותרת", label: "תווית", cta: "קריאה לפעולה" };
 const ANIMS = { fade: "עמעום", pop: "קפיצה", slide: "החלקה", none: "ללא" };
 // what is running now (shown next to the spinner), and the same thing as a noun (when it did not finish)
-const JOBNAME = { analyze: "מנתח את החומר", plan: "Claude עורך", revise: "Claude עורך", review: "Claude בודק את התוצאה", hooks: "Claude מחפש פתיחות",
+const JOBNAME = { make: "מכין את הריל", analyze: "מנתח את החומר", plan: "Claude עורך", revise: "Claude עורך", review: "Claude בודק את התוצאה", hooks: "Claude מחפש פתיחות",
   preview: "מכין תצוגה מדויקת", render: "מייצא את הסרטון", learn: "לומד את הסגנון", export: "מכין חבילת עריכה", footage: "מנתח את החומר החדש" };
-const JOBNOUN = { analyze: "ניתוח החומר", plan: "העריכה", revise: "העריכה", review: "הבדיקה", hooks: "הצעת הפתיחות",
+const JOBNOUN = { make: "הכנת הריל", analyze: "ניתוח החומר", plan: "העריכה", revise: "העריכה", review: "הבדיקה", hooks: "הצעת הפתיחות",
   preview: "התצוגה המדויקת", render: "ייצוא הסרטון", learn: "הלמידה", export: "חבילת העריכה", footage: "ניתוח החומר החדש" };
-const CLAUDE_EDITS = ["plan", "revise", "review"];  // jobs that replace the plan when they finish
+const CLAUDE_EDITS = ["make", "plan", "revise", "review"];  // jobs that replace the plan when they finish
 const CAP_PRESETS = [
   ["קלאסי", { size: 84, color: "#FFFFFF", highlight: "#FFE500", position: "bottom", box: false, max_words: 3 }],
   ["מילה-מילה", { size: 112, color: "#FFFFFF", highlight: "#FFE500", position: "center", box: false, max_words: 1 }],
@@ -240,66 +240,87 @@ async function renderHome() {
   let projects = [];
   try { projects = await api("GET", "/api/projects"); } catch (e) { toast(e.message, true); }
   fill($(".page"),
-    h("div", {}, h("h1", {}, "מחומר גלם לסרטון ממוקד"),
-      h("p", { class: "muted lead" }, "מעלים את מה שצילמתם וכותבים את הרעיון. Claude בוחר את העיקר, ואתם מלטשים.")),
     newProjectForm(),
-    projects.length ? h("div", { class: "projects" }, projects.map((p) =>
-      h("a", { class: "pcard", href: `#/p/${encodeURIComponent(p.name)}` },
-        h("div", { class: "thumb", style: p.thumb ? { backgroundImage: `url("${p.thumb}")` } : {} }),
-        h("div", { class: "body" }, h("strong", {}, p.name), h("div", { class: "brief" }, p.brief),
-          h("div", { class: "row" },
-            p.job && p.job.status === "running" ? h("span", { class: "chip warn" }, JOBNAME[p.job.kind] + "…") :
-              p.outputs.final ? h("span", { class: "chip ok" }, "מוכן") : p.has_plan ? h("span", { class: "chip" }, "בעריכה") : h("span", { class: "chip" }, "חדש")))))) : null);
+    projects.length ? h("section", { class: "mine" }, h("h2", {}, "הרילים שלי"),
+      h("div", { class: "projects" }, projects.map((p) =>
+        h("a", { class: "pcard", href: `#/p/${encodeURIComponent(p.name)}` },
+          h("div", { class: "thumb", style: p.thumb ? { backgroundImage: `url("${p.thumb}")` } : {} }),
+          h("div", { class: "body" }, h("strong", {}, p.title), h("div", { class: "brief" }, p.brief),
+            h("div", { class: "row" },
+              p.job && p.job.status === "running" ? h("span", { class: "chip warn" }, JOBNAME[p.job.kind] + "…") :
+                p.outputs.final ? h("span", { class: "chip ok" }, "מוכן") : p.has_plan ? h("span", { class: "chip" }, "בעריכה") : h("span", { class: "chip" }, "חדש"))))))) : null);
 }
 
 const PHOTO_FILE = /\.(jpe?g|png|webp|heic|heif)$/i;   // a photo in the raw footage becomes a piece that stands still (and moves slowly)
 const isVideo = (f) => !PHOTO_FILE.test(f.name) && (f.type.startsWith("video/") || /\.(mp4|mov|m4v|mkv|webm|avi|mts)$/i.test(f.name));
+const LENGTHS = [["", "Claude יחליט"], ["15", "15 שניות"], ["30", "30 שניות"], ["45", "45 שניות"], ["60", "דקה"], ["90", "דקה וחצי"]];
+const LANGS = { he: "עברית", en: "English", ar: "العربية", ru: "Русский" };
+// A new reel: what was filmed, what it is about, and one button. No name to think of: the folder is
+// named by the date, and the reel by its idea (and then by Claude). Length and language wait behind a
+// quiet link, set to what fits most reels; the reel starts being made as soon as the files are up.
 function newProjectForm() {
   let files = [];
-  const list = h("div", { class: "row", style: { justifyContent: "center", marginTop: "8px" } });
-  const input = h("input", { type: "file", multiple: true, accept: "video/*,image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif", class: "hidden", onchange: () => add(input.files) });
-  const drop = h("div", { class: "drop", onclick: () => input.click() }, h("div", {}, "גררו לכאן את חומר הגלם (סרטונים ותמונות), או לחצו לבחירת קבצים"), list, input);
+  const list = h("div", { class: "files" });
+  const head = h("strong", {}), sub = h("span", { class: "muted" });
+  const input = h("input", { type: "file", multiple: true, accept: "video/*,image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif", class: "hidden", onchange: () => { add(input.files); input.value = ""; } });
+  const drop = h("div", { class: "drop big", tabindex: 0, role: "button", onclick: () => input.click(),
+    onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.click(); } } },
+  icon("up", 26), head, sub, list, input);
   ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
   ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
   drop.addEventListener("drop", (e) => add(e.dataTransfer.files));
   function add(fl) {
     files = files.concat([...fl].filter((f) => isVideo(f) || PHOTO_FILE.test(f.name)));
-    fill(list, ...files.map((f, i) => h("span", { class: "chip" }, PHOTO_FILE.test(f.name) ? `${f.name} · תמונה` : `${f.name} · ${(f.size / 1e6).toFixed(0)}MB`,
+    head.textContent = !files.length ? "גררו לכאן את הסרטונים והתמונות" : files.length === 1 ? "קובץ אחד מוכן" : `${files.length} קבצים מוכנים`;
+    sub.textContent = files.length ? "אפשר לגרור עוד, או ללחוץ כדי להוסיף" : "או לחצו כדי לבחור מהמחשב";
+    drop.classList.toggle("has", files.length > 0);
+    fill(list, ...files.map((f, i) => h("span", { class: "chip" }, `${f.name} · ${PHOTO_FILE.test(f.name) ? "תמונה" : "סרטון"}`,
       h("a", { href: "#", title: "הסרה", onclick: (e) => { e.preventDefault(); e.stopPropagation(); files.splice(i, 1); add([]); } }, "✕"))));
   }
-  const name = h("input", { placeholder: "שם הפרויקט, באנגלית", class: "ltr", dir: "ltr" });
-  const brief = h("textarea", { rows: 3, placeholder: "על מה הסרטון? הרעיון, הקהל, האווירה ואיך הוא נגמר" });
-  const length = h("input", { type: "number", min: 5, max: 90, placeholder: "אורך רצוי בשניות (לא חובה)" });
-  const lang = h("select", { title: "שפת הדיבור בחומר" }, Object.entries({ he: "עברית", en: "English", ar: "العربية", ru: "Русский" }).map(([v, l]) => h("option", { value: v }, l)));
+  add([]);
+  const brief = h("textarea", { rows: 3, placeholder: "על מה הריל? למשל: הבוקר שלי בים, מהקפה הראשון ועד הגל הראשון. רגוע, ונגמר בקריאה לעקוב" });
+  const length = h("select", { onchange: () => sayOpts() }, LENGTHS.map(([v, l]) => h("option", { value: v }, l)));
+  const lang = h("select", { onchange: () => sayOpts() }, Object.entries(LANGS).map(([v, l]) => h("option", { value: v }, l)));
+  const opts = h("div", { class: "opts", hidden: true },
+    h("label", {}, "אורך הריל", length), h("label", {}, "השפה שמדברים בצילומים", lang));
+  const optsBtn = h("button", { type: "button", class: "linkbtn", "aria-expanded": "false", onclick: () => {
+    opts.hidden = !opts.hidden; optsBtn.setAttribute("aria-expanded", String(!opts.hidden)); sayOpts();
+  } });
+  // the link says what was chosen, so the defaults are visible without opening it
+  function sayOpts() {
+    const len = LENGTHS.find(([v]) => v === length.value)[1];
+    optsBtn.textContent = `אורך: ${len} · שפה: ${LANGS[lang.value]} ${opts.hidden ? "▾" : "▴"}`;
+  }
+  sayOpts();
   const prog = h("div", { class: "progress hidden" }, h("div"));
-  const submit = h("button", { class: "btn primary", type: "submit" }, "יצירת פרויקט");
-  return h("form", { class: "card", onsubmit: (e) => {
+  const submit = h("button", { class: "btn primary big", type: "submit" }, "יצירת הריל");
+  return h("form", { class: "startform", onsubmit: (e) => {
     e.preventDefault();
-    const n = name.value.trim();
-    if (!/^[\w\-]{1,60}$/u.test(n)) return toast("שם הפרויקט: אותיות באנגלית, ספרות, מקף או קו תחתון", true);
-    if (!brief.value.trim()) return toast("כתבו על מה הסרטון", true);
-    if (!files.length) return toast("בחרו לפחות קובץ וידאו אחד", true);
+    if (!files.length) return toast("גררו לפחות סרטון או תמונה אחת", true);
+    if (!brief.value.trim()) { brief.focus(); return toast("כתבו במשפט אחד על מה הריל", true); }
     const fd = new FormData();
-    fd.append("name", n); fd.append("brief", brief.value); fd.append("lang", lang.value);
+    fd.append("brief", brief.value); fd.append("lang", lang.value); fd.append("start", "true");
     if (length.value) fd.append("length", length.value);
     files.forEach((f) => fd.append("files", f));
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/projects");
-    prog.classList.remove("hidden"); submit.disabled = true;
-    xhr.upload.onprogress = (ev) => { if (ev.lengthComputable) prog.firstChild.style.width = (100 * ev.loaded / ev.total) + "%"; };
-    xhr.onload = () => {
-      submit.disabled = false;
-      let data = null; try { data = JSON.parse(xhr.responseText); } catch {}
-      if (xhr.status >= 300) { prog.classList.add("hidden"); return toast((data && data.detail) || "ההעלאה לא הצליחה", true); }
-      location.hash = `#/p/${encodeURIComponent(n)}`;
+    prog.classList.remove("hidden"); submit.disabled = true; submit.textContent = "מעלה את הצילומים…";
+    xhr.upload.onprogress = (ev) => {
+      if (!ev.lengthComputable) return;
+      prog.firstChild.style.width = (100 * ev.loaded / ev.total) + "%";
+      submit.textContent = `מעלה את הצילומים… ${Math.round(100 * ev.loaded / ev.total)}%`;
     };
-    xhr.onerror = () => { submit.disabled = false; toast("ההעלאה לא הצליחה", true); };
+    const failed = (msg) => { submit.disabled = false; submit.textContent = "יצירת הריל"; prog.classList.add("hidden"); toast(msg, true); };
+    xhr.onload = () => {
+      let data = null; try { data = JSON.parse(xhr.responseText); } catch {}
+      if (xhr.status >= 300) return failed((data && data.detail) || "ההעלאה לא הצליחה. נסו שוב.");
+      location.hash = `#/p/${encodeURIComponent(data.name)}`;
+    };
+    xhr.onerror = () => failed("ההעלאה לא הצליחה: השרת לא עונה. בדקו שהוא עדיין רץ, ונסו שוב.");
     xhr.send(fd);
   } },
-    h("div", { class: "newform" },
-      name, h("div", { class: "row" }, h("div", { class: "grow" }, length), h("div", { class: "grow" }, lang)),
-      h("div", { class: "full" }, brief), h("div", { class: "full" }, drop), h("div", { class: "full" }, prog),
-      h("div", { class: "full row" }, submit)));
+    h("h1", {}, "מה צילמתם היום?"), drop, brief,
+    h("div", { class: "startrow" }, submit, h("div", { class: "grow" }), optsBtn), opts, prog);
 }
 
 // ================================================================== style profile page
@@ -468,7 +489,8 @@ function renderProject() {
   const app = $("#app");
   const top = h("div", { id: "top" });
   if (!p.analyzed || !S.plan) {
-    fill(app, top, onboarding());
+    fill(app, top, making());
+    updateMaking();
   } else {
     fill(app, top,
       h("div", { class: "editor", id: "editor" },
@@ -535,18 +557,54 @@ function divider(k) {
   return el;
 }
 
-function onboarding() {
+// ---- while the reel is being made: the steps from the footage to the first reel, and how far they got.
+// The page may be closed meanwhile: the work goes on in the server, and the reel waits here.
+const STEPS = [
+  ["upload", "הצילומים עלו"],
+  ["listen", "הקשבה לצילומים ותמלול הדיבור", "התמלול נעשה על המחשב שלכם. בפעם הראשונה יורד גם מודל התמלול, וזה לוקח כמה דקות יותר."],
+  ["edit", "Claude בוחר את הרגעים הטובים ובונה ריל", "Claude קורא את הרעיון ואת כל מה שנאמר, ובוחר מה נכנס לריל."],
+  ["review", "Claude צופה בריל ומלטש", "Claude צופה בתוצאה כמו צופה באינסטגרם, ומתקן את מה שלא עובד."],
+];
+const MAKING = ["make", "analyze", "plan"];
+const clock = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
+function making() {
   const p = S.project;
-  if (!p.analyzed) {
-    return h("div", { class: "center-card" }, h("h1", {}, "היכרות עם החומר"),
-      h("p", {}, `${p.clips === 1 ? "קובץ אחד" : p.clips + " קבצים"}. התמלול והניתוח נעשים על המחשב שלכם.`),
-      h("button", { class: "btn primary", disabled: running(), onclick: () => startJob("analyze") }, running() ? "מנתח…" : "התחלת הניתוח"));
-  }
-  const err = (p.chat || []).filter((m) => m.error).slice(-1)[0];
-  return h("div", { class: "center-card" }, h("h1", {}, "העריכה הראשונה"),
-    h("p", {}, "Claude יעבור על החומר, יקרא את הרעיון ויבנה ממנו סרטון ממוקד."),
-    err ? h("p", { style: { color: "var(--err)" } }, err.text) : null,
-    h("button", { class: "btn primary", disabled: running(), onclick: () => startJob("plan") }, running() ? "Claude עורך…" : "יצירת עריכה"));
+  const cids = Object.keys(p.clip_info || {}).slice(0, 8);
+  return h("div", { class: "making", id: "making" },
+    h("h1", { id: "mktitle" }),
+    h("div", { class: "mkbrief" }, `״${p.brief}״`),
+    cids.length ? h("div", { class: "mkfiles" }, cids.map((cid) =>
+      h("video", { src: `/clip/${enc()}/${cid}#t=0.5`, muted: true, preload: "metadata", playsinline: true, title: p.clip_info[cid].file }))) : null,
+    h("div", { class: "steps", id: "mksteps" }),
+    h("div", { id: "mkfoot" }));
+}
+function updateMaking() {
+  const box = $("#mksteps");
+  if (!box) return;
+  const p = S.project, j = S.job && MAKING.includes(S.job.kind) ? S.job : null;
+  const run = !!j && j.status === "running", failed = !!j && j.status === "error";
+  const stages = (j && j.stages) || [];
+  const at = Object.fromEntries(stages.map((st, i) => [st.key, { from: st.at, to: stages[i + 1] ? stages[i + 1].at : (run ? j.now : null) }]));
+  const cur = stages.length ? stages[stages.length - 1].key : null;
+  const order = STEPS.map(([k]) => k).filter((k) => k !== "review" || p.review !== false);
+  const lastErr = (p.chat || []).filter((m) => m.error).slice(-1)[0];
+  fill(box, STEPS.filter(([k]) => order.includes(k)).map(([k, label, hint]) => {
+    const done = k === "upload" || (k === "listen" && p.analyzed && cur !== "listen") || (!!cur && order.indexOf(k) < order.indexOf(cur));
+    const state = done ? "done" : k === cur ? (run ? "now" : failed ? "failed" : "later") : "later";
+    const t = at[k], secs = t && t.to != null ? t.to - t.from : null;
+    const when = k === "upload" ? (p.clips === 1 ? "קובץ אחד" : `${p.clips} קבצים`) : (state === "now" || state === "done") && secs != null ? clock(secs) : "";
+    return h("div", { class: `step ${state}`, "data-step": k },
+      h("span", { class: "mark" }, state === "done" ? "✓" : state === "now" ? h("span", { class: "spinner" }) : state === "failed" ? icon("x", 14) : null),
+      h("span", {}, label), h("span", { class: "when" }, when),
+      state === "now" && hint ? h("span", { class: "hint" }, j.detail ? `${j.detail}. ${hint}` : hint) : null);
+  }));
+  $("#mktitle").textContent = run ? "מכינים את הריל" : failed || lastErr ? "משהו נעצר בדרך" : "הכול מוכן להתחלה";
+  const retry = (label) => h("button", { class: "btn primary big", disabled: running(), onclick: () => startJob("make") }, label);
+  fill($("#mkfoot"),
+    run ? h("p", { class: "mknote" }, "אפשר לסגור את הדף: הריל ממשיך להיבנות, ומחכה כאן כשתחזרו.") :
+      failed || lastErr ? h("div", { class: "mkerr" }, h("strong", {}, "לא הצלחתי לסיים את הריל"),
+        h("span", {}, failed ? j.error : lastErr.text), h("span", { class: "muted" }, "מה שכבר נעשה נשמר. אפשר לנסות שוב מאותה נקודה."), retry("לנסות שוב")) :
+      h("div", { class: "row" }, retry("יצירת הריל")));
 }
 
 function renderTop() {
@@ -554,7 +612,7 @@ function renderTop() {
   if (!top) return;
   const p = S.project, o = p.outputs, has = !!S.plan && p.analyzed;
   let pill = null;
-  if (S.job && (S.job.status === "running" || S.job.status === "error")) {
+  if (has && S.job && (S.job.status === "running" || S.job.status === "error")) {
     const r = S.job.status === "running";
     pill = h("div", { class: "jobpill" + (r ? "" : " err"), title: "לחיצה מציגה את הפירוט", onclick: (e) => { if (e.target.closest(".joblog")) return; S.showLog = !S.showLog; renderTop(); } },
       r ? h("span", { class: "spinner" }) : icon("x"),
@@ -563,7 +621,7 @@ function renderTop() {
       S.showLog ? h("div", { class: "joblog", id: "joblog" }, S.job.error ? h("div", { style: { color: "var(--err)" } }, S.job.error, "\n\n") : null, S.job.logs.join("\n")) : null);
   }
   top.replaceWith(h("div", { id: "top" }, topbar(
-    h("span", { class: "muted" }, "/"), h("span", { class: "crumb" }, p.name),
+    h("span", { class: "muted" }, "/"), h("span", { class: "crumb" }, p.title),
     h("span", { class: "savestate", id: "savestate" }),
     h("div", { class: "grow" }), pill, h("div", { class: "grow" }),
     has ? h("button", { class: "btn sm primary", id: "btnrender", disabled: running(), onclick: () => doRender(false), title: "הסרטון המוכן, באיכות מלאה" }, "ייצוא הסרטון") : null,
@@ -1358,14 +1416,15 @@ function pickCsv(row) {
 // ---- the project: the idea behind it, and its versions
 function projectTool() {
   const p = S.project;
-  const d = S.draft.settings || (S.draft.settings = { brief: p.brief, len: p.target_len || "" });
+  const d = S.draft.settings || (S.draft.settings = { title: p.title, brief: p.brief, len: p.target_len || "" });
   const vs = [...p.versions].reverse();
   return h("div", { class: "stack" },
+    h("div", { class: "field" }, "שם הריל", h("input", { "data-k": "title", value: d.title, oninput: (e) => (d.title = e.target.value) })),
     h("div", { class: "field" }, "על מה הסרטון", h("textarea", { rows: 5, "data-k": "brief", value: d.brief, oninput: (e) => (d.brief = e.target.value) })),
     h("div", { class: "field" }, "אורך רצוי (שניות)", h("input", { type: "number", min: 5, max: 90, "data-k": "len", value: d.len, placeholder: "לפי שיקול דעתו של Claude", oninput: (e) => (d.len = e.target.value) })),
     h("div", { class: "row" },
       h("button", { class: "btn sm", onclick: async () => {
-        if (await putSettings({ brief: d.brief, target_len: d.len ? +d.len : null }, "נשמר")) { S.draft.settings = null; await refreshMeta(); }
+        if (await putSettings({ title: d.title, brief: d.brief, target_len: d.len ? +d.len : null }, "נשמר")) { S.draft.settings = null; await refreshMeta(); renderTop(); }
       } }, "שמירה"),
       h("button", { class: "btn sm ghost", disabled: running(), title: "Claude יבנה את הסרטון מחדש לפי הרעיון. העריכה הנוכחית נשמרת בגרסאות.", onclick: () => { if (confirm("לבנות עריכה חדשה מאפס? העריכה הנוכחית תישמר ברשימת הגרסאות.")) startJob("plan"); } }, "עריכה חדשה מאפס")),
     sw("בדיקה אוטומטית של העריכה הראשונה", p.review !== false, async (v) => { if (await putSettings({ review: v })) p.review = v; }),
@@ -1469,11 +1528,12 @@ function poll() {
     if (j && j.status === "running") {
       const l = $("#joblog"); if (l) { l.textContent = j.logs.join("\n"); l.scrollTop = l.scrollHeight; }
       const line = $("#jobline"); if (line) line.textContent = j.logs[j.logs.length - 1] || "";
+      updateMaking();
       return;
     }
     clearInterval(S.pollTimer);
     if (!j) return;
-    if (j.status === "error") { toast(j.error || "משהו השתבש", true); }
+    if (j.status === "error" && S.plan) { toast(j.error || "משהו השתבש", true); }   // before the first edit, the steps show it
     if (["analyze", ...CLAUDE_EDITS].includes(j.kind) || !S.plan) {
       if (j.kind !== "analyze") S.tool = "chat";
       const pre = S.preRevise; S.preRevise = null;

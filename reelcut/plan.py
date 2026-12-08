@@ -399,7 +399,7 @@ class TextOverlay(BaseModel):
 
 
 class EditPlan(BaseModel):
-    title: str
+    title: str = Field(description="The reel's name, 2-5 words in the creator's language: the project is called by it on screen")
     concept: str = Field(description="The story this edit tells: one sentence, at most 15 words, in the creator's language")
     segments: List[Segment]
     overlays: List[TextOverlay]

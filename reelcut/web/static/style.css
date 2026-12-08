@@ -107,6 +107,52 @@ svg.i { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-widt
 .center-card { max-width: 520px; margin: 12vh auto; text-align: center; display: grid; gap: 14px; justify-items: center; }
 .center-card p { margin: 0; color: var(--muted); }
 
+/* start: what was filmed, what it is about, one button */
+.startform { width: min(680px, 100%); margin: 5vh auto 2vh; display: grid; gap: 14px; }
+.startform h1 { font-size: 34px; letter-spacing: -.6px; margin-bottom: 4px; }
+.drop.big { display: grid; justify-items: center; gap: 5px; padding: 34px 20px 30px; background: var(--panel); font-size: 14px; }
+.drop.big strong { color: var(--text); font-size: 17px; }
+.drop.big > .i { color: var(--muted); margin-bottom: 4px; }
+.drop.big:hover > .i, .drop.big.over > .i, .drop.big.has > .i { color: var(--accent); }
+.drop.has { border-style: solid; }
+.drop .files { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 8px; }
+.drop .files:empty { display: none; }
+.drop .files .chip { font-size: 12px; padding: 2px 9px; }
+.drop .files .chip a { color: var(--muted); text-decoration: none; }
+.startform textarea { font-size: 15px; line-height: 1.55; padding: 12px 14px; border-radius: 12px; background: var(--panel); }
+.startrow { display: flex; align-items: center; gap: 12px; }
+.btn.big { padding: 11px 24px; font-size: 15px; font-weight: 700; border-radius: 12px; }
+.linkbtn { background: none; border: 0; padding: 4px 0; color: var(--muted); font-size: 13px; cursor: pointer; }
+.linkbtn:hover { color: var(--text); }
+.opts { display: flex; gap: 12px; flex-wrap: wrap; justify-content: flex-end; }
+.opts label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); min-width: 180px; }
+.mine { width: min(680px, 100%); margin: 0 auto; }
+.mine h2 { font-size: 15px; font-weight: 600; color: var(--muted); margin-bottom: 12px; }
+.mine .projects { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+
+/* making: the steps from the footage to the first reel */
+.making { width: min(620px, 100%); margin: 7vh auto 40px; padding: 0 20px; display: grid; gap: 18px; }
+.making h1 { font-size: 30px; letter-spacing: -.5px; }
+.mkbrief { color: var(--muted); font-size: 15px; line-height: 1.55; border-inline-start: 3px solid var(--accent); padding-inline-start: 12px; }
+.mkfiles { display: flex; gap: 8px; flex-wrap: wrap; }
+.mkfiles video { width: 84px; height: 112px; object-fit: cover; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-2); }
+.steps { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 4px 18px; }
+.step { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 13px 0; border-bottom: 1px solid var(--line); font-size: 15px; }
+.step:last-child { border-bottom: 0; }
+.step .mark { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; border: 2px solid var(--line); font-size: 12px; font-weight: 700; }
+.step.done .mark { border: 0; background: color-mix(in srgb, var(--ok) 22%, transparent); color: var(--ok); }
+.step.now { font-weight: 700; }
+.step.now .mark { border: 0; }
+.step.now .mark .spinner { width: 18px; height: 18px; }
+.step.later { color: var(--muted); }
+.step.failed .mark { border: 0; background: color-mix(in srgb, var(--err) 22%, transparent); color: var(--err); }
+.step .when { color: var(--muted); font-size: 13px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.step .hint { grid-column: 2 / -1; color: var(--muted); font-size: 13px; font-weight: 400; line-height: 1.5; }
+.mknote { margin: 0; color: var(--muted); font-size: 13.5px; }
+.mkerr { display: grid; gap: 8px; justify-items: start; padding: 14px 16px; border-radius: 12px; font-size: 14px;
+  border: 1px solid color-mix(in srgb, var(--err) 45%, transparent); background: color-mix(in srgb, var(--err) 7%, var(--panel)); }
+.mkerr .btn { margin-top: 4px; }
+
 .rule { display: grid; grid-template-columns: 1fr auto auto auto; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .dots { display: inline-flex; gap: 2px; }
 .dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--panel-3); }

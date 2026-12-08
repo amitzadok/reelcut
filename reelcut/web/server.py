@@ -1,7 +1,8 @@
 """Local web app for reelcut. Runs on 127.0.0.1 only.
 
-Long steps (analyze / plan / revise / review / render / export) run as background jobs, one per
-project; the browser polls /api/projects/{name}/job for progress.
+Long steps (make / analyze / plan / revise / review / render / export) run as background jobs, one
+per project; the browser polls /api/projects/{name}/job for progress. "make" is the way from fresh
+footage to a first reel: the analysis, Claude's first edit and its review, one after the other.
 """
 from __future__ import annotations
 
@@ -35,7 +36,7 @@ AUDIO_EXT = {".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp"}
 SOUND_EXT = AUDIO_EXT | {".webm", ".mp4", ".mov", ".opus", ".aif", ".aiff", ".weba"}  # also what a browser records
 MAX_SOUND = 600  # seconds: the longest effect or voice-over
-CLAUDE_EDITS = ("plan", "revise", "review")  # jobs that replace the plan when they finish
+CLAUDE_EDITS = ("make", "plan", "revise", "review")  # jobs that replace the plan when they finish
 
 app = FastAPI(title="reelcut")
 
@@ -98,14 +99,22 @@ class Job:
         self.error: Optional[str] = None
         self.started = time.time()
         self.finished: Optional[float] = None
+        self.stages: List[dict] = []      # the stages of a long job as they began: [{key, at}]
+        self.detail: Optional[str] = None  # where the current stage is, in a few words (file 2 of 3)
 
     def log(self, msg: str) -> None:
         self.logs.append(progress_text(msg))
+
+    def stage(self, key: str) -> None:
+        """A new stage of the job begins (listen, edit, review): the page shows the stages as steps."""
+        self.stages.append({"key": key, "at": time.time()})
+        self.detail = None
 
     def as_dict(self) -> dict:
         return {
             "id": self.id, "kind": self.kind, "status": self.status, "logs": self.logs[-200:],
             "error": self.error, "started": self.started, "finished": self.finished,
+            "stages": self.stages, "detail": self.detail, "now": time.time(),
         }
 
 
@@ -228,7 +237,7 @@ def _summary(p: Project) -> dict:
                 break
     job = JOBS.get(p.name)
     return {
-        "name": p.name, "brief": m["brief"], "clips": len(m["clips"]), "analyzed": p.analyzed,
+        "name": p.name, "title": m.get("title") or p.name, "brief": m["brief"], "clips": len(m["clips"]), "analyzed": p.analyzed,
         "has_plan": p.plan_path.exists(), "outputs": _outputs(p, m), "thumb": thumb,
         "job": job.as_dict() if job else None,
     }
@@ -244,27 +253,64 @@ def list_projects():
     return [_summary(p) for p in Project.all()]
 
 
+_name_lock = threading.Lock()
+
+
+def _new_name() -> str:
+    """A folder for a project nobody named: the date, and a number after it from the second one of
+    the day on. The folder is made at once, so two uploads at the same moment never share one."""
+    base = time.strftime("%Y-%m-%d")
+    with _name_lock:
+        k = 1
+        while True:
+            name = base if k == 1 else f"{base}-{k}"
+            folder = home() / name
+            if not folder.exists():
+                folder.mkdir(parents=True)
+                return name
+            k += 1
+
+
+def title_from_brief(brief: str) -> str:
+    """What a new project is called on screen until Claude names the reel: the idea's first words."""
+    first = re.split(r"[.,:;!?\n]|\s[-–—]\s", brief.strip(), maxsplit=1)[0].split()
+    title = " ".join(first[:5])
+    if len(title) > 40:
+        title = title[:40].rsplit(" ", 1)[0]
+    return title or "ריל חדש"
+
+
 @app.post("/api/projects")
 def create_project(
-    name: str = Form(...),
     brief: str = Form(...),
+    files: List[UploadFile] = File(...),
+    name: Optional[str] = Form(None),
     length: Optional[float] = Form(None),
     lang: str = Form("he"),
-    files: List[UploadFile] = File(...),
+    start: bool = Form(False),
 ):
-    if not valid_name(name):
-        raise HTTPException(400, "שם הפרויקט: אותיות באנגלית, ספרות, מקף או קו תחתון")
-    p = Project(name)
-    if p.exists:
-        raise HTTPException(409, "כבר יש פרויקט בשם הזה")
+    """A new project. Without a name, its folder is named by the date and the screen shows a title
+    taken from the idea (Claude's name for the reel replaces it after the first edit). With start, the
+    reel starts being made at once (see run_make): the page may be closed while it is."""
     if not brief.strip():
-        raise HTTPException(400, "חסר תיאור של הרעיון")
+        raise HTTPException(400, "כתבו במשפט אחד על מה הריל")
     for up in files:
         if Path(up.filename or "").suffix.lower() not in VIDEO_EXT | media.PHOTO_EXT:
-            raise HTTPException(400, f"קובץ לא נתמך: {up.filename}")
+            raise HTTPException(400, f"הקובץ {up.filename} הוא לא סרטון או תמונה שאפשר לקרוא. אפשר להעלות MP4, MOV, JPEG, PNG או HEIC.")
+    if name:
+        if not valid_name(name):
+            raise HTTPException(400, "שם הפרויקט: אותיות באנגלית, ספרות, מקף או קו תחתון")
+        p = Project(name)
+        if p.exists:
+            raise HTTPException(409, "כבר יש פרויקט בשם הזה")
+    else:
+        p = Project(_new_name())
     try:
         saved = [_save_upload(up, p.dir / "media") for up in files]
-        Project.create(name, saved, brief.strip(), lang, length or None)
+        Project.create(p.name, saved, brief.strip(), lang, length or None)
+        if not name:
+            with p.edit_meta() as m:
+                m["title"], m["title_auto"] = title_from_brief(brief), True
     except Exception as e:
         shutil.rmtree(p.dir, ignore_errors=True)
         if isinstance(e, media.FFmpegError):
@@ -272,6 +318,8 @@ def create_project(
                 raise HTTPException(400, "תמונות HEIC נקראות רק ב-Mac. אפשר לייצא את התמונה כ-JPEG ולהעלות שוב.")
             raise HTTPException(400, f"לא הצלחתי לקרוא את אחד הקבצים: {e}")
         raise
+    if start:
+        run_make(p.name)
     return _summary(p)
 
 
@@ -320,6 +368,7 @@ def _sounds(p: Project) -> dict:
 
 
 class SettingsIn(BaseModel):
+    title: Optional[str] = None
     brief: Optional[str] = None
     target_len: Optional[float] = None
     font: Optional[str] = None
@@ -335,6 +384,8 @@ def update_settings(name: str, body: SettingsIn):
     p = get_project(name)
     sent = body.model_fields_set
     with p.edit_meta() as m:
+        if body.title and body.title.strip():
+            m["title"], m["title_auto"] = body.title.strip()[:80], False   # named by the creator: Claude no longer names it
         if body.brief and body.brief.strip():
             m["brief"] = body.brief.strip()
         if "target_len" in sent:
@@ -990,20 +1041,31 @@ def job_status(name: str):
     return job.as_dict() if job else None
 
 
-@app.post("/api/projects/{name}/analyze")
-def run_analyze(name: str):
+def _analyze(p: Project, job: Job) -> None:
+    """Transcribe and look through the footage (on this computer)."""
     from ..analyze import analyze_project
 
-    p = get_project(name)
     m = p.meta()
     model = os.environ.get("REELCUT_WHISPER_MODEL") or None
+    order = list(m["clips"])
 
-    def work(job: Job):
-        job.log("מנתח את החומר (בפעם הראשונה יורד מודל התמלול, זה לוקח כמה דקות)")
-        analyze_project(p.dir, m["clips"], m.get("language", "he"), model, log=job.log)
-        job.log("הניתוח הסתיים")
+    def log(msg: str) -> None:
+        at = re.match(r"^\[(\w+)\]", msg)
+        if at and at.group(1) in order and len(order) > 1:
+            job.detail = f"קובץ {order.index(at.group(1)) + 1} מתוך {len(order)}"
+        job.log(msg)
 
-    return start_job(name, "analyze", work, after=lambda: start_proxies(p)).as_dict()
+    job.stage("listen")
+    job.log("מנתח את החומר (בפעם הראשונה יורד מודל התמלול, זה לוקח כמה דקות)")
+    analyze_project(p.dir, m["clips"], m.get("language", "he"), model, log=log)
+    job.detail = None
+    job.log("הניתוח הסתיים")
+
+
+@app.post("/api/projects/{name}/analyze")
+def run_analyze(name: str):
+    p = get_project(name)
+    return start_job(name, "analyze", lambda job: _analyze(p, job), after=lambda: start_proxies(p)).as_dict()
 
 
 def _render(p: Project, job: Job, plan: EditPlan, preview: bool) -> None:
@@ -1044,35 +1106,58 @@ def _review(p: Project, job: Job, auto: bool) -> None:
     _render(p, job, rev.plan, True)
 
 
-@app.post("/api/projects/{name}/plan")
-def run_plan(name: str):
+def _first_edit(p: Project, job: Job) -> None:
+    """Claude builds the reel from the footage and the idea, then (unless switched off) watches it
+    once and fixes what does not work."""
     from ..director import make_plan
 
+    m = p.meta()
+    job.stage("edit")
+    job.log("Claude צופה בחומר ומתכנן את העריכה…")
+    try:
+        rev = make_plan(p.index(), m["brief"], m.get("target_len"), style_profile.prompt_text(),
+                        progress=_claude_progress(job), images=list(p.images()), sounds=p.sound_lengths())
+    except Exception as e:
+        p.add_chat("assistant", "לא הצלחתי לבנות עריכה: " + friendly_error(e), error=True)
+        raise
+    vid = p.store_plan(rev.plan, LABEL_FIRST)
+    p.save_hooks(None)  # opening options belonged to the previous edit
+    p.add_chat("assistant", rev.reply, version=vid)
+    with p.edit_meta() as now:
+        if now.get("title_auto") and rev.plan.title.strip():   # Claude names the reel once; a name the creator gave stays
+            now["title"], now["title_auto"] = rev.plan.title.strip()[:80], False
+    job.log(f"העריכה מוכנה ({vid})")
+    if m.get("review", True):
+        job.stage("review")
+        try:
+            _review(p, job, auto=True)
+        except Exception as e:  # the edit itself is ready; the second look is a bonus
+            traceback.print_exc()
+            job.log("הבדיקה האוטומטית לא הושלמה: " + friendly_error(e))
+
+
+@app.post("/api/projects/{name}/plan")
+def run_plan(name: str):
     p = get_project(name)
     if not p.analyzed:
         raise HTTPException(400, "צריך לנתח את החומר קודם")
-    m = p.meta()
+    return start_job(name, "plan", lambda job: _first_edit(p, job)).as_dict()
+
+
+@app.post("/api/projects/{name}/make")
+def run_make(name: str):
+    """From fresh footage to a first reel in one go: the analysis (skipped when it was done), the
+    first edit and its review. The copies the live view plays start being made as soon as the
+    analysis is over, while Claude edits."""
+    p = get_project(name)
 
     def work(job: Job):
-        job.log("Claude צופה בחומר ומתכנן את העריכה…")
-        try:
-            rev = make_plan(p.index(), m["brief"], m.get("target_len"), style_profile.prompt_text(),
-                            progress=_claude_progress(job), images=list(p.images()), sounds=p.sound_lengths())
-        except Exception as e:
-            p.add_chat("assistant", "לא הצלחתי לבנות עריכה: " + friendly_error(e), error=True)
-            raise
-        vid = p.store_plan(rev.plan, LABEL_FIRST)
-        p.save_hooks(None)  # opening options belonged to the previous edit
-        p.add_chat("assistant", rev.reply, version=vid)
-        job.log(f"העריכה מוכנה ({vid})")
-        if m.get("review", True):
-            try:
-                _review(p, job, auto=True)
-            except Exception as e:  # the edit itself is ready; the second look is a bonus
-                traceback.print_exc()
-                job.log("הבדיקה האוטומטית לא הושלמה: " + friendly_error(e))
+        if not p.analyzed:
+            _analyze(p, job)
+            start_proxies(p)
+        _first_edit(p, job)
 
-    return start_job(name, "plan", work).as_dict()
+    return start_job(name, "make", work).as_dict()
 
 
 class ReviseIn(BaseModel):
