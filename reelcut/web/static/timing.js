@@ -123,26 +123,49 @@
   const FRAME_H = 1920, TEXT_Y = { top: 330, center: 960, bottom: 1520 }, TEXT_SIZE = { hook: 86, label: 64, cta: 70 },
     TEXT_PAD = { hook: 18, label: 5, cta: 18 }, CAPTION_MARGIN = { bottom: 560, top: 420 }, CLEAR = 12;
   const pyRound = (x) => { const r = Math.round(x); return Math.abs(x % 1) === 0.5 && r % 2 ? r - 1 : r; };  // halves go to the even number, as in Python
+  const freeText = (o) => o.x != null && o.y != null;
+  const dark = (hex) => 0.299 * parseInt(hex.slice(1, 3), 16) + 0.587 * parseInt(hex.slice(3, 5), 16) + 0.114 * parseInt(hex.slice(5, 7), 16) < 115;
+  /* How one on-screen text is drawn: its letters (px of the 1080x1920 frame), their colour, the box
+     behind them (null: letters with an outline), how far the box or outline reaches, and the
+     outline's colour. captions.py (text_look) has the same numbers. */
+  function textLook(o, highlight = "#FFE500") {
+    const k = Math.min(3, Math.max(0.4, o.size || 1));
+    const bg = o.box === "none" ? null : o.box || { hook: "#000000", cta: highlight }[o.style] || null;
+    const fg = o.color || (o.style === "cta" ? "#000000" : "#FFFFFF");
+    const base = bg === null ? TEXT_PAD.label : TEXT_PAD[o.style === "label" ? "hook" : o.style];
+    return { size: Math.max(20, Math.floor(TEXT_SIZE[o.style] * k + 0.5)), pad: Math.max(2, Math.floor(base * k + 0.5)), fg, bg, line: dark(fg) ? "#FFFFFF" : "#000000" };
+  }
   function textBox(o) {
-    const size = TEXT_SIZE[o.style], pad = TEXT_PAD[o.style];
+    const { size, pad } = textLook(o);
     const perRow = Math.max(6, Math.floor((1080 - 180) / (0.55 * size)));
     const rows = o.text.split("\n").reduce((n, row) => n + Math.max(1, Math.ceil(chars(row) / perRow)), 0);
-    const hgt = rows * size + 2 * pad, y = TEXT_Y[o.position];
+    const hgt = rows * size + 2 * pad;
+    if (freeText(o)) return [o.y * FRAME_H - hgt / 2, o.y * FRAME_H + hgt / 2];
+    const y = TEXT_Y[o.position];
     if (o.position === "top") return [y - pad, y - pad + hgt];
     if (o.position === "bottom") return [y + pad - hgt, y + pad];
     return [y - hgt / 2, y + hgt / 2];
   }
   /* How far (px) a subtitle line shown from start to end moves out of its usual place, to stay
-     clear of on-screen texts that are up at the same time in the same part of the frame. */
+     clear of on-screen texts that are up at the same time in the same part of the frame. A text
+     placed by hand is in the way only when it covers the place of the subtitles, and moves them
+     only as far as they stay in the part of the frame that Instagram shows. */
   function captionShift(pl, st, start, end) {
-    const pos = st.position, pad = st.box ? 14 : 6;
+    const pos = st.position, pad = st.box ? 14 : 6, M = CAPTION_MARGIN;
+    const [band, room] = pos === "bottom" ? [[FRAME_H - M.bottom - st.size - pad, FRAME_H - M.bottom + pad], FRAME_H - M.bottom - st.size - 150]
+      : pos === "top" ? [[M.top - pad, M.top + st.size + pad], FRAME_H - 400 - M.top - st.size]
+        : [[FRAME_H / 2 - st.size / 2 - pad, FRAME_H / 2 + st.size / 2 + pad], FRAME_H / 2 - 400 - st.size / 2];
     let shift = 0;
     for (const o of pl.overlays) {
-      if (o.position !== pos || !o.text.trim() || o.end <= start + 0.05 || o.start >= end - 0.05) continue;
+      if (!o.text.trim() || o.end <= start + 0.05 || o.start >= end - 0.05) continue;
+      const free = freeText(o);
+      if (!free && o.position !== pos) continue;
       const [top, bottom] = textBox(o);
-      if (pos === "bottom") shift = Math.max(shift, (FRAME_H - CAPTION_MARGIN.bottom + pad + CLEAR) - top);
-      else if (pos === "top") shift = Math.max(shift, bottom - (CAPTION_MARGIN.top - pad - CLEAR));
-      else shift = Math.max(shift, bottom + CLEAR + pad + st.size / 2 - FRAME_H / 2);
+      if (free && !(top < band[1] + CLEAR && bottom > band[0] - CLEAR)) continue;
+      const need = pos === "bottom" ? (FRAME_H - M.bottom + pad + CLEAR) - top
+        : pos === "top" ? bottom - (M.top - pad - CLEAR) : bottom + CLEAR + pad + st.size / 2 - FRAME_H / 2;
+      if (free && need > room) continue;
+      shift = Math.max(shift, need);
     }
     return pyRound(shift);
   }
@@ -403,7 +426,7 @@
     return changed;
   }
 
-  return { r2, clamp, outDur, transAt, timeline, totalDur, levelAt, tidyLevels, LEVEL_GAP, outputWords, captionEvents, captionShift, textBox,
+  return { r2, clamp, outDur, transAt, timeline, totalDur, levelAt, tidyLevels, LEVEL_GAP, outputWords, captionEvents, captionShift, textBox, textLook, freeText,
     TEXT_Y, CAPTION_MARGIN, anchors, reattach, layerDur, layerWhole, fitLayer, LAYER_MIN,
     isFiller, cleanSilences, loopBeats, nearest, hurtsSpeech, snapToBeats, pickPieces, pasteSettings };
 });

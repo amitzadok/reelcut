@@ -301,6 +301,28 @@ def test_a_small_reel_renders(footage, index, tmp_path):
     assert (proj / "reel_post.txt").read_text(encoding="utf-8") == "בוקר טוב\n\n#reels #ים\n"
 
 
+def test_a_text_is_drawn_where_the_creator_put_it(footage, index, tmp_path):
+    proj = tmp_path / "proj"
+    main = seg("c3", 0.0, 1.0, keep_audio=False)
+    text = {"text": "ABCDEFG", "start": 0.0, "end": 1.0, "position": "top", "style": "hook", "animation": "none", "box": "#0000AA"}
+    plain = frames_of(render(make_plan([main], []), index, proj, proj / "plain.mp4", log=lambda m: None, preview=True))[15].astype(int)
+
+    def box_of(o):
+        """The blue box behind the text: (its middle across, its middle down, its height), in pixels of the 540x960 preview."""
+        img = frames_of(render(make_plan([main], [o]), index, proj, proj / "text.mp4", log=lambda m: None, preview=True))[15].astype(int)
+        blue = (img[:, :, 0] > 120) & (img[:, :, 1] < 70) & (img[:, :, 2] < 70) & (np.abs(img - plain).max(axis=2) > 40)   # BGR
+        ys, xs = np.nonzero(blue)
+        assert len(xs) > 800, len(xs)
+        return (xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2, ys.max() - ys.min()
+
+    x, y, hgt = box_of(text)                                        # in its usual place: across the middle, its top edge at 330 - 18
+    assert abs(x - 270) < 4 and abs((y - hgt / 2) - 156) < 6 and 45 < hgt < 75
+    x, y, _ = box_of({**text, "x": 0.3, "y": 0.6})                  # placed by hand: its middle on that point
+    assert abs(x - 162) < 4 and abs(y - 576) < 6, (x, y)
+    x, y, big = box_of({**text, "x": 0.5, "y": 0.4, "size": 2})     # letters twice as large
+    assert abs(x - 270) < 4 and abs(y - 384) < 8 and big > 1.7 * hgt, (x, y, big)
+
+
 # ------------------------------------------------------------------ layers over the picture
 def frames_of(path):
     cap, out = cv2.VideoCapture(str(path)), []

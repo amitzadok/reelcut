@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import List, Literal, Optional, Tuple
 
@@ -241,6 +242,11 @@ class Layer(BaseModel):
             self.keep_audio, self.start, self.look = False, 0.0, "none"
 
 
+TEXT_SCALE = (0.4, 3.0)   # how far a text's letters can be made smaller or larger than its style's
+TEXT_EDGE = (0.02, 0.98)  # the middle of a text placed by hand stays inside the frame
+HEX_COLOUR = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
 class TextOverlay(BaseModel):
     text: str = Field(description="On-screen text, short, in the reel's language")
     start: float = Field(description="Output timeline start, seconds")
@@ -248,6 +254,34 @@ class TextOverlay(BaseModel):
     position: Literal["top", "center", "bottom"]
     style: Literal["hook", "label", "cta"]
     animation: Animation = Field(default="fade", description="How the text appears")
+    x: Optional[float] = Field(default=None, description=(
+        "Free placement: the middle of the text across the frame, 0 = left edge, 1 = right edge. "
+        "null = the text sits where `position` says"))
+    y: Optional[float] = Field(default=None, description=(
+        "Free placement: the middle of the text down the frame, 0 = top, 1 = bottom. Set together with `x`"))
+    size: float = Field(default=1.0, description="Letter size, as a multiple of the style's own size (0.4-3)")
+    color: Optional[str] = Field(default=None, description='Colour of the letters, "#RRGGBB". null = the style\'s colour')
+    box: Optional[str] = Field(default=None, description=(
+        'What is behind the letters: "#RRGGBB" for a box of that colour, "none" for letters with an outline '
+        "and no box. null = as the style has it"))
+    font: Optional[str] = Field(default=None, description="Name of a font for this text alone. null = the reel's font")
+
+    def free(self) -> bool:
+        """Placed by hand (x, y) and not by `position`."""
+        return self.x is not None and self.y is not None
+
+    def tidy(self) -> None:
+        num = lambda v: isinstance(v, (int, float)) and v == v  # noqa: E731
+        if num(self.x) and num(self.y):
+            self.x = round(min(TEXT_EDGE[1], max(TEXT_EDGE[0], self.x)), 4)
+            self.y = round(min(TEXT_EDGE[1], max(TEXT_EDGE[0], self.y)), 4)
+        else:
+            self.x = self.y = None
+        self.size = round(min(TEXT_SCALE[1], max(TEXT_SCALE[0], self.size if num(self.size) and self.size > 0 else 1.0)), 3)
+        self.color = self.color if isinstance(self.color, str) and HEX_COLOUR.match(self.color) else None
+        if not (isinstance(self.box, str) and (self.box == "none" or HEX_COLOUR.match(self.box))):
+            self.box = None
+        self.font = (str(self.font).replace(",", " ").strip()[:60] or None) if self.font else None
 
 
 class EditPlan(BaseModel):

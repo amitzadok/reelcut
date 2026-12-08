@@ -172,9 +172,11 @@ const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2].map((v) => [v, `${v}×`]);
 
 // ================================================================== timing (timing.js mirrors plan.py)
 const { outDur, transAt, timeline, totalDur } = RC;
+// a text as it is before anyone placed or styled it by hand (plan.TextOverlay)
+const TEXT0 = { animation: "fade", x: null, y: null, size: 1, color: null, box: null, font: null };
 function normalize(pl) {
   for (const s of pl.segments) { s.transition ??= "cut"; s.transition_duration ??= 0.4; s.zoom ??= "none"; s.zoom_amount ??= 1.15; s.zoom_x ??= 0.5; s.zoom_y ??= 0.5; s.look ??= "none"; s.volume ??= 1; s.levels ??= []; }
-  for (const o of pl.overlays) o.animation ??= "fade";
+  pl.overlays = pl.overlays.map((o) => ({ ...TEXT0, ...o }));
   pl.layers = (pl.layers || []).map((L) => ({ ...LAYER0, ...L }));
   pl.fade_in ??= false; pl.fade_out ??= false;
   return pl;
@@ -666,7 +668,7 @@ function renderViewer() {
       segc([["live", "תצוגה חיה"], ["file", "הסרטון המוכן"]], S.view, setView),
       under ? h("span", { class: "small muted" }, under) : null));
   paintLiveWait();
-  paintLayerBox();
+  paintFrames();
 }
 
 // ================================================================== tools
@@ -856,9 +858,11 @@ function textTool() {
       h("span", { class: "small muted grow" }, "הטקסט נכנס במקום הסמן")),
     order.length ? order.map((i) => {
       const o = pl.overlays[i];
-      if (i !== cur) return h("div", { class: "item", onclick: () => { select({ kind: "ov", i }); setPlayhead(o.start + 0.01); } },
+      if (i !== cur) return h("div", { class: "item", onclick: () => { select({ kind: "ov", i }); setPlayhead(ovMoment(o)); } },
         h("span", { class: "ts" }, fmt(o.start)), h("span", { class: "one grow" }, o.text), h("span", { class: "small muted" }, OSTYLE[o.style]));
       const set = (k, v) => edit((p) => (p.overlays[i][k] = v));
+      const put = (patch) => edit((p) => Object.assign(p.overlays[i], patch));
+      const lk = RC.textLook(o, S.project.style.highlight), free = RC.freeText(o), styled = (o.size ?? 1) !== 1 || !!(o.color || o.box || o.font);
       return h("div", { class: "item open" },
         h("div", { class: "row" }, h("strong", { class: "grow" }, "הטקסט הנבחר"),
           h("button", { class: "btn icon ghost danger", title: "מחיקת הטקסט (Delete)", onclick: deleteSel }, icon("trash"))),
@@ -866,9 +870,22 @@ function textTool() {
         h("div", { class: "grid2" },
           h("div", { class: "field" }, "מופיע בשנייה", h("input", { type: "number", step: 0.1, value: fmt(o.start), onchange: (e) => set("start", Math.max(0, +e.target.value)) })),
           h("div", { class: "field" }, "נעלם בשנייה", h("input", { type: "number", step: 0.1, value: fmt(o.end), onchange: (e) => set("end", Math.max(o.start + 0.2, +e.target.value)) }))),
-        h("div", { class: "field" }, "מיקום", segc(POS, o.position, (v) => set("position", v))),
+        h("div", { class: "field", "data-f": "ovpos" }, free ? "מיקום · חופשי (בחירה כאן מחזירה למקום קבוע)" : "מיקום", segc(POS, free ? "" : o.position, (v) => put({ position: v, x: null, y: null }))),
         h("div", { class: "field" }, "סגנון", segc(OSTYLE, o.style, (v) => set("style", v))),
-        h("div", { class: "field" }, "כניסה", segc(ANIMS, o.animation, (v) => set("animation", v))));
+        h("div", { class: "field" }, "כניסה", segc(ANIMS, o.animation, (v) => set("animation", v))),
+        h("details", { id: "ovmore", open: styled || S.ovMore, ontoggle: (e) => (S.ovMore = e.target.open) },
+          h("summary", { class: "small" }, "עיצוב אישי לטקסט הזה"),
+          h("div", { class: "stack", style: { marginTop: "8px" } },
+            slider("גודל האותיות", o.size ?? 1, { min: 0.4, max: 3, step: 0.05, k: "ovsize" }, (v) => set("size", v)),
+            h("div", { class: "grid2" },
+              h("div", { class: "field" }, "צבע האותיות", h("input", { type: "color", "data-k": "ovcolor", value: lk.fg, onchange: (e) => set("color", e.target.value.toUpperCase()) })),
+              o.box && o.box !== "none" ? h("div", { class: "field" }, "צבע הרקע", h("input", { type: "color", "data-k": "ovbox", value: o.box, onchange: (e) => set("box", e.target.value.toUpperCase()) })) : null),
+            h("div", { class: "field", "data-f": "ovbg" }, "רקע", segc([["", "כמו בסגנון"], ["none", "בלי"], ["color", "צבע"]], o.box == null ? "" : o.box === "none" ? "none" : "color",
+              (v) => set("box", v === "" ? null : v === "none" ? "none" : o.box && o.box !== "none" ? o.box : lk.bg || "#000000"))),
+            h("div", { class: "field" }, "גופן (שם של גופן שמותקן במחשב; ריק = הגופן של הסרטון)",
+              h("input", { class: "ltr", dir: "ltr", "data-k": "ovfont", value: o.font || "", placeholder: S.project.style.font, onchange: (e) => set("font", e.target.value.trim() || null) })),
+            styled ? h("div", { class: "row" }, h("button", { class: "btn sm", id: "ovreset", onclick: () => put({ size: 1, color: null, box: null, font: null }) }, "חזרה לעיצוב של הסגנון")) : null)),
+        h("p", { class: "small muted", style: { margin: 0 } }, "כדי למקם: גוררים את הטקסט בתצוגה החיה. גרירת פינה של המסגרת משנה את גודל האותיות."));
     }) : h("p", { class: "muted", style: { margin: 0 } }, "עוד אין טקסטים על המסך."),
     h("p", { class: "small muted", style: { margin: 0 } }, "טקסט צמוד לתמונה שמתחתיו: כשמקצרים, מזיזים או מוחקים קטעים, הוא זז איתה."));
 }
@@ -1262,7 +1279,7 @@ function renderStage() {
   const i = S.sel && S.sel.stay ? null : selSeg();   // one piece picked with ⌘ / ⇧ is not opened
   const ly = selLayer();
   keepFocus(el, () => fill(el, ...(ly != null ? layerView(ly) : i != null ? pieceView(i) : storyView())));
-  paintLayerBox();
+  paintFrames();
 }
 // what is said in a piece (empty when it is silent or muted)
 function spoken(s) {
@@ -1835,7 +1852,7 @@ function setPlayhead(t, seek = true) {
   const tt = $("#tltime");
   if (tt) tt.textContent = `${tc(S.playhead)} / ${tc(total)}`;
   if (seek && S.live) { goLive(); S.live.seek(S.playhead); }
-  paintLayerBox();
+  paintFrames();
   // keep the playhead visible while playing
   const sc = $("#tlscroll");
   if (sc && !seek) { const x = 12 + S.playhead * S.pps; if (x > sc.scrollLeft + sc.clientWidth - 40 || x < sc.scrollLeft) sc.scrollLeft = Math.max(0, x - 80); }
@@ -1855,7 +1872,7 @@ function updatePlayBtn() {
   if (b) fill(b, icon(on ? "pause" : "play"));
   const big = $("#bigplay");
   if (big) big.hidden = on || !!liveWait();
-  paintLayerBox();
+  paintFrames();
 }
 
 function scrubStart(e, ruler) {
@@ -2102,7 +2119,7 @@ function ovPointer(e, i) {
     window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
     if (snapped) return afterEdit();
     select({ kind: "ov", i });
-    setPlayhead(S.plan.overlays[i].start + 0.01);
+    setPlayhead(ovMoment(S.plan.overlays[i]));
   };
   window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
 }
@@ -2226,6 +2243,60 @@ function paintLayerBox() {
   const b = RCLive.math.boxOf(L, layerPic(L));
   Object.assign(box.style, { left: `${b.x / 10.8}%`, top: `${b.y / 19.2}%`, width: `${b.w / 10.8}%`, height: `${b.h / 19.2}%` });
 }
+/* The selected text's frame on the live view, while the playhead is on it: dragging it puts the text
+   anywhere in the picture, dragging a corner changes the size of its letters. */
+function paintTextBox() {
+  const phone = $(".phone.live"), i = S.sel && S.sel.kind === "ov" ? S.sel.i : null;
+  let box = $("#txbox");
+  const r = phone && i != null && S.plan.overlays[i] && S.view === "live" && S.live && !S.live.playing ? S.live.textRect(i) : null;
+  if (!r) { if (box) box.remove(); return; }
+  if (!box || box.parentNode !== phone) {
+    if (box) box.remove();
+    box = h("div", { class: "lybox", id: "txbox", title: "גרירה מזיזה את הטקסט · גרירת פינה משנה את גודל האותיות" }, ["tl", "tr", "bl", "br"].map((c) => h("i", { class: "c " + c })));
+    box.addEventListener("pointerdown", txBoxPointer);
+    box.addEventListener("click", (e) => e.stopPropagation());
+    phone.append(box);
+  }
+  Object.assign(box.style, { left: `${(r.x - r.w / 2) * 100}%`, top: `${(r.y - r.h / 2) * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%` });
+}
+function paintFrames() { paintLayerBox(); paintTextBox(); }
+function txBoxPointer(e) {
+  if (e.button !== 0) return;
+  e.preventDefault(); e.stopPropagation();
+  const i = S.sel && S.sel.kind === "ov" ? S.sel.i : null, r0 = i == null ? null : S.live.textRect(i);
+  if (!r0) return;
+  if (claudeBusy()) return toast(BUSY, true);
+  const view = $(".phone.live").getBoundingClientRect(), o0 = clone(S.plan.overlays[i]), x0 = e.clientX, y0 = e.clientY, corner = e.target.classList.contains("c");
+  const d0 = Math.hypot((x0 - view.left) / view.width - r0.x, ((y0 - view.top) / view.height - r0.y) * 16 / 9) || 0.01;
+  const r4 = (v) => Math.round(v * 10000) / 10000;
+  let moved = false;
+  const onMove = (ev) => {
+    if (!moved && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 3) return;
+    if (!moved) { snap(); moved = true; }
+    const o = S.plan.overlays[i];
+    if (corner) {   // the text stays where it is; the pointer's distance from its middle says how large the letters are
+      const d = Math.hypot((ev.clientX - view.left) / view.width - r0.x, ((ev.clientY - view.top) / view.height - r0.y) * 16 / 9);
+      o.size = Math.round(clamp((o0.size || 1) * d / d0, 0.4, 3) * 100) / 100;
+      if (RC.freeText(o0)) {   // larger letters do not push a text that was placed by hand out of the picture
+        o.x = o0.x; o.y = o0.y;
+        syncLive();
+        const r = S.live.textRect(i);
+        if (r) { o.x = r4(r.w < 0.96 ? clamp(o0.x, r.w / 2 + 0.02, 0.98 - r.w / 2) : 0.5); o.y = r4(r.h < 0.96 ? clamp(o0.y, r.h / 2 + 0.02, 0.98 - r.h / 2) : 0.5); }
+      }
+    } else {        // from the first move the text sits where it is put, not in one of the three fixed places
+      const hw = Math.min(0.5, r0.w / 2), hh = Math.min(0.5, r0.h / 2);
+      let x = r0.w < 0.96 ? clamp(r0.x + (ev.clientX - x0) / view.width, hw + 0.02, 0.98 - hw) : 0.5, y = r0.h < 0.96 ? clamp(r0.y + (ev.clientY - y0) / view.height, hh + 0.02, 0.98 - hh) : 0.5;
+      if (!ev.altKey && Math.abs(x - 0.5) < 0.02) x = 0.5;   // the middle holds on a little; Alt = free
+      o.x = r4(x); o.y = r4(y);
+    }
+    syncLive(); paintTextBox();
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
+    if (moved) afterEdit({ tl: false, stage: false }); else togglePlay();
+  };
+  window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
+}
 function lyBoxPointer(e) {
   if (e.button !== 0) return;
   e.preventDefault(); e.stopPropagation();
@@ -2305,10 +2376,13 @@ function deleteSel() {
 function addText() {
   const total = totalDur(S.plan), t = Math.min(S.playhead, Math.max(0, total - 1));
   edit((p) => {
-    p.overlays.push({ text: "טקסט חדש", start: r2(t), end: r2(Math.min(total, t + 2.5)), position: "top", style: "label", animation: "fade" });
+    p.overlays.push({ ...TEXT0, text: "טקסט חדש", start: r2(t), end: r2(Math.min(total, t + 2.5)), position: "top", style: "label" });
     S.sel = { kind: "ov", i: p.overlays.length - 1 }; S.tool = "text";
   });
+  if (S.sel && S.sel.kind === "ov") setPlayhead(ovMoment(S.plan.overlays[S.sel.i]));
 }
+// a moment at which a text is fully on screen (it has finished coming in), to look at it and to place it
+const ovMoment = (o) => o.start + Math.min(0.4, (o.end - o.start) / 2);
 // footage or an image over the picture, from the playhead. Footage covers the frame; an image starts as a small window in a corner.
 function addLayer(base) {
   if (claudeBusy()) return toast(BUSY, true);

@@ -584,12 +584,18 @@ void main() {
       setText(capEl, { font, size: style.size });
       capEl.style.color = style.color;
       capEl.style.setProperty("--hi", style.highlight);
-      for (const o of pl.overlays) {
+      for (const [i, o] of pl.overlays.entries()) {
         if (!o.text || !o.text.trim()) continue;
-        const node = doc.createElement("div");
-        node.className = `lv-ov ov-${o.style} at-${o.position}`;
-        setText(node, { font, size: { hook: 86, label: 64, cta: 70 }[o.style] || 64 });
-        if (o.style === "cta") node.style.setProperty("--hi", style.highlight);
+        const node = doc.createElement("div"), lk = RC.textLook(o, style.highlight), free = RC.freeText(o);
+        node.className = `lv-ov ov-${o.style} ${lk.bg ? "boxed" : "lined"} ${free ? "free" : "at-" + o.position}`;
+        setText(node, { font: o.font || font, size: lk.size });
+        node.style.color = lk.fg;
+        node.style.setProperty("--bg", lk.bg || "transparent");
+        node.style.setProperty("--pad", `${lk.pad}px`);
+        node.style.setProperty("--o", `${lk.pad}px`);
+        node.style.setProperty("--oc", lk.line);
+        // placed by hand: its middle sits on that point, and it wraps as wide as a text in its usual place does
+        if (free) { node.style.left = `${o.x * 1080 - 450}px`; node.style.top = `${o.y * 1920}px`; }
         for (const row of o.text.split("\n")) {
           const line = doc.createElement("div"), span = doc.createElement("span");
           line.dir = RTL.test(row) ? "rtl" : "ltr";
@@ -598,8 +604,23 @@ void main() {
         }
         node.hidden = true;
         txt.append(node);
-        ovEls.push({ o, el: node });
+        ovEls.push({ o, i, el: node, pad: lk.bg ? lk.pad : 0 });
       }
+    }
+    /* Where text i of the plan is drawn right now: the box around its lines {x, y, w, h}, x and y its
+       middle, all as parts of the frame. null when it is not on screen. */
+    function textRect(i) {
+      const it = ovEls.find((x) => x.i === i);
+      if (!it) return null;
+      drawTexts();   // the texts of this very moment, also right after an edit
+      if (it.el.hidden) return null;
+      const base = txt.getBoundingClientRect();
+      if (!(base.width > 0)) return null;
+      let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+      for (const sp of it.el.querySelectorAll("span")) for (const q of sp.getClientRects()) { l = Math.min(l, q.left); t = Math.min(t, q.top); r = Math.max(r, q.right); b = Math.max(b, q.bottom); }
+      if (!(r > l && b > t)) return null;
+      const pad = it.pad * base.width / 1080;
+      return { x: ((l + r) / 2 - base.left) / base.width, y: ((t + b) / 2 - base.top) / base.height, w: (r - l + 2 * pad) / base.width, h: (b - t + 2 * pad) / base.height };
     }
     function drawTexts() {
       if (!pl) return;
@@ -1097,7 +1118,7 @@ void main() {
       };
     }
     fit();
-    return { el, play, pause: () => pause(false), toggle: () => (playing ? pause(false) : play()), seek, setEdit, setSources, destroy, pixels, debug, redraw: queueDraw,
+    return { el, play, pause: () => pause(false), toggle: () => (playing ? pause(false) : play()), seek, setEdit, setSources, destroy, pixels, debug, textRect, redraw: queueDraw,
       get time() { return T; }, get playing() { return playing; }, get waiting() { return waiting; }, get total() { return total; } };
   }
 

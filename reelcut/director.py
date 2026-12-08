@@ -79,6 +79,13 @@ Editing tools (use with taste; restraint looks professional):
   only when the creator asks for it and only an image named in the list of uploaded images; its `end` is how many
   seconds it stays (`at` 0 with `end` 600 keeps it over the whole reel).
 - Overlay `animation`: "pop" for punchy hooks, "fade" for calm text, "slide" for labels.
+- An overlay normally sits where its `position` says and looks as its `style` does; leave `x`, `y`, `color`,
+  `box` and `font` null and `size` 1. Set them only when the creator asks, or when the contact sheets show that
+  the usual place would cover a face or the thing the shot is about: `x`, `y` put the middle of the text anywhere
+  in the frame (0,0 = top-left, 1,1 = bottom-right; keep `y` between 0.12 and 0.75, the part Instagram leaves
+  clear), `size` makes the letters smaller or larger (0.4-3), `color` and `box` take "#RRGGBB" (`box` "none" =
+  letters with an outline and no box). Where the creator placed or styled a text by hand, return those values
+  as they are.
 - `fade_in` / `fade_out`: gentle start/end; use fade_out for calm endings.
 
 Talking with the creator:
@@ -363,6 +370,24 @@ def _carry_zoom(plan: EditPlan, keep: EditPlan) -> None:
                 setattr(seg, field, getattr(old, field))
 
 
+def _carry_text_look(plan: EditPlan, keep: EditPlan) -> None:
+    """A revision that says nothing about where a text sits or how it looks keeps what the creator
+    gave that text by hand. Texts are matched by their words; a text whose `position` the revision
+    changed has been moved, so it lets go of the place it was dragged to."""
+    left = list(keep.overlays)
+    for o in plan.overlays:
+        old = next((k for k in left if k.text.strip() == o.text.strip()), None)
+        if old is None:
+            continue
+        left.remove(old)
+        said = o.model_fields_set
+        if "x" not in said and "y" not in said and o.position == old.position:
+            o.x, o.y = old.x, old.y
+        for field in ("size", "color", "box", "font"):
+            if field not in said:
+                setattr(o, field, getattr(old, field))
+
+
 def _on_screen(plan: EditPlan, t: float):
     """What the main picture shows at output second `t`: (index of the shot, its clip, the second in that clip)."""
     tl = plan.timeline()
@@ -448,6 +473,7 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
     if keep:
         _carry_levels(plan, keep)
         _carry_zoom(plan, keep)
+        _carry_text_look(plan, keep)
     kept_in = {(s.clip_id, round(s.start, 2)) for s in keep.segments} if keep else set()
     kept_out = {(s.clip_id, round(s.end, 2)) for s in keep.segments} if keep else set()
     good = []
@@ -481,6 +507,7 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
     for o in plan.overlays:
         o.start = max(0.0, o.start)
         o.end = min(o.end, total)
+        o.tidy()
     plan.overlays = [o for o in plan.overlays if o.start < total and o.end > o.start]
     _place_layers(plan, clips, keep, images)
     plan.cover_time = min(max(0.0, plan.cover_time), max(0.0, total - 0.1))

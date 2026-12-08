@@ -176,3 +176,54 @@ def test_srt(plan, index, tmp_path):
     assert build_srt(plan, index, f, max_words=5) == 3
     blocks = f.read_text(encoding="utf-8").strip().split("\n\n")
     assert blocks[0].splitlines() == ["1", "00:00:00,100 --> 00:00:01,200", "שלום לכולם,"]  # until the next line starts
+
+
+def test_a_text_placed_and_styled_by_hand(index, tmp_path):
+    """A text keeps the look of its style until the creator changes something about it. What they
+    change is written as a style of that text's own, and its place as the point its middle sits on."""
+    f = tmp_path / "a.ass"
+    plain = {"text": "כותרת", "start": 0, "end": 2, "position": "top", "style": "hook"}
+    build_ass(make_plan(overlays=[plain]), index, f)
+    before = f.read_text(encoding="utf-8")
+    assert "Style: T" not in before and ",Hook,," in before and "{\\an8\\pos(540,330)" in before
+
+    # only moved: the style of every hook text, on its own point
+    build_ass(make_plan(overlays=[{**plain, "x": 0.25, "y": 0.6, "animation": "slide"}]), index, f)
+    moved = f.read_text(encoding="utf-8")
+    assert "Style: T" not in moved and ",Hook,," in moved and "{\\an5\\move(270,1222,270,1152,0,220)" in moved
+    assert moved.split("[Events]")[0] == before.split("[Events]")[0]      # nothing else about the file changed
+
+    # restyled: larger yellow letters on a blue box, in another font; two texts that look alike share a style
+    styled = {**plain, "size": 1.5, "color": "#FFE500", "box": "#0000AA", "font": "Rubik, Bold"}
+    bare = {**plain, "text": "בלי רקע", "style": "cta", "box": "none", "color": "#101010", "x": 0.5, "y": 0.5}
+    build_ass(make_plan(overlays=[styled, {**styled, "text": "עוד אחת"}, bare, plain]), index, f, font="Arial")
+    text = f.read_text(encoding="utf-8")
+    own = [ln for ln in text.splitlines() if ln.startswith("Style: T")]
+    assert len(own) == 2 and all(ln.endswith(",-1") for ln in own)
+    assert own[0] == "Style: T1,Rubik  Bold,129,&H0000E5FF,&H0000E5FF,&H00AA0000,&H00AA0000,1,0,0,0,100,100,0,0,3,27,0,5,90,90,0,-1"
+    # no box: an outline instead, white around dark letters
+    assert own[1] == "Style: T2,Arial,70,&H00101010,&H00101010,&H00FFFFFF,&H96000000,1,0,0,0,100,100,0,0,1,5,2,5,90,90,0,-1"
+    events = [ln for ln in text.splitlines() if ln.startswith("Dialogue: 1")]
+    assert [ln.split(",")[3] for ln in events] == ["T1", "T1", "T2", "Hook"]
+    assert "{\\an5\\pos(540,960)" in events[2] and "{\\an8\\pos(540,330)" in events[0]
+
+
+def test_subtitles_give_way_to_a_text_placed_over_them_and_to_no_other(index):
+    speech = [seg(start=0.4, end=6.4)]
+    st = clean_style(None)                                     # subtitles at the bottom: their line is at 1276-1360
+    text = {"text": "כאן", "start": 0.0, "end": 6.0, "position": "top", "style": "label"}
+    shift = lambda o: {e["shift"] for e in caption_events(make_plan(speech, [o]), index, st)}  # noqa: E731
+    assert shift(text) == {0}
+    assert shift({**text, "x": 0.5, "y": 0.3}) == {0}          # placed far from them
+    over = shift({**text, "x": 0.2, "y": 0.69})                # placed on their line: they move up, clear of it
+    top = text_box(make_plan(speech, [{**text, "x": 0.2, "y": 0.69}]).overlays[0])[0]
+    assert len(over) == 1 and 1360 + 6 - over.pop() < top
+    # a larger text takes more room
+    assert text_box(make_plan(speech, [{**text, "size": 2}]).overlays[0])[1] > text_box(make_plan(speech, [text]).overlays[0])[1] + 60
+    # a text that fills the frame leaves the subtitles nowhere to go: they stay
+    huge = {**text, "text": "\n".join(["שורה"] * 9), "size": 3, "x": 0.5, "y": 0.5}
+    assert shift(huge) == {0}
+    # subtitles in the middle move down from under a text placed on the middle
+    mid = clean_style({"position": "center"})
+    events = caption_events(make_plan(speech, [{**text, "x": 0.7, "y": 0.5}]), index, mid)
+    assert events and all(e["shift"] > 30 for e in events)

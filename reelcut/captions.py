@@ -87,8 +87,20 @@ def _esc(text: str) -> str:
     return text.replace("\\", "/").replace("{", "(").replace("}", ")").replace("\n", "\\N")
 
 
-def _header(st: dict) -> str:
+def _own_style(name: str, o, st: dict) -> str:
+    """The style line of a text the creator restyled (its letters, colours, box or font)."""
+    look = text_look(o, st["highlight"])
+    font = str(getattr(o, "font", None) or st["font"]).replace(",", " ").strip() or st["font"]
+    fg = _ass_color(look["fg"])
+    if look["bg"]:
+        bg = _ass_color(look["bg"])
+        return f"Style: {name},{font},{look['size']},{fg},{fg},{bg},{bg},1,0,0,0,100,100,0,0,3,{look['pad']},0,5,90,90,0,-1"
+    return f"Style: {name},{font},{look['size']},{fg},{fg},{_ass_color(look['line'])},&H96000000,1,0,0,0,100,100,0,0,1,{look['pad']},2,5,90,90,0,-1"
+
+
+def _header(st: dict, own: Optional[List[str]] = None) -> str:
     font, accent = st["font"], _ass_color(st["highlight"])
+    more = "".join(line + "\n" for line in own or [])
     align, margin = {"bottom": (2, CAPTION_MARGIN["bottom"]), "center": (5, 0), "top": (8, CAPTION_MARGIN["top"])}[st["position"]]
     if st["box"]:
         cap = f"{_ass_color(st['color'])},{_ass_color(st['color'])},&H78000000,&H78000000,1,0,0,0,100,100,0,0,3,14,0"
@@ -110,7 +122,7 @@ Style: Caption,{font},{st['size']},{cap},{align},90,90,{margin},-1
 Style: Hook,{font},{TEXT_SIZE['hook']},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,3,{TEXT_PAD['hook']},0,8,90,90,{TEXT_Y['top']},-1
 Style: Label,{font},{TEXT_SIZE['label']},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,1,0,0,0,100,100,0,0,1,{TEXT_PAD['label']},2,8,90,90,{TEXT_Y['top']},-1
 Style: CTA,{font},{TEXT_SIZE['cta']},&H00000000,&H00000000,{accent},{accent},1,0,0,0,100,100,0,0,3,{TEXT_PAD['cta']},0,2,90,90,{H - TEXT_Y['bottom']},-1
-
+{more}
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
@@ -208,13 +220,50 @@ def _shown(word: str, punct: bool) -> str:
     return word if punct else (SOFT_PUNCT.sub("", word) or word)
 
 
+def _free(o) -> bool:
+    """The text was placed by hand (x, y), not by `position`."""
+    return getattr(o, "x", None) is not None and getattr(o, "y", None) is not None
+
+
+def _dark(hex_rgb: str) -> bool:
+    r, g, b = (int(hex_rgb[i:i + 2], 16) for i in (1, 3, 5))
+    return 0.299 * r + 0.587 * g + 0.114 * b < 115
+
+
+def text_look(o, highlight: str = DEFAULT_STYLE["highlight"]) -> dict:
+    """How one on-screen text is drawn. `size`: its letters, in pixels of the 1080x1920 frame;
+    `fg`: their colour; `bg`: the colour of the box behind them, None for letters with an outline;
+    `pad`: how far the box (or the outline) reaches around the letters; `line`: the colour of the
+    outline, picked to stand out from the letters. A text the creator did not restyle gets exactly
+    what its style always had. timing.js (textLook) does the same for the live view."""
+    k = min(3.0, max(0.4, getattr(o, "size", None) or 1.0))
+    box = getattr(o, "box", None)
+    if box == "none":
+        bg = None
+    else:
+        bg = box or {"hook": "#000000", "cta": highlight}.get(o.style)
+    fg = getattr(o, "color", None) or ("#000000" if o.style == "cta" else "#FFFFFF")
+    base = TEXT_PAD["label"] if bg is None else TEXT_PAD["hook" if o.style == "label" else o.style]
+    return {"size": max(20, int(TEXT_SIZE[o.style] * k + 0.5)), "pad": max(2, int(base * k + 0.5)),
+            "fg": fg, "bg": bg, "line": "#FFFFFF" if _dark(fg) else "#000000"}
+
+
+def restyled(o) -> bool:
+    """The creator (or Claude) changed how this text looks, so it needs a style of its own."""
+    return bool(abs((getattr(o, "size", None) or 1.0) - 1.0) > 1e-6 or getattr(o, "color", None)
+                or getattr(o, "box", None) or getattr(o, "font", None))
+
+
 def text_box(o) -> tuple:
     """About where an on-screen text sits in the frame: (top, bottom), in pixels. An estimate:
     where a long text wraps depends on the font, so the count of rows leans to the high side."""
-    size, pad = TEXT_SIZE[o.style], TEXT_PAD[o.style]
+    look = text_look(o)
+    size, pad = look["size"], look["pad"]
     per_row = max(6, int((W - 180) / (0.55 * size)))
     rows = sum(max(1, math.ceil(len(row) / per_row)) for row in o.text.split("\n"))
     hgt = rows * size + 2 * pad
+    if _free(o):
+        return o.y * H - hgt / 2, o.y * H + hgt / 2
     y = TEXT_Y[o.position]
     if o.position == "top":
         return y - pad, y - pad + hgt
@@ -229,16 +278,33 @@ def caption_shift(plan: EditPlan, st: dict, start: float, end: float) -> int:
     frame: up for subtitles at the bottom, down for subtitles at the top or in the middle."""
     pos, shift = st["position"], 0.0
     pad = 14 if st["box"] else 6
+    # where the subtitles usually are (top, bottom), and how far they can move before they leave
+    # the part of the frame that Instagram shows
+    if pos == "bottom":
+        band, room = (H - CAPTION_MARGIN["bottom"] - st["size"] - pad, H - CAPTION_MARGIN["bottom"] + pad), H - CAPTION_MARGIN["bottom"] - st["size"] - 150
+    elif pos == "top":
+        band, room = (CAPTION_MARGIN["top"] - pad, CAPTION_MARGIN["top"] + st["size"] + pad), H - 400 - CAPTION_MARGIN["top"] - st["size"]
+    else:
+        band, room = (H / 2 - st["size"] / 2 - pad, H / 2 + st["size"] / 2 + pad), H / 2 - 400 - st["size"] / 2
     for o in plan.overlays:
-        if o.position != pos or not o.text.strip() or o.end <= start + 0.05 or o.start >= end - 0.05:
+        if not o.text.strip() or o.end <= start + 0.05 or o.start >= end - 0.05:
+            continue
+        free = _free(o)
+        if not free and o.position != pos:
             continue
         top, bottom = text_box(o)
+        # a text placed by hand is in the way only when it covers the place of the subtitles
+        if free and not (top < band[1] + CLEAR and bottom > band[0] - CLEAR):
+            continue
         if pos == "bottom":
-            shift = max(shift, (H - CAPTION_MARGIN["bottom"] + pad + CLEAR) - top)
+            need = (H - CAPTION_MARGIN["bottom"] + pad + CLEAR) - top
         elif pos == "top":
-            shift = max(shift, bottom - (CAPTION_MARGIN["top"] - pad - CLEAR))
+            need = bottom - (CAPTION_MARGIN["top"] - pad - CLEAR)
         else:
-            shift = max(shift, bottom + CLEAR + pad + st["size"] / 2 - H / 2)
+            need = bottom + CLEAR + pad + st["size"] / 2 - H / 2
+        if free and need > room:  # no room left on that side: the subtitle stays where it is
+            continue
+        shift = max(shift, need)
     return int(round(shift))
 
 
@@ -265,7 +331,15 @@ def caption_events(plan: EditPlan, index: dict, st: dict) -> List[dict]:
 def build_ass(plan: EditPlan, index: dict, path: Path, font: str = "Arial", style: Optional[dict] = None) -> None:
     st = clean_style(style, font)
     hi, base = _ass_color(st["highlight"]), _ass_color(st["color"])
-    lines = [_header(st)]
+    # a text the creator restyled gets a style of its own; texts that look alike share one
+    own, named = [], {}
+    for o in plan.overlays:
+        if o.text.strip() and restyled(o):
+            line = _own_style("T", o, st)
+            if line not in named:
+                named[line] = f"T{len(named) + 1}"
+                own.append(line.replace("Style: T,", f"Style: {named[line]},", 1))
+    lines = [_header(st, own)]
     if plan.captions:
         for ev in caption_events(plan, index, st):
             shown = [_esc(x) for x in ev["words"]]
@@ -286,17 +360,19 @@ def build_ass(plan: EditPlan, index: dict, path: Path, font: str = "Arial", styl
     for o in plan.overlays:
         if not o.text.strip():
             continue
-        name = style_for[o.style]
-        an, y = anchor[o.position]
+        name = named[_own_style("T", o, st)] if restyled(o) else style_for[o.style]
+        x, (an, y) = W // 2, anchor[o.position]
+        if _free(o):  # placed by hand: its middle sits on that point
+            x, an, y = int(o.x * W + 0.5), 5, int(o.y * H + 0.5)
         anim = getattr(o, "animation", "fade")
         if anim == "pop":
-            tags = f"\\an{an}\\pos({W // 2},{y})\\fad(60,120)\\fscx70\\fscy70\\t(0,180,\\fscx100\\fscy100)"
+            tags = f"\\an{an}\\pos({x},{y})\\fad(60,120)\\fscx70\\fscy70\\t(0,180,\\fscx100\\fscy100)"
         elif anim == "slide":
-            tags = f"\\an{an}\\move({W // 2},{y + 70},{W // 2},{y},0,220)\\fad(120,120)"
+            tags = f"\\an{an}\\move({x},{y + 70},{x},{y},0,220)\\fad(120,120)"
         elif anim == "none":
-            tags = f"\\an{an}\\pos({W // 2},{y})"
+            tags = f"\\an{an}\\pos({x},{y})"
         else:
-            tags = f"\\an{an}\\pos({W // 2},{y})\\fad(150,150)"
+            tags = f"\\an{an}\\pos({x},{y})\\fad(150,150)"
         text = "\\N".join(_mark(row) + _esc(row) for row in o.text.split("\n"))  # every row gets its own direction
         lines.append(f"Dialogue: 1,{_ts(o.start)},{_ts(o.end)},{name},,0,0,0,,{{{tags}}}{text}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

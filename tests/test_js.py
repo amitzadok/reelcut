@@ -12,7 +12,7 @@ import pytest
 
 from typing import get_args
 
-from reelcut.captions import caption_events, clean_style, output_words
+from reelcut.captions import caption_events, clean_style, output_words, text_box, text_look
 from reelcut.plan import EditPlan, Layer, Segment, Transition
 from reelcut.render import BACK_H, BACK_W, BLUR, FPS, LOOK_ORDER, corner_mask, crop_window, fit_height, layer_frames, shows_whole, zoom_rect
 
@@ -30,6 +30,7 @@ console.log(JSON.stringify(cases.map(({ plan, clips, styles }) => ({
   total: RC.totalDur(plan),
   words: RC.outputWords(plan, clips),
   captions: styles.map((st) => RC.captionEvents(plan, clips, st)),
+  texts: plan.overlays.map((o) => [RC.textLook(o, "#12AB34"), RC.textBox(o)]),
   levels: plan.segments.map((s) => { const tidy = { ...s, levels: RC.tidyLevels(s) }; return [tidy.levels, PROBES.map((u) => RC.levelAt(tidy, s.start + u * (s.end - s.start)))]; }),
 }))));
 """ % json.dumps(PROBES)
@@ -59,6 +60,10 @@ def random_plan(rng: random.Random, index: dict) -> EditPlan:
         at = round(rng.uniform(0, 8), 2)
         texts.append({"text": rng.choice(TEXTS), "start": at, "end": round(at + rng.uniform(0.4, 4), 2),
                       "position": rng.choice(["top", "center", "bottom"]), "style": rng.choice(["hook", "label", "cta"])})
+        if rng.random() < 0.5:   # a text the creator placed and styled by hand
+            texts[-1].update(x=round(rng.uniform(0.02, 0.98), 3), y=round(rng.uniform(0.02, 0.98), 3))
+            texts[-1].update(size=rng.choice([1, 0.4, 0.55, 0.73, 1.35, 2.05, 3]), color=rng.choice([None, "#101010", "#F0E000", "#7A7A7A"]),
+                             box=rng.choice([None, "none", "#102030"]))
     return EditPlan.model_validate({"title": "", "concept": "", "segments": segs, "overlays": texts, "captions": True,
                                     "music_mood": None, "ig_caption": "", "hashtags": [], "cover_time": 0, "notes": ""})
 
@@ -78,8 +83,13 @@ def test_python_and_javascript_agree_on_timing(tmp_path):
     assert out.returncode == 0, out.stderr
     results = json.loads(out.stdout)
     assert len(results) == len(plans)
-    spoken = shown = moved = drawn = 0
+    spoken = shown = moved = drawn = placed = 0
     for p, js in zip(plans, results):
+        # an on-screen text looks the same in both, and takes the same room in the frame
+        for o, (js_look, js_box) in zip(p.overlays, js["texts"]):
+            assert js_look == text_look(o, "#12AB34")
+            assert js_box == pytest.approx(list(text_box(o)), abs=1e-9)
+            placed += o.free()
         assert [v for row in js["timeline"] for v in row] == pytest.approx([v for row in p.timeline() for v in row], abs=1e-9)
         assert js["transitions"] == pytest.approx([p.transition_at(i) for i in range(len(p.segments))], abs=1e-9)
         assert js["total"] == pytest.approx(p.duration(), abs=1e-9)
@@ -107,7 +117,7 @@ def test_python_and_javascript_agree_on_timing(tmp_path):
             assert js_levels == pytest.approx([s.level_at(s.start + u * (s.end - s.start)) for u in PROBES], abs=3e-3)
             drawn += len(s.levels)
     assert spoken > 300      # the comparison really covered words, not only empty lists
-    assert shown > 900 and moved > 100 and drawn > 300
+    assert shown > 900 and moved > 100 and drawn > 300 and placed > 100
 
 
 @needs_node

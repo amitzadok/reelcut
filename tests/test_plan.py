@@ -169,6 +169,38 @@ def test_claude_is_told_about_layers():
     assert all(f.get("description") for f in schema["$defs"]["Layer"]["properties"].values())
 
 
+def test_a_text_keeps_the_place_and_the_look_the_creator_gave_it(index):
+    look = lambda o: (o.x, o.y, o.size, o.color, o.box, o.font)  # noqa: E731
+    text = {"text": "כותרת", "start": 0, "end": 1.5, "position": "top", "style": "hook"}
+    # a plan from before texts could be moved: every text where its `position` says, as its style looks
+    old = make_plan(overlays=[text])
+    assert look(old.overlays[0]) == (None, None, 1.0, None, None, None) and not old.overlays[0].free()
+    # values that cannot be drawn are put right
+    wild = sanitize(make_plan(overlays=[{**text, "x": 1.7, "y": -3, "size": 40, "color": "red", "box": "#12345", "font": " Rubik, Bold "},
+                                        {**text, "text": "חצי", "x": 0.4, "size": 0, "box": "none", "color": "#ABCDEF"}]), index)
+    assert look(wild.overlays[0]) == (0.98, 0.02, 3.0, None, None, "Rubik  Bold")
+    assert look(wild.overlays[1]) == (None, None, 1.0, "#ABCDEF", "none", None)      # half a place is no place
+    # the creator dragged the title and made it larger; Claude rewrites the plan and says nothing about either
+    mine = make_plan(overlays=[{**text, "x": 0.3, "y": 0.62, "size": 1.4, "color": "#FFE500"}, {**text, "text": "עקבו", "position": "bottom", "style": "cta"}])
+    silent = sanitize(make_plan(overlays=[{**text, "end": 1.2}, {**text, "text": "חדש"}]), index, keep=mine)
+    assert look(silent.overlays[0]) == (0.3, 0.62, 1.4, "#FFE500", None, None)
+    assert look(silent.overlays[1]) == (None, None, 1.0, None, None, None)           # a new text starts plain
+    # what the revision does say is what counts, and a text it moved lets go of the place it was dragged to
+    said = sanitize(make_plan(overlays=[{**text, "size": 0.8, "x": 0.5, "y": 0.2}]), index, keep=mine)
+    assert look(said.overlays[0]) == (0.5, 0.2, 0.8, "#FFE500", None, None)
+    moved = sanitize(make_plan(overlays=[{**text, "position": "center"}]), index, keep=mine)
+    assert look(moved.overlays[0]) == (None, None, 1.4, "#FFE500", None, None)
+
+
+def test_claude_is_told_about_placing_and_styling_texts():
+    from reelcut.director import SYSTEM
+    from reelcut.plan import EditPlan
+
+    assert "`x`, `y`" in SYSTEM and "`box`" in SYSTEM and "by hand" in SYSTEM
+    fields = EditPlan.model_json_schema()["$defs"]["TextOverlay"]["properties"]
+    assert all(fields[k].get("description") for k in ("x", "y", "size", "color", "box", "font"))
+
+
 def test_sanitize_moves_cuts_out_of_words(index):
     p = sanitize(make_plan([seg(start=0.7, end=1.3)], []), index)  # both cuts are inside a word
     assert p.segments[0].start == pytest.approx(0.45)   # before "שלום" (0.5)

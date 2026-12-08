@@ -1024,6 +1024,85 @@ const NAME = 'boker-bayam';
   await page.waitForTimeout(200);
   check('and back', Math.abs((await size('#tl'))[1] - tl0) < 2);
 
+  // ---------------------------------------------------------------- a text is put anywhere in the picture, and styled on its own
+  {
+    await liveReady();
+    const texts = () => page.evaluate(() => S.plan.overlays);
+    const rectOf = (i) => page.evaluate((i) => S.live.textRect(i), i);
+    const frameOf = () => page.evaluate(() => { const a = document.querySelector('#txbox').getBoundingClientRect(), b = document.querySelector('.phone.live').getBoundingClientRect(); return { x: (a.left + a.width / 2 - b.left) / b.width, y: (a.top + a.height / 2 - b.top) / b.height, w: a.width / b.width, h: a.height / b.height }; });
+    const near = (a, b, d = 0.012) => !!a && !!b && ['x', 'y', 'w', 'h'].every((k) => Math.abs(a[k] - b[k]) < d);
+    await page.evaluate(() => setPlayhead(5.0));
+    await tool('text');
+    check('no frame is on the live view while no text is selected', (await page.locator('#txbox').count()) === 0);
+    await page.click('#addtext');
+    await page.waitForTimeout(400);
+    const n = (await texts()).length - 1, phone = await page.locator('.phone.live').boundingBox();
+    let o = (await texts())[n], r0 = await rectOf(n);
+    check('a new text is shown at once, with a frame around it on the live view',
+      o.x === null && o.y === null && o.size === 1 && !!r0 && Math.abs(r0.x - 0.5) < 0.01 && r0.y < 0.3 && near(await frameOf(), r0) && (await page.evaluate(() => S.playhead)) > o.start + 0.2, JSON.stringify(r0));
+    check('the styling of one text stays folded away until it is used', !(await page.locator('#ovmore').evaluate((el) => el.open)));
+    await pull('#txbox', -40, 150);
+    o = (await texts())[n];
+    let r = await rectOf(n);
+    check('dragging the frame puts the text where it is dropped', Math.abs(o.x - (r0.x - 40 / phone.width)) < 0.012 && Math.abs(o.y - (r0.y + 150 / phone.height)) < 0.012 && near(r, { ...r0, x: o.x, y: o.y }) && near(await frameOf(), r),
+      JSON.stringify([o.x, o.y, r]));
+    await page.keyboard.press('Control+KeyZ');
+    check('one ⌘Z puts it back in its usual place', (await texts())[n].x === null && near(await rectOf(n), r0));
+    await page.keyboard.press('Control+Shift+KeyZ');
+    await pull('#txbox .c.br', 22, 12);
+    const big = (await texts())[n], rBig = await rectOf(n);
+    check('dragging a corner of the frame makes its letters larger', big.size > 1.15 && big.size <= 3 && rBig.h > r.h * 1.1 && Math.abs(rBig.x - big.x) < 0.01 && rBig.x - rBig.w / 2 > 0, JSON.stringify([big.size, rBig]));
+    // colours of its own, from the tool
+    check('once a text is styled, its styling is open in the tool', await page.locator('#ovmore').evaluate((el) => el.open));
+    await page.click('[data-f="ovbg"] button:has-text("צבע")');
+    await page.waitForTimeout(200);
+    await page.fill('input[data-k="ovbox"]', '#ff50c0');
+    await page.waitForTimeout(200);
+    await page.fill('input[data-k="ovcolor"]', '#101010');
+    await page.waitForTimeout(300);
+    o = (await texts())[n];
+    const look = await page.evaluate((n) => { const el = [...document.querySelectorAll('.lv-ov')].find((x) => !x.hidden), sp = el.querySelector('span'); return [getComputedStyle(el).color, getComputedStyle(sp).backgroundColor]; }, n);
+    check('letters and background take the colours picked for this text', o.color === '#101010' && o.box === '#FF50C0' && look[0] === 'rgb(16, 16, 16)' && look[1] === 'rgb(255, 80, 192)', JSON.stringify([o.color, o.box, look]));
+    await saved();
+    await shot('15b-free-text');
+    // the rendered video has the text in the same place, as large, on the same box
+    const tText = await page.evaluate(() => S.playhead);
+    r = await rectOf(n);
+    await page.evaluate(() => doRender(true));
+    await idle();
+    p = await project();
+    const inFile = await page.evaluate(async ({ url, t }) => {
+      const v = document.createElement('video');
+      v.muted = true; v.preload = 'auto'; v.src = url;
+      await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('cannot load ' + url)); });
+      await new Promise((res) => { v.onseeked = res; v.currentTime = t + 1 / 60; });
+      await new Promise((res) => setTimeout(res, 150));
+      const c = document.createElement('canvas');
+      c.width = 540; c.height = 960;
+      const g = c.getContext('2d', { willReadFrequently: true });
+      g.drawImage(v, 0, 0, c.width, c.height);
+      const d = g.getImageData(0, 0, 540, 960).data;
+      let l = 1e9, top = 1e9, rt = -1, b = -1, count = 0;   // the box in the text's own pink, which nothing else in the picture has
+      for (let y = 0; y < 960; y++) for (let x = 0; x < 540; x++) { const k = (y * 540 + x) * 4; if (d[k] > 200 && d[k + 1] > 40 && d[k + 1] < 125 && d[k + 2] > 150 && d[k + 2] < 235) { count++; l = Math.min(l, x); rt = Math.max(rt, x); top = Math.min(top, y); b = Math.max(b, y); } }
+      return { count, x: (l + rt + 1) / 1080, y: (top + b + 1) / 1920, w: (rt - l + 1) / 540, h: (b - top + 1) / 960 };
+    }, { url: `${p.outputs.preview.url}?v=${p.outputs.preview.mtime}`, t: tText });
+    check('the rendered video has the text in the same place, as large', p.outputs.preview.key === p.render_key && inFile.count > 1500 && near(inFile, r), JSON.stringify([r, inFile]));
+    // back to a fixed place, and back to the look of its style
+    await view('live');
+    await page.waitForTimeout(300);
+    await page.click('[data-f="ovpos"] button:has-text("באמצע")');
+    await page.waitForTimeout(300);
+    o = (await texts())[n]; r = await rectOf(n);
+    check('choosing a fixed place lets go of the place it was dragged to', o.x === null && o.y === null && o.position === 'center' && Math.abs(r.x - 0.5) < 0.01 && Math.abs(r.y - 0.5) < 0.01, JSON.stringify(r));
+    await page.click('#ovreset');
+    await page.waitForTimeout(300);
+    o = (await texts())[n];
+    check('and one button gives it back the look of its style', o.size === 1 && o.color === null && o.box === null && (await page.locator('#ovreset').count()) === 0);
+    await page.keyboard.press('Delete');
+    await page.waitForTimeout(300);
+    check('the frame goes with the text', (await texts()).length === n && (await page.locator('#txbox').count()) === 0);
+  }
+
   // ---------------------------------------------------------------- "bottom" is low in the frame, and the subtitles keep clear of it
   await liveReady();
   await page.evaluate(() => edit((pl) => {
