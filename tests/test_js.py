@@ -386,3 +386,110 @@ def test_live_view_helpers():
     """Zoom, fades, text animation and the lowering of the music (tests/js/live.test.js)."""
     out = subprocess.run([NODE, str(ROOT / "tests" / "js" / "live.test.js")], capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stdout + out.stderr
+
+
+FOLLOW = """
+const RC = require(process.argv[1]);
+const cases = JSON.parse(require("fs").readFileSync(0, "utf8"));
+console.log(JSON.stringify(cases.map(({ plan, op }) => {
+  const an = RC.anchors(plan), segs = plan.segments;
+  if (op.op === "set") Object.assign(segs[op.i], op.set);
+  else if (op.op === "delete") plan.segments = segs.filter((_, k) => !op.i.includes(k));
+  else if (op.op === "move") { const [s] = segs.splice(op.i, 1); segs.splice(op.to, 0, s); }
+  else if (op.op === "insert") segs.splice(op.to, 0, op.seg);
+  else if (op.op === "split") { const a = segs[op.i], b = { ...a }; a.end = op.at; b.start = op.at; a.transition = "cut"; segs.splice(op.i + 1, 0, b); }
+  RC.reattach(plan, an, { dropOrphans: op.op === "delete" });
+  return { texts: plan.overlays.map((o) => [o.tag, o.start, o.end]), layers: plan.layers.map((L) => [L.tag, L.at, L.start, L.end]),
+    sounds: plan.sounds.map((x) => [x.tag, x.at, x.start, x.end]), music: plan.music_levels.map((p) => [p.t, p.v]), cover: plan.cover_time };
+})));
+"""
+
+
+@needs_node
+def test_what_claude_changes_follows_its_picture_as_in_the_editor(tmp_path):
+    """When Claude trims, moves, adds, splits or removes segments (edits.py), the texts, layers, sounds, music
+    points and cover frame land where the editor in the browser (timing.js: anchors, reattach) puts them after
+    the same change made by hand: 400 random edits, each changed once in both."""
+    from reelcut.director import sanitize
+    from reelcut.edits import anchors, reattach
+
+    rng = random.Random(11)
+    index = make_index(tmp_path)
+    cases = []
+    while len(cases) < 400:
+        plan = random_plan(rng, index)
+        total = plan.duration()
+        for _ in range(rng.choice([0, 1, 2, 3])):
+            at = round(rng.uniform(0, total), 2)
+            plan.layers.append(Layer(kind="clip", clip_id="c2", start=round(rng.uniform(0, 3), 2), end=round(rng.uniform(3.2, 6), 2),
+                                     at=at, speed=rng.choice([1, 1, 0.5, 2])))
+        if rng.random() < 0.3:
+            plan.layers.append(Layer(kind="image", image="logo.png", at=0, end=600))    # a logo over the whole reel
+        plan.cover_time = round(rng.uniform(0, total), 2)
+        plan = sanitize(plan, index, snap=False, images=["logo.png"], sounds={k: v or 4.0 for k, v in SOUND_LEN.items()})   # as the editor holds it
+        n = len(plan.segments)
+        i = rng.randrange(n)
+        s = plan.segments[i]
+        dur = index["clips"][s.clip_id]["duration"]
+        kind = rng.choice(["set", "set", "delete", "move", "insert", "split"])
+        if kind == "set":       # a trim at either end, another speed, another transition
+            start = round(rng.uniform(0, dur - 0.5), 2) if rng.random() < 0.6 else s.start
+            end = round(min(dur, max(start + 0.15, s.end + rng.uniform(-1.5, 1.5))), 2)
+            op = {"op": "set", "i": i, "set": {"start": start, "end": end, "speed": rng.choice([s.speed, 0.5, 1, 2]),
+                                               "transition": rng.choice(TRANSITIONS)}}
+        elif kind == "delete":
+            if n < 2:
+                continue
+            op = {"op": "delete", "i": sorted(rng.sample(range(n), rng.randint(1, min(2, n - 1))))}
+        elif kind == "move":
+            op = {"op": "move", "i": i, "to": rng.randrange(n)}
+        elif kind == "insert":
+            op = {"op": "insert", "to": rng.randint(0, n), "seg": seg("c2", 0.5, round(rng.uniform(1.0, 4.0), 2), keep_audio=False,
+                                                                     transition=rng.choice(TRANSITIONS))}
+        else:
+            if s.end - s.start < 0.4:
+                continue
+            op = {"op": "split", "i": i, "at": round(rng.uniform(s.start + 0.15, s.end - 0.15), 2)}
+        cases.append((plan, op))
+
+    def tagged(plan: EditPlan) -> dict:
+        d = plan.model_dump()
+        for group in ("overlays", "layers", "sounds"):
+            for k, item in enumerate(d[group]):
+                item["tag"] = k
+        return d
+
+    out = subprocess.run([NODE, "-e", FOLLOW, str(TIMING)], input=json.dumps([{"plan": tagged(p), "op": op} for p, op in cases]),
+                         capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    results = json.loads(out.stdout)
+    assert len(results) == len(cases)
+    moved = dropped = 0
+    for (plan, op), js in zip(cases, results):
+        tag = {id(x): k for group in (plan.overlays, plan.layers, plan.sounds) for k, x in enumerate(group)}
+        before = ([(o.start, o.end) for o in plan.overlays], [x.at for x in plan.layers], [x.at for x in plan.sounds])
+        an, segs = anchors(plan), plan.segments
+        if op["op"] == "set":
+            for f, v in op["set"].items():
+                setattr(segs[op["i"]], f, v)
+        elif op["op"] == "delete":
+            plan.segments = [s for k, s in enumerate(segs) if k not in op["i"]]
+        elif op["op"] == "move":
+            segs.insert(op["to"], segs.pop(op["i"]))
+        elif op["op"] == "insert":
+            segs.insert(op["to"], Segment.model_validate(op["seg"]))
+        else:
+            a = segs[op["i"]]
+            b = a.model_copy(deep=True)
+            a.end, b.start, a.transition = op["at"], op["at"], "cut"
+            segs.insert(op["i"] + 1, b)
+        gone = reattach(plan, an, drop_orphans=op["op"] == "delete")
+        flat = lambda rows: [v for row in rows for v in row]  # noqa: E731
+        assert flat(js["texts"]) == pytest.approx(flat([tag[id(o)], o.start, o.end] for o in plan.overlays), abs=1e-6), op
+        assert flat(js["layers"]) == pytest.approx(flat([tag[id(x)], x.at, x.start, x.end] for x in plan.layers), abs=1.5e-3), op
+        assert flat(js["sounds"]) == pytest.approx(flat([tag[id(x)], x.at, x.start, x.end] for x in plan.sounds), abs=1.5e-3), op
+        assert flat(js["music"]) == pytest.approx(flat([q.t, q.v] for q in plan.music_levels), abs=1.5e-3), op
+        assert js["cover"] == pytest.approx(plan.cover_time, abs=1e-6), op
+        dropped += sum(len(v) for v in gone.values())
+        moved += before != ([(o.start, o.end) for o in plan.overlays], [x.at for x in plan.layers], [x.at for x in plan.sounds])
+    assert moved > 150 and dropped > 20      # the comparison really covered things that moved and things that left

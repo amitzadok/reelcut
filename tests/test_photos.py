@@ -17,8 +17,9 @@ from fastapi.testclient import TestClient
 
 from reelcut import media
 from reelcut.analyze import analyze_clip, index_as_text
-from reelcut.director import PHOTO_ZOOM, SYSTEM, sanitize
-from reelcut.plan import Segment
+from reelcut.director import PHOTO_ZOOM, SYSTEM, apply_hook, sanitize
+from reelcut.edits import Editor
+from reelcut.plan import HookOption, Segment
 from reelcut.project import Project
 from reelcut.render import FPS, Framing, render_segment
 from reelcut.web import server
@@ -183,12 +184,18 @@ def test_claude_moves_a_photo_slowly(tmp_path):
     said = sanitize(make_plan([seg("c2", 0, 3, zoom="out", zoom_amount=1.2, zoom_x=0.3), seg("c2", 4, 6, zoom="none"),
                                seg("c2", 6, 8, zoom_amount=1.3)], []), index)
     assert zoom(said.segments[0]) == ("out", 1.2, 0.3, 0.5) and said.segments[1].zoom == "none" and zoom(said.segments[2]) == ("in", 1.3, 0.5, 0.5)
-    # a revision that says nothing: the photo keeps the move it had in the edit, also when the creator took it away
-    mine = make_plan([seg("c2", 0, 3, zoom="out", zoom_amount=1.4, zoom_x=0.2, zoom_y=0.7)], [])
-    kept = sanitize(make_plan([seg("c2", 0, 2.5)], []), index, keep=mine)
-    assert zoom(kept.segments[0]) == ("out", 1.4, 0.2, 0.7)
-    still = sanitize(make_plan([seg("c2", 0, 2.5)], []), index, keep=make_plan([seg("c2", 0, 3)], []))
-    assert still.segments[0].zoom == "none"
+    # a change to the edit names what it changes: a photo keeps the move it had, also when the creator took it away
+    mine = make_plan([seg("c2", 0, 3, zoom="out", zoom_amount=1.4, zoom_x=0.2, zoom_y=0.7), seg("c2", 4, 7)], [])
+    ed = Editor(mine, index)
+    assert ed.run("edit_segments", {"ids": ["all"], "end": 9.5, "look": "warm"})[1] is False
+    assert zoom(ed.plan.segments[0]) == ("out", 1.4, 0.2, 0.7) and ed.plan.segments[1].zoom == "none"
+    # a photo Claude adds to an edit moves in slowly, like one in a first edit
+    assert ed.run("add_segment", {**seg("c2", 0, 2.5, keep_audio=False), "after": "end"})[1] is False
+    assert zoom(ed.plan.segments[2]) == ("in", PHOTO_ZOOM, 0.5, 0.5)
+    # a new opening leaves the photos after it as they are
+    opening = HookOption.model_validate({"title": "פתיחה", "why": "חזק", "segments": [seg("c1", 0, 1.5, role="hook", keep_audio=False)], "overlay": None})
+    swapped = apply_hook(make_plan([seg("c1", 2, 4, role="hook", keep_audio=False), seg("c2", 0, 3)], []), opening, index)
+    assert [(x.clip_id, x.zoom) for x in swapped.segments] == [("c1", "none"), ("c2", "none")]
     # and an edit saved by hand is never given a zoom it does not have
     hand = sanitize(make_plan([seg("c2", 0, 3)], []), index, snap=False)
     assert hand.segments[0].zoom == "none"

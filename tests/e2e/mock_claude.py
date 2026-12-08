@@ -1,10 +1,12 @@
 """A stand-in for the Claude API, for end-to-end tests: no key, no cost, fixed answers.
 
 Speaks just enough of the Messages API for reelcut: streamed (SSE) replies for the director
-calls and a plain JSON reply for the style-profile call. Run it, then start reelcut with
+calls and a plain JSON reply for the style-profile call. A first edit and the openings come back
+as JSON; a change to an edit comes back as tool calls (edit_segments, add_layer, ...), and the
+request that follows them, with the tools' answers, gets the message for the creator. Run it,
+then start reelcut with
 ANTHROPIC_BASE_URL=http://127.0.0.1:8799 ANTHROPIC_API_KEY=x
 """
-import copy
 import json
 import re
 import sys
@@ -41,101 +43,121 @@ LEARNED = {"summary": "קצב מהיר, פתיחה בפנים, טקסט הוק �
 reviews = 0
 
 
-def answer(system: str, texts: list, schema: str = "") -> dict:
-    global reviews
+def answer(system: str, texts: list) -> dict:
+    """The JSON of a first edit, of the openings, or of the learned style."""
     if "editing fingerprint" in system:
         return LEARNED
-    current = next((json.loads(t.split("\n\n", 1)[1]) for t in texts if t.startswith("# Current edit plan")), None)
     if any(t.startswith("# Three alternative openings") for t in texts):
         return HOOKS
+    return {"reply": "בניתי עריכה של כ-9 שניות: פתיחה בהוק מדובר, B-roll באמצע ושיא בסוף.", "changed": True, "plan": PLAN}
+
+
+def listed(texts: list) -> dict:
+    """The edit as reelcut lists it for Claude: {"reel": {...}, "s": [segments], "t": [texts], "l": [layers], "a": [sounds]}."""
+    block = next(t for t in texts if t.startswith("# The edit as it is now"))
+    out = {"reel": {}, "s": [], "t": [], "l": [], "a": []}
+    for line in block.split("\n\n", 1)[1].splitlines():
+        if line.startswith("reel: "):
+            out["reel"] = json.loads(line[6:])
+        elif line.startswith("{"):
+            row = json.loads(line)
+            out[row["id"][0]].append(row)
+    return out
+
+
+def edit(system: str, texts: list, tools: str, first: bool) -> tuple:
+    """A change to the edit: (message for the creator, tool calls [(name, input)], the tool failures that are expected).
+    `first`: the request that opens the conversation (the next one carries the tools' answers)."""
+    global reviews
+    now = listed(texts)
+    segs = now["s"]
+    last_c1 = [s for s in segs if s["clip_id"] == "c1"][-1:]
     if any(t.startswith("# Review of the rendered preview") for t in texts):
-        reviews += 1
-        if reviews > 1:
-            return {"reply": "צפיתי בתצוגה: המסגור והטקסטים עובדים, אין מה לתקן.", "changed": False, "plan": current}
-        fixed = copy.deepcopy(current)
-        fixed["segments"][1]["reframe"] = "right"
-        fixed["overlays"][0]["text"] = "ככה עורכים רילז"
-        return {"reply": "בדקתי את התצוגה: קיצרתי את טקסט הפתיחה שגלש, והזזתי את המסגור של שוט 2.", "changed": True, "plan": fixed}
-    msg = next((t for t in texts if t.startswith("# The creator's new message")), None)
-    if msg is None:
-        return {"reply": "בניתי עריכה של כ-9 שניות: פתיחה בהוק מדובר, B-roll באמצע ושיא בסוף.", "changed": True, "plan": PLAN}
+        reviews += 1 if first else 0
+        if first and reviews > 1:
+            return "צפיתי בתצוגה: המסגור והטקסטים עובדים, אין מה לתקן.", [], []
+        return ("בדקתי את התצוגה: קיצרתי את טקסט הפתיחה שגלש, והזזתי את המסגור של שוט 2.",
+                [("edit_segments", {"ids": [segs[1]["id"]], "reframe": "right"}),
+                 ("edit_texts", {"ids": [now["t"][0]["id"]], "text": "ככה עורכים רילז"})], [])
+    msg = next(t for t in texts if t.startswith("# The creator's new message"))
     if "כל התמונה" in msg:
-        # the whole picture on the first wide shot, with a zoom that has no place there (the clean-up takes it off).
-        # Said only when Claude was told about it: in its instructions and in the plan's fields.
-        p = copy.deepcopy(current)
-        k = next(i for i, s in enumerate(p["segments"]) if s["clip_id"] == "c1")
-        p["segments"][k].update(reframe="fit", zoom="punch", zoom_amount=1.5)
-        told = '"fit"' in system and '"fit"' in schema
-        return {"reply": "הקטע מוצג עכשיו במלואו, עם רקע מטושטש." if told else "לא סופר לי על fit.", "changed": True, "plan": p}
+        # the whole picture on the first wide shot, with a zoom that has no place there (reelcut takes it off).
+        # Said only when Claude was told about it: in its instructions and in the tools' fields.
+        k = next(s for s in segs if s["clip_id"] == "c1")
+        told = '"fit"' in system and '"fit"' in tools
+        return ("הקטע מוצג עכשיו במלואו, עם רקע מטושטש." if told else "לא סופר לי על fit.",
+                [("edit_segments", {"ids": [k["id"]], "reframe": "fit", "zoom": "punch", "zoom_amount": 1.5})], [])
     if "מעל הדיבור" in msg:
-        # B-roll over speech: a new layer, placed by the footage it goes over (0.5s into the last piece of c1); the
-        # layers already there come back as they were. Said only when Claude was told about layers.
-        p = copy.deepcopy(current)
-        last = [s for s in p["segments"] if s["clip_id"] == "c1"][-1]
-        p.setdefault("layers", []).append({"kind": "clip", "clip_id": "c2", "start": 3.0, "end": 4.2, "at": 0,
-                                           "over_clip": "c1", "over_time": round(last["start"] + 0.5, 2)})
-        told = "`layers`" in system and "over_clip" in schema
-        return {"reply": "הוספתי שכבת בי-רול מעל הדיבור." if told else "לא סופר לי על שכבות.", "changed": True, "plan": p}
+        # B-roll over speech: a new layer, placed by the footage it goes over (0.5s into the last piece of c1).
+        # Said only when Claude was told about layers.
+        told = "`layers`" in system and "over_clip" in tools
+        return ("הוספתי שכבת בי-רול מעל הדיבור." if told else "לא סופר לי על שכבות.",
+                [("add_layer", {"kind": "clip", "clip_id": "c2", "start": 3.0, "end": 4.2,
+                                "over_clip": "c1", "over_time": round(last_c1[0]["start"] + 0.5, 2)})], [])
     if "אפקט" in msg:
         # an effect on the cut into the last piece of c1: a new sound, placed by the footage it starts over, from the
-        # first file in the list of uploaded sounds; and one from a file nobody uploaded (the clean-up drops it). The
-        # sounds already there come back as they were. Said only when Claude was told about sounds.
-        p = copy.deepcopy(current)
+        # first file in the list of uploaded sounds; and one from a file nobody uploaded (reelcut refuses it, and says
+        # so in that tool's answer). Said only when Claude was told about sounds.
         brief = next((t for t in texts if "Uploaded sounds" in t), "")
         name = brief.split("Uploaded sounds", 1)[1].split("): ", 1)[1].split(" (")[0] if brief else "none.m4a"
-        last = [s for s in p["segments"] if s["clip_id"] == "c1"][-1]
-        p.setdefault("sounds", []).extend([{"file": name, "over_clip": "c1", "over_time": last["start"], "end": 600, "volume": 0.8},
-                                           {"file": "invented.m4a", "at": 1.0, "end": 2.0}])
-        told = "`sounds`" in system and "list of uploaded sounds" in system and "over_clip" in schema
-        return {"reply": "הוספתי את האפקט על החיתוך." if told else "לא סופר לי על צלילים.", "changed": True, "plan": p}
+        told = "`sounds`" in system and "list of uploaded sounds" in system and "over_clip" in tools
+        return ("הוספתי את האפקט על החיתוך." if told else "לא סופר לי על צלילים.",
+                [("add_sound", {"file": name, "over_clip": "c1", "over_time": last_c1[0]["start"], "end": 600, "volume": 0.8}),
+                 ("add_sound", {"file": "invented.m4a", "at": 1.0, "end": 2.0})], ["invented.m4a"])
     if "רעש" in msg:
         # noise behind the voice: the switch of the voice clean-up, and nothing else. Said only when Claude was told about it.
-        p = copy.deepcopy(current)
-        p["clean_voice"] = True
-        told = "`clean_voice`" in system and "clean_voice" in schema and "even_voice" in schema
-        return {"reply": "הפעלתי את הפחתת רעש הרקע." if told else "לא סופר לי על ניקוי קול.", "changed": True, "plan": p}
+        told = "`clean_voice`" in system and "clean_voice" in tools and "even_voice" in tools
+        return "הפעלתי את הפחתת רעש הרקע." if told else "לא סופר לי על ניקוי קול.", [("edit_reel", {"clean_voice": True})], []
     if "מהחומר החדש" in msg:
         # a piece of the footage that came in last goes in at the end: the list of footage Claude gets holds
         # what was added while the reel was being edited too
-        p = copy.deepcopy(current)
         ids = re.findall(r"## Clip (c\d+)  \(", "\n".join(texts))
-        if ids:
-            p["segments"].append({"clip_id": ids[-1], "start": 0.5, "end": 2.0, "role": "broll", "reframe": "auto",
-                                  "keep_audio": False, "speed": 1, "reason": "מהחומר החדש"})
-        return {"reply": f"הוספתי בסוף קטע מ-{ids[-1]}." if ids else "לא סופר לי על חומר הגלם.", "changed": True, "plan": p}
+        if not ids:
+            return "לא סופר לי על חומר הגלם.", [], []
+        return (f"הוספתי בסוף קטע מ-{ids[-1]}.",
+                [("add_segment", {"clip_id": ids[-1], "start": 0.5, "end": 2.0, "role": "broll", "reframe": "auto",
+                                  "keep_audio": False, "speed": 1, "reason": "מהחומר החדש", "after": "end"})], [])
     if "את התמונה מ" in msg:
-        # a photo of the footage goes in at the end, with not a word about its zoom (the clean-up gives a photo that is
-        # new to the edit a slow push-in). Said only when Claude was told about photos, and which clip is one.
-        p = copy.deepcopy(current)
+        # a photo of the footage goes in at the end, with not a word about its zoom (reelcut gives a photo that comes
+        # like that a slow push-in). Said only when Claude was told about photos, and which clip is one.
         found = re.search(r"## Clip (c\d+)  \([^)]*\)\na PHOTO", "\n".join(texts))
-        if found:
-            p["segments"].append({"clip_id": found.group(1), "start": 0, "end": 2.5, "role": "beat", "reframe": "auto",
-                                  "keep_audio": False, "speed": 1, "reason": "התמונה מהחופשה"})
-        told = "PHOTO in the footage list" in system and found is not None
-        return {"reply": "הכנסתי את התמונה בסוף." if told else "לא סופר לי על תמונות.", "changed": True, "plan": p}
+        if not ("PHOTO in the footage list" in system and found):
+            return "לא סופר לי על תמונות.", [], []
+        return ("הכנסתי את התמונה בסוף.",
+                [("add_segment", {"clip_id": found.group(1), "start": 0, "end": 2.5, "role": "beat", "reframe": "auto",
+                                  "keep_audio": False, "speed": 1, "reason": "התמונה מהחופשה", "after": "end"})], [])
     if "זום על המילה" in msg:
         # a zoom on a word of the last piece of c1, drawn with zoom points: a quick move in, held for the word, and back
-        # out. A piece the creator drew zoom points on comes back with nothing said about its zoom (they stay).
+        # out. Nothing is said about any other piece, so the zoom points the creator drew on one stay.
         # Said only when Claude was told about zoom points.
-        p = copy.deepcopy(current)
-        for s in p["segments"]:
-            if s.get("zoom") == "keys":
-                del s["zoom"], s["zooms"]
-        last = [s for s in p["segments"] if s["clip_id"] == "c1"][-1]
-        a = last["start"] + 0.4
-        last.update(zoom="keys", zooms=[{"t": round(a - 0.12, 2), "v": 1.0}, {"t": round(a, 2), "v": 1.5},
-                                        {"t": round(a + 0.4, 2), "v": 1.5}, {"t": round(a + 0.6, 2), "v": 1.0}])
-        told = '"keys"' in system and "`zooms`" in system and "ZoomPoint" in schema
-        return {"reply": "הוספתי זום על המילה." if told else "לא סופר לי על נקודות זום.", "changed": True, "plan": p}
+        a = last_c1[0]["start"] + 0.4
+        told = '"keys"' in system and "`zooms`" in system and '"zooms"' in tools
+        return ("הוספתי זום על המילה." if told else "לא סופר לי על נקודות זום.",
+                [("edit_segments", {"ids": [last_c1[0]["id"]], "zoom": "keys",
+                                    "zooms": [{"t": round(a - 0.12, 2), "v": 1.0}, {"t": round(a, 2), "v": 1.5},
+                                              {"t": round(a + 0.4, 2), "v": 1.5}, {"t": round(a + 0.6, 2), "v": 1.0}]})], [])
     if "?" in msg.split("\n\n", 1)[1].split("\n")[0]:
-        # longer than Claude is asked to write: the chat has to fold it
-        return {"reply": "אפשר לחזק את הפתיחה: לקצר את השנייה הראשונה ולהוסיף קירוב. " + "עוד פרט שאפשר לשקול בהמשך העריכה. " * 8 +
-                "רוצה שאעשה את זה?", "changed": False, "plan": current}
-    p = copy.deepcopy(current)
-    p["segments"] = p["segments"][:3]
-    p["segments"][0]["start"] = round(p["segments"][0]["start"] + 0.5, 2)
-    p["title"] = "בדיקה מקוצרת"
-    return {"reply": "קיצרתי את הפתיחה בחצי שנייה והסרתי שוט מיותר.", "changed": True, "plan": p}
+        # a question: no tool, and an answer longer than Claude is asked to write (the chat has to fold it)
+        return ("אפשר לחזק את הפתיחה: לקצר את השנייה הראשונה ולהוסיף קירוב. " + "עוד פרט שאפשר לשקול בהמשך העריכה. " * 8 +
+                "רוצה שאעשה את זה?"), [], []
+    # anything else: the opening half a second shorter, every piece after the third out, a new title
+    calls = [("edit_segments", {"ids": [segs[0]["id"]], "start": round(segs[0]["start"] + 0.5, 2)})]
+    if len(segs) > 3:
+        calls.append(("remove", {"ids": [s["id"] for s in segs[3:]]}))
+    calls.append(("edit_reel", {"title": "בדיקה מקוצרת"}))
+    return "קיצרתי את הפתיחה בחצי שנייה והסרתי שוט מיותר.", calls, []
+
+
+def after_tools(reply: str, expected: list, results: list, shown: bool) -> str:
+    """The message for the creator once the tools answered. A tool that failed when it should not have, or an edit
+    that was not shown again after it changed, is said here, where a test that waits for the usual message sees it."""
+    failed = [str(r.get("content")) for r in results if r.get("is_error")]
+    wrong = [f for f in failed if not any(e in f for e in expected)] + [e for e in expected if not any(e in f for f in failed)]
+    if wrong:
+        return "כלי נכשל: " + " | ".join(wrong)
+    if not shown:
+        return "העריכה לא הוצגה לי אחרי השינוי."
+    return reply
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -151,9 +173,19 @@ class Handler(BaseHTTPRequestHandler):
         texts = [content] if isinstance(content, str) else [b["text"] for b in content if b["type"] == "text"]
         images = 0 if isinstance(content, str) else sum(1 for b in content if b["type"] == "image")
         print("REQ", "stream" if body.get("stream") else "plain", "|", system[:40].replace("\n", " "), "| images:", images,
-              "| max_tokens:", body.get("max_tokens"), "| effort:", body.get("output_config", {}).get("effort"), file=sys.stderr, flush=True)
-        schema = json.dumps({k: v for k, v in body.items() if k not in ("messages", "system")})
-        text = json.dumps(answer(system, texts, schema), ensure_ascii=False)
+              "| max_tokens:", body.get("max_tokens"), "| effort:", body.get("output_config", {}).get("effort"),
+              "| tools:", len(body.get("tools") or []), "| messages:", len(body["messages"]), file=sys.stderr, flush=True)
+        calls = []
+        if body.get("tools"):  # a change to an edit: tool calls first, then, when their answers come, the message
+            first = len(body["messages"]) == 1
+            text, calls, expected = edit(system, texts, json.dumps(body["tools"]), first)
+            if not first:
+                back = body["messages"][-1]["content"]
+                text = after_tools(text, expected, [b for b in back if b["type"] == "tool_result"],
+                                   any(b["type"] == "text" and b["text"].startswith("# The edit as it is now") for b in back))
+                calls = []
+        else:
+            text = json.dumps(answer(system, texts), ensure_ascii=False)
         msg = {"id": "msg_test", "type": "message", "role": "assistant", "model": body["model"], "stop_sequence": None,
                "usage": {"input_tokens": 1, "output_tokens": 1}}
         if not body.get("stream"):
@@ -173,14 +205,24 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         event("message_start", {"message": {**msg, "stop_reason": None, "content": []}})
-        event("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}})
         time.sleep(0.4)  # long enough for the UI to show that Claude is working
-        step = max(1, len(text) // 5)
-        for i in range(0, len(text), step):
-            event("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": text[i:i + step]}})
-            time.sleep(0.05)
-        event("content_block_stop", {"index": 0})
-        event("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}})
+        blocks = 0
+        if not calls:  # with tool calls Claude keeps its message for the end
+            event("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}})
+            step = max(1, len(text) // 5)
+            for i in range(0, len(text), step):
+                event("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": text[i:i + step]}})
+                time.sleep(0.05)
+            event("content_block_stop", {"index": 0})
+            blocks = 1
+        for k, (name, given) in enumerate(calls):
+            event("content_block_start", {"index": blocks + k, "content_block": {"type": "tool_use", "id": f"toolu_{k + 1:02d}", "name": name, "input": {}}})
+            raw = json.dumps(given, ensure_ascii=False)
+            half = len(raw) // 2  # the input arrives in pieces, as it does from the API
+            for part in (raw[:half], raw[half:]):
+                event("content_block_delta", {"index": blocks + k, "delta": {"type": "input_json_delta", "partial_json": part}})
+            event("content_block_stop", {"index": blocks + k})
+        event("message_delta", {"delta": {"stop_reason": "tool_use" if calls else "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}})
         event("message_stop", {})
 
 
