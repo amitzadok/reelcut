@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .. import audio, media, perfcsv, proxy
+from .. import audio, decisions, media, perfcsv, proxy
 from .. import profile as style_profile
 from ..captions import clean_style
 from ..plan import EditPlan, HookOption, Segment
@@ -542,18 +542,88 @@ def edit_words(name: str, body: WordsIn):
 
 @app.put("/api/projects/{name}/plan")
 def save_plan(name: str, plan: EditPlan, snapshot: bool = False):
-    """Autosave (snapshot=False) only updates plan.json; snapshot=True also stores a version."""
+    """Autosave (snapshot=False) only updates plan.json; snapshot=True also stores a version.
+
+    The editor changes the cut, not the decisions: what is out of the reel and why is kept from the
+    saved edit, and what the creator took out of the reel by hand is marked as theirs."""
     from ..director import sanitize
 
     p = get_project(name)
     if not p.analyzed:
         raise HTTPException(400, "החומר עוד לא נותח")
     _no_claude_edit_running(name)  # its result would silently replace this save
-    plan = sanitize(plan, p.index(), snap=False, images=list(p.images()), sounds=p.sound_lengths())
+    idx = p.index()
+    plan = sanitize(plan, idx, snap=False, images=list(p.images()), sounds=p.sound_lengths())
+    before = p.plan()
+    if before is not None:
+        decisions.settle(before, idx)
+        plan.dropped, plan.takes = before.dropped, before.takes
+    decisions.settle(plan, idx, before=before, who="creator")
     vid = p.store_plan(plan, "עריכה ידנית") if snapshot else None
     if not snapshot:
         p.save_current(plan)
     return {"version": vid, "duration": plan.duration(), "render_key": p.render_key(plan)}
+
+
+@app.get("/api/projects/{name}/decisions")
+def decisions_view(name: str):
+    """The decisions page: all of the footage in the order it was filmed, marked with what is in the reel,
+    what is out and why, and what nobody decided about."""
+    p = get_project(name)
+    plan = p.plan()
+    if plan is None or not p.analyzed:
+        raise HTTPException(400, "עוד אין עריכה")
+    return decisions.pieces(plan, p.index())
+
+
+class DecideIn(BaseModel):
+    op: str = Field(description="out: take the stretch out of the reel · in: bring it back · take: put another take in")
+    clip_id: Optional[str] = None
+    start: Optional[float] = None
+    end: Optional[float] = None
+    group: Optional[int] = None
+    take: Optional[int] = None   # from 1
+
+
+DECIDE_FAILED = {"A reel needs at least one segment": "אי אפשר להוציא את כל מה שבריל: צריך להשאיר לפחות קטע אחד."}
+
+
+@app.post("/api/projects/{name}/decide")
+def decide(name: str, body: DecideIn):
+    """A click on the decisions page: a stretch of the footage out of the reel or back in, or another take
+    of a line. The cut changes as it would by hand in the editor, and what sits over it follows its picture."""
+    from ..director import sanitize
+    from ..edits import Editor
+
+    p = get_project(name)
+    plan = p.plan()
+    if plan is None or not p.analyzed:
+        raise HTTPException(400, "עוד אין עריכה")
+    _no_claude_edit_running(name)
+    idx = p.index()
+    ed = Editor(plan, idx, list(p.images()), p.sound_lengths(), by="creator")
+    if body.op in ("out", "in") and (body.clip_id not in idx["clips"] or body.start is None or body.end is None):
+        raise HTTPException(400, "חסר איזה קטע")
+    if body.op == "out":
+        text, failed = ed.run("drop", {"clip_id": body.clip_id, "start": body.start, "end": body.end})
+    elif body.op == "in":
+        mid = (body.start + body.end) / 2
+        hit = [d for d in ed.plan.dropped if d.clip_id == body.clip_id and d.start - 0.01 <= mid <= d.end + 0.01]
+        if not hit:
+            raise HTTPException(404, "הקטע הזה כבר לא מחוץ לריל")
+        text, failed = ed.run("bring_back", {"ids": [ed._mark("d", hit[0])]})
+    elif body.op == "take":
+        if body.group is None or not 0 <= body.group < len(ed.plan.takes) or body.take is None:
+            raise HTTPException(404, "הטייק לא נמצא")
+        text, failed = ed.run("choose_take", {"id": ed._mark("g", ed.plan.takes[body.group]), "take": body.take})
+    else:
+        raise HTTPException(400, "פעולה לא מוכרת")
+    if failed:
+        raise HTTPException(400, next((v for k, v in DECIDE_FAILED.items() if k in text), "הפעולה לא הצליחה"))
+    new = decisions.settle(sanitize(ed.plan, idx, snap=False, images=list(p.images()), sounds=p.sound_lengths()), idx)
+    p.save_current(new)
+    return {"plan": new.model_dump(), "decisions": decisions.pieces(new, idx), "duration": new.duration(),
+            "render_key": p.render_key(new)}
 
 
 @app.post("/api/projects/{name}/restore/{vid}")

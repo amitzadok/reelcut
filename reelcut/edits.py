@@ -18,7 +18,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, ValidationError
 
-from .plan import LAYER_MIN, MAX_LAYERS, MAX_SOUNDS, EditPlan, Layer, Segment, Sound, TextOverlay
+from . import decisions
+from .plan import DROP_KINDS, LAYER_MIN, MAX_LAYERS, MAX_SOUNDS, Dropped, EditPlan, Layer, Segment, Sound, TextOverlay
 
 PHOTO_ZOOM = 1.12  # how far the slow push-in of a photo goes when nobody said
 
@@ -133,9 +134,15 @@ def anchors(plan: EditPlan) -> dict:
     }
 
 
-def _place(plan: EditPlan, tl: list, a: dict) -> Optional[Tuple[int, float]]:
+def _place(plan: EditPlan, tl: list, a: dict, joined: Optional[dict] = None) -> Optional[Tuple[int, float]]:
     """Where the anchored picture is now: (index of the shot, second of the reel). None when its shot is gone."""
     i = next((k for k, s in enumerate(plan.segments) if s is a["seg"]), -1)
+    if i < 0 and joined and id(a["seg"]) in joined:
+        # the shot was joined to the piece next to it (the stretch between them came back): that piece shows it now
+        s = joined[id(a["seg"])]
+        i = next((k for k, x in enumerate(plan.segments) if x is s), -1)
+        if i >= 0:
+            return i, tl[i][0] + min(max((a["src"] - s.start) / (s.speed or 1.0), 0.0), tl[i][1])
     if i < 0:
         return None
     s = a["seg"]
@@ -150,7 +157,7 @@ def _place(plan: EditPlan, tl: list, a: dict) -> Optional[Tuple[int, float]]:
     return i, tl[i][0] + min(max((a["src"] - s.start) / (s.speed or 1.0), 0.0), tl[i][1])
 
 
-def reattach(plan: EditPlan, an: dict, drop_orphans: bool = False) -> dict:
+def reattach(plan: EditPlan, an: dict, drop_orphans: bool = False, joined: Optional[dict] = None) -> dict:
     """Put every text, layer, sound, music level point and the cover frame back on its picture,
     after the segments changed. With `drop_orphans`, what lived on a shot that was removed goes
     with it. Returns what went: {"overlays": [...], "layers": [...], "sounds": [...]}."""
@@ -166,7 +173,7 @@ def reattach(plan: EditPlan, an: dict, drop_orphans: bool = False) -> dict:
     texts = []
     for o in plan.overlays:
         a = anchor("overlays", o)
-        p = _place(plan, tl, a) if a else None
+        p = _place(plan, tl, a, joined) if a else None
         if a and not p and drop_orphans and a["inside"]:
             gone["overlays"].append(o)
             continue
@@ -181,7 +188,7 @@ def reattach(plan: EditPlan, an: dict, drop_orphans: bool = False) -> dict:
     layers = []
     for layer in plan.layers:
         a = anchor("layers", layer)
-        p = _place(plan, tl, a) if a else None
+        p = _place(plan, tl, a, joined) if a else None
         if a and a.get("always"):
             layer.at, layer.start, layer.end = 0.0, 0.0, _r3(total)
             layers.append(layer)
@@ -200,7 +207,7 @@ def reattach(plan: EditPlan, an: dict, drop_orphans: bool = False) -> dict:
     sounds = []
     for s in plan.sounds:
         a = anchor("sounds", s)
-        p = _place(plan, tl, a) if a else None
+        p = _place(plan, tl, a, joined) if a else None
         if a and not p and drop_orphans and a["inside"]:
             gone["sounds"].append(s)
             continue
@@ -217,12 +224,12 @@ def reattach(plan: EditPlan, an: dict, drop_orphans: bool = False) -> dict:
         if a and a.get("last"):
             pt.t = total
         elif a and a.get("seg") is not None:
-            p = _place(plan, tl, a)
+            p = _place(plan, tl, a, joined)
             if p:
                 pt.t = p[1]
     plan.tidy_music()
 
-    c = _place(plan, tl, an["cover"]) if an.get("cover") else None
+    c = _place(plan, tl, an["cover"], joined) if an.get("cover") else None
     if c:
         plan.cover_time = _r2(c[1])
     plan.cover_time = min(max(plan.cover_time or 0.0, 0.0), max(0.0, total - 0.1))
@@ -240,7 +247,8 @@ class EditError(ValueError):
 
 
 KINDS = {"s": ("segment", Segment), "t": ("text", TextOverlay), "l": ("layer", Layer), "a": ("sound", Sound)}
-REEL_FIELDS = [f for f in EditPlan.model_fields if f not in ("segments", "overlays", "layers", "sounds")]
+LISTS = ("segments", "overlays", "layers", "sounds", "dropped", "takes")   # each has tools of its own
+REEL_FIELDS = [f for f in EditPlan.model_fields if f not in LISTS]
 ALWAYS_SHOWN = {"l": ("kind", "at", "start", "end"), "a": ("file", "kind", "at", "start", "end")}  # listed even at their defaults
 
 
@@ -260,17 +268,22 @@ class Editor:
     edit as Claude is shown it."""
 
     def __init__(self, plan: EditPlan, index: dict, images: Optional[List[str]] = None,
-                 sounds: Optional[Dict[str, float]] = None):
+                 sounds: Optional[Dict[str, float]] = None, by: str = "claude"):
         self.plan = plan.model_copy(deep=True)
+        self.index = index
         self.clips: dict = index["clips"]
         self.images = images
         self.sounds = sounds
+        self.by = by  # who the decisions are made by: Claude, or the creator on the decisions page
         self.done = 0  # how many operations were carried out
         self._items: Dict[str, BaseModel] = {}
         self._count = {k: 0 for k in KINDS}
+        self._marks: Dict[str, BaseModel] = {}   # the dropped stretches (d1..) and the lines said more than once (g1..)
+        self._mcount = {"d": 0, "g": 0}
         for kind in KINDS:
             for item in self._list(kind):
                 self._name(kind, item)
+        self.settle()
 
     # --- ids ----------------------------------------------------------------
     def _list(self, kind: str) -> list:
@@ -326,6 +339,36 @@ class Editor:
         _k, seg = self._get(after, "s")
         return next(i for i, s in enumerate(self.plan.segments) if s is seg) + 1
 
+    def _mark(self, kind: str, item: BaseModel) -> str:
+        """The id of a dropped stretch (d) or of a line said more than once (g); a new one gets the next free id."""
+        for k, v in self._marks.items():
+            if v is item:
+                return k
+        self._mcount[kind] += 1
+        ident = f"{kind}{self._mcount[kind]}"
+        self._marks[ident] = item
+        return ident
+
+    def _marked(self, ident, kind: str) -> BaseModel:
+        ident = str(ident).strip().lower()
+        pool = self.plan.dropped if kind == "d" else self.plan.takes
+        item = self._marks.get(ident)
+        if item is None or not any(x is item for x in pool):
+            what = "dropped stretches" if kind == "d" else "lines said more than once"
+            there = ", ".join(self._mark(kind, x) for x in pool)
+            raise EditError(f"Nothing in the edit has the id '{ident}'. The {what}: {there or 'none'}.")
+        return item
+
+    def _name_new(self) -> None:
+        """Ids for the segments a change made (a segment cut in two around a stretch that went)."""
+        for seg in self.plan.segments:
+            if not any(v is seg for v in self._items.values()):
+                self._name("s", seg)
+
+    def settle(self) -> None:
+        """Make the decisions whole again (decisions.settle): what nobody decided about is marked."""
+        decisions.settle(self.plan, self.index)
+
     # --- values -------------------------------------------------------------
     def _fields(self, kind: str, args: dict, skip: Tuple[str, ...] = ()) -> None:
         name, model = KINDS[kind]
@@ -370,14 +413,14 @@ class Editor:
         return t
 
     # --- the segments, and what follows them ---------------------------------
-    def _reshape(self, change: Callable[[], None], drop_orphans: bool = False) -> str:
+    def _reshape(self, change: Callable[[], None], drop_orphans: bool = False, joined: Optional[dict] = None) -> str:
         """Carry out a change to the segments; what sits on the timeline then follows its picture.
         Returns a sentence about what went with a removed segment ('' when nothing did)."""
         an, before = anchors(self.plan), _signature(self.plan)
         change()
         if _signature(self.plan) == before:
             return ""
-        gone = reattach(self.plan, an, drop_orphans)
+        gone = reattach(self.plan, an, drop_orphans, joined)
         names = [f"{self._id(x)} (a {word})" for group, word in (("overlays", "text"), ("layers", "layer"), ("sounds", "sound"))
                  for x in gone[group]]
         return f" No longer in the reel, with the footage under it: {', '.join(names)}." if names else ""
@@ -573,6 +616,112 @@ class Editor:
             self._take(s, new)
         return "Changed. " + "; ".join(f"{self._id(x)} on the reel {_sec(x.at)}-{_sec(x.at + x.out_duration())}" for x in picked) + "."
 
+    # --- what goes in and what stays out ---------------------------------------
+    def _stretch(self, args: dict) -> Tuple[str, float, float]:
+        cid = args.get("clip_id")
+        clip = self._clip(cid)
+        a, b = args.get("start"), args.get("end")
+        if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (a, b)):
+            raise EditError("`start` and `end` are seconds of the source clip.")
+        a, b = max(0.0, float(a)), min(float(b), clip["duration"])
+        if b - a < decisions.TINY:
+            raise EditError(f"`start` ({args.get('start')}) must be before `end` ({args.get('end')}), inside {cid} (0-{clip['duration']:.2f}).")
+        a, b = decisions.word_range(clip, a, b)
+        return cid, a, b
+
+    def _said(self, cid: str, a: float, b: float) -> str:
+        text = decisions.said(self.clips[cid], a, b)
+        return f" (said: \"{text}\")" if text else ""
+
+    def op_drop(self, args: dict) -> str:
+        cid, a, b = self._stretch(args)
+        kind = args.get("kind")
+        if kind is not None and kind not in DROP_KINDS:
+            raise EditError(f"`kind` is one of: {', '.join(DROP_KINDS)}.")
+        if kind is None and self.by == "claude":
+            raise EditError(f"Say why it goes: `kind` is one of: {', '.join(DROP_KINDS)}.")
+        test = self.plan.model_copy(deep=True)
+        decisions.cut_out(test, cid, a, b)
+        if not test.segments:
+            raise EditError("A reel needs at least one segment: this would take out all of it. Put something else in first.")
+        went = self._reshape(lambda: decisions.cut_out(self.plan, cid, a, b), drop_orphans=True)
+        decisions.carve(self.plan.dropped, cid, a, b)   # this decision about the stretch replaces any before it
+        d = Dropped(clip_id=cid, start=a, end=b, kind=kind, reason=str(args.get("reason") or "")[:200],
+                    uncertain=bool(args.get("uncertain")), by=self.by)
+        self.plan.dropped.append(d)
+        self._name_new()
+        return f"Dropped {cid} {_sec(a)}-{_sec(b)}{self._said(cid, a, b)} as {self._mark('d', d)}." + went
+
+    def op_bring_back(self, args: dict) -> str:
+        ids = args.get("ids")
+        if isinstance(ids, str):
+            ids = [ids]
+        if not isinstance(ids, list) or not ids:
+            raise EditError("`ids` must be a list of ids of dropped stretches, e.g. [\"d2\"].")
+        picked = []
+        for ident in ids:
+            d = self._marked(ident, "d")
+            if not any(x is d for x in picked):
+                picked.append(d)
+        at = self._position(args["after"]) if args.get("after") is not None else None
+        role = args.get("role")
+        if role is not None and role not in Segment.model_fields["role"].annotation.__args__:
+            raise EditError("`role` is one of: " + ", ".join(Segment.model_fields["role"].annotation.__args__) + ".")
+        segs: List[Segment] = []
+
+        def change() -> None:
+            nonlocal at
+            for d in sorted(picked, key=lambda d: (list(self.clips).index(d.clip_id), d.start)):
+                seg = decisions.put_back(self.plan, self.index, d.clip_id, d.start, d.end, at=at, role=role,
+                                         reason=str(args.get("reason") or "")[:200], joined=joined)
+                segs.append(seg)
+                if at is not None:   # the next one goes after this one
+                    at = next(k for k, s in enumerate(self.plan.segments) if s is seg) + 1
+            self.plan.dropped[:] = [x for x in self.plan.dropped if not any(x is d for d in picked)]
+
+        joined: dict = {}
+        went = self._reshape(change, joined=joined)
+        self._name_new()
+        once = [s for k, s in enumerate(segs) if not any(s is x for x in segs[:k])]   # two stretches may lengthen one segment
+        return "Back in the reel. " + "; ".join(self._segment_line(s) for s in once) + "." + went
+
+    def op_choose_take(self, args: dict) -> str:
+        g = self._marked(args.get("id"), "g")
+        n = args.get("take")
+        if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= len(g.takes):
+            raise EditError(f"`take` is the number of the take, 1-{len(g.takes)}.")
+        new, old = g.takes[n - 1], g.takes[g.chosen] if 0 <= g.chosen < len(g.takes) else None
+        clip = self.clips[new.clip_id]
+        if decisions.take_in_reel(self.plan, clip, new):
+            g.chosen, g.by = n - 1, self.by
+            g.reason = str(args.get("reason") or g.reason)[:200]
+            return f"Take {n} is already the one in the reel."
+        olds = [t for t in g.takes if t is not new and decisions.take_in_reel(self.plan, self.clips[t.clip_id], t)]
+        test = self.plan.model_copy(deep=True)
+        for t in olds:
+            decisions.cut_out(test, t.clip_id, t.start, t.end)
+        like = next((s for s in self.plan.segments if old is not None and s.clip_id == old.clip_id and s.start <= old.end and s.end >= old.start), None)
+        like = like.model_copy(deep=True) if like is not None else None
+
+        def change() -> None:
+            at = None
+            for t in olds:
+                k = decisions.cut_out(self.plan, t.clip_id, t.start, t.end)
+                at = k if at is None else at
+            decisions.put_back(self.plan, self.index, new.clip_id, new.start, new.end, at=at,
+                               role=like.role if like else None, reason=like.reason if like else "", like=like, joined=joined)
+            for t in olds:
+                decisions.carve(self.plan.dropped, t.clip_id, t.start, t.end)
+                self.plan.dropped.append(Dropped(clip_id=t.clip_id, start=t.start, end=t.end, kind="repeat", reason="", by=self.by))
+
+        joined: dict = {}
+        went = self._reshape(change, joined=joined)
+        self._name_new()
+        g.chosen, g.by = n - 1, self.by
+        g.reason = str(args.get("reason") or "")[:200]
+        seg = next(s for s in self.plan.segments if s.clip_id == new.clip_id and s.start <= new.start + 0.2 and s.end >= new.end - 0.2)
+        return f"Take {n} is in the reel now. {self._segment_line(seg)}." + went
+
     # --- the reel itself ------------------------------------------------------
     def op_edit_reel(self, args: dict) -> str:
         if not args:
@@ -595,6 +744,8 @@ class Editor:
     def op_remove(self, args: dict) -> str:
         picked = self._pick(args.get("ids"))
         segs = [x for k, x in picked if k == "s"]
+        if segs and self.by == "claude":
+            raise EditError("A segment is taken out with `drop`, which says why it goes (its clip_id, start and end are in the edit).")
         if segs and len(segs) >= len(self.plan.segments):
             raise EditError("A reel needs at least one segment. Add the new segments first, then remove these.")
         names = [self._id(x) for _k, x in picked]
@@ -638,10 +789,23 @@ class Editor:
 
         reel = {"duration": round(self.plan.duration(), 2), **self.plan.model_dump(include=set(REEL_FIELDS))}
         lines = ["reel: " + json.dumps(reel, ensure_ascii=False), "segments, in the order they play:"]
-        lines += [row("s", s, on_reel=[round(tl[i][0], 2), round(tl[i][0] + tl[i][1], 2)]) for i, s in enumerate(self.plan.segments)]
+        for i, s in enumerate(self.plan.segments):
+            words = decisions.said(self.clips[s.clip_id], s.start, s.end) if s.keep_audio and s.clip_id in self.clips else ""
+            lines.append(row("s", s, on_reel=[round(tl[i][0], 2), round(tl[i][0] + tl[i][1], 2)], **({"said": words} if words else {})))
         for kind, title in (("t", "texts"), ("l", "layers"), ("a", "sounds")):
             lines.append(f"{title}:" if self._list(kind) else f"{title}: none")
             lines += [row(kind, x) for x in self._list(kind)]
+        lines.append("dropped, not in the reel (in the order filmed):" if self.plan.dropped else "dropped: none")
+        for d in self.plan.dropped:
+            data = {"id": self._mark("d", d), **d.model_dump()}
+            words = decisions.said(self.clips[d.clip_id], d.start, d.end) if d.clip_id in self.clips else ""
+            lines.append(json.dumps({**data, **({"said": words} if words else {})}, ensure_ascii=False))
+        lines.append("lines said more than once:" if self.plan.takes else "lines said more than once: none")
+        for g in self.plan.takes:
+            takes = [{"take": k + 1, "clip_id": t.clip_id, "start": t.start, "end": t.end,
+                      "in_reel": decisions.take_in_reel(self.plan, self.clips[t.clip_id], t)} for k, t in enumerate(g.takes)]
+            lines.append(json.dumps({"id": self._mark("g", g), "line": g.line, "takes": takes, "chosen": g.chosen + 1,
+                                     "reason": g.reason, "by": g.by}, ensure_ascii=False))
         return "\n".join(lines)
 
 
@@ -680,61 +844,151 @@ def _ids(what: str, example: str) -> dict:
             "description": f"Ids of the {what} to change, as listed in the edit, e.g. [\"{example}\"]; [\"all\"] for every one of them"}
 
 
+# How to use the polish well. It is told to Claude here, with the tools, and not in its instructions: the
+# polish is the creator's, and Claude touches it only when the creator asks for it in so many words.
+ASKED = "Polish: only when the creator asks for this change in so many words; otherwise leave it exactly as it is. "
+
+FRAMING = (
+    "Framing (`reframe`) is part of the cut, and yours to fix when the subject is out of frame: the reel is vertical 9:16, "
+    "so a horizontal shot is cropped. \"auto\" follows faces; left/right/center when you can see where the subject is; "
+    "\"track\" is set by the creator in the editor to follow an item they marked: keep it on shots that have it, never add it "
+    "yourself. \"fit\" does not crop: the whole horizontal picture runs across the width, with the same picture enlarged and "
+    "blurred above and below it. Choose it only for a wide view that a crop would ruin (a landscape, a group spread across "
+    "the frame, a screen recording); a face or one subject is better cropped. A \"fit\" shot has no zoom. ")
+
+SEGMENT_POLISH = (
+    ASKED +
+    "`transition` joins a shot to the next one: hard cuts (\"cut\") should be the large majority; \"fade\"/\"dissolve\" for a "
+    "change of time or place, \"fadeblack\" for a strong pause, energetic ones (slide*, wipe*, zoomin, hblur) only when the "
+    "tone is playful; `transition_duration` 0.2-0.5s. `zoom`: \"punch\" to emphasise a key line, \"in\" for a slow push on "
+    "an emotional or reveal moment, \"out\" for an ending; `zoom_amount` 1.1-1.3 for emphasis, 1.5-3.0 to show a detail "
+    "(sharp on 4K footage, soft on smaller footage); aim `zoom_x` / `zoom_y` at the subject in the contact sheets. \"keys\" "
+    "is a zoom on a word or a moment, through the points in `zooms` (`t` = second of the source clip, `v` = how close): a "
+    "quick move in about 0.12s before the word, the same `v` at the word's start and end, and back out about 0.2s after it. "
+    "Zoom points, `levels` and zooms the creator set are theirs. `look`: one consistent look for the whole reel. "
+    "`volume`: lower (e.g. 0.3) for ambient sound under speech or music. A photo that stands still looks dead: a photo "
+    "gets a slow zoom \"in\" or \"out\" (1.08-1.2) unless the creator took it away.")
+
+TEXT_POLISH = (
+    ASKED +
+    "Keep texts short (at most ~6 words), in the language of the brief, and do not repeat what the subtitles already say. "
+    "`animation`: \"pop\" for punchy hooks, \"fade\" for calm text, \"slide\" for labels. A text normally sits where its "
+    "`position` says and looks as its `style` does: leave `x`, `y`, `color`, `box` and `font` null and `size` 1, unless the "
+    "creator asks or the usual place would cover a face (`x`, `y`: the middle of the text, 0,0 = top-left, 1,1 = "
+    "bottom-right; keep `y` between 0.12 and 0.75). Where the creator placed or styled a text by hand, keep their values.")
+
+LAYER_POLISH = (
+    ASKED +
+    "A layer is footage shown OVER the main picture while the segments underneath, and their sound, keep playing: B-roll "
+    "over speech, so the creator keeps talking while the viewer sees what they talk about. 1.5-4s each, starting on the "
+    "words they illustrate. `keep_audio` false unless the layer's own sound matters. Say where a new one appears with "
+    "`over_clip` and `over_time` (the clip and the source second of the MAIN footage on screen then). `size` 1.0 covers "
+    "the frame; a smaller `size` is a window with its middle at `x`, `y`. `kind` \"image\" shows an uploaded image (a logo), "
+    "only one named in the list of uploaded images; its `end` is how many seconds it stays (`at` 0 with `end` 600 = the "
+    "whole reel).")
+
+SOUND_POLISH = (
+    ASKED +
+    "Sound effects and voice-over from the sound files the creator uploaded or recorded; you cannot hear them. Use only a "
+    "`file` named in the list of uploaded sounds. Say where a new one starts with `over_clip` and `over_time`, as for a "
+    "layer (a whoosh on the cut into a shot: that shot's clip and its in-point). `kind` \"voice\" is narration the creator "
+    "recorded: the music goes quieter under it, as it does under speech.")
+
+REEL_POLISH = (
+    "`title`, `concept`, `notes`, `ig_caption` and `hashtags` are yours to keep true to the edit: rewrite `concept` only when "
+    "the story changed; `ig_caption` and `hashtags` (5-10) in the brief's language, natural, not spammy. " + ASKED +
+    "the rest: `captions` (subtitles), `fade_in` / `fade_out`, `cover_time`; `music_start` (the second of the song heard "
+    "when the reel starts) and `music_levels` (points along the reel: `t` = second of the reel, `v` = 0-2 of the music's "
+    "level; the music already goes quieter by itself under speech); `clean_voice` (noise, hiss or hum behind the voice) "
+    "and `even_voice` (one clip quieter or louder than the others): you cannot hear the footage.")
+
+
 def _tools() -> List[dict]:
     seg, seg_req = _properties(Segment)
     text, text_req = _properties(TextOverlay)
     layer, _ = _properties(Layer)
     sound, sound_req = _properties(Sound)
-    reel, _ = _properties(EditPlan, skip=("segments", "overlays", "layers", "sounds"))
+    reel, _ = _properties(EditPlan, skip=LISTS)
     after = {"type": "string", "description": "Where the segment goes: the id of the segment it comes after, \"start\" to make it the first, or \"end\""}
     same = "Only the fields you give change; every other field stays as it is. The same change is made to every id you list."
+    stretch = {
+        "clip_id": {"type": "string", "description": "Id of the source clip"},
+        "start": {"type": "number", "description": "Start of the stretch, seconds of the source clip"},
+        "end": {"type": "number", "description": "End of the stretch, seconds of the source clip"},
+    }
+    kinds = "; ".join(f"{k} = {v}" for k, v in DROP_KINDS.items())
     return [
+        _tool("drop",
+              "Take a stretch of the footage out of the reel, and say why: a sentence, a filler word or a false start inside a "
+              "segment, a whole segment, or a shot. The cuts move to the edges of the words in it, with a little air. What is "
+              "in the reel around it stays; what sat on the reel over it goes with it. Also for footage that is already out, "
+              "to give it a reason. Every stretch of speech you take out goes through this tool.",
+              {**stretch,
+               "kind": {"type": "string", "enum": list(DROP_KINDS), "description": "Why it goes: " + kinds},
+               "reason": {"type": "string", "description": "Why, in a few words, in the creator's language"},
+               "uncertain": {"type": "boolean", "description": "True when it could have belonged in the reel: the creator should look at it"}},
+              ["clip_id", "start", "end", "kind", "reason", "uncertain"]),
+        _tool("bring_back",
+              "Put dropped stretches back into the reel (their ids are in the list of what is dropped). Without `after`, each "
+              "goes where it was in the footage, next to what is around it; a stretch that goes on right where a segment ends "
+              "lengthens that segment. A long shot without speech comes back with about 3 seconds of its middle.",
+              {"ids": {"type": "array", "items": {"type": "string"}, "description": "Ids of dropped stretches, e.g. [\"d2\"]"},
+               "after": {**after, "description": after["description"] + ". Leave it out to put it where it was in the footage"},
+               "role": seg["role"], "reason": {"type": "string", "description": "Why it is back: a few words, in the creator's language"}},
+              ["ids"]),
+        _tool("choose_take",
+              "Put another take of a line said more than once into the reel, in place of the take that is there now. The take "
+              "that leaves is marked as a repeat.",
+              {"id": {"type": "string", "description": "Id of the line said more than once, e.g. \"g1\""},
+               "take": {"type": "integer", "description": "The number of the take, as listed (from 1)"},
+               "reason": {"type": "string", "description": "Why this take, in a few words, in the creator's language"}},
+              ["id", "take", "reason"]),
         _tool("edit_segments",
-              "Change segments that are in the edit: trim (`start`, `end`), speed, framing, zoom, look, transition, sound. " + same +
+              "Change segments that are in the edit: trim (`start`, `end`), framing, and when asked the rest. " + same +
               " A cut you set on a segment whose sound is kept is moved out of the middle of a word for you. "
-              "What sits on the reel over a segment follows its picture when the segment gets shorter or longer.",
+              "What sits on the reel over a segment follows its picture when the segment gets shorter or longer. "
+              "To take a stretch out of the reel, use `drop`. " + FRAMING + SEGMENT_POLISH,
               {"ids": _ids("segments", "s2"), **{k: v for k, v in seg.items() if k != "clip_id"}}, ["ids"]),
         _tool("add_segment",
               "Put a new segment into the reel: a stretch of a source clip. Everything after it moves later by itself. "
-              "The answer gives its id.",
+              "The answer gives its id. A stretch that is in the list of what is dropped comes back with `bring_back`. " + FRAMING,
               {**seg, "after": after}, seg_req + ["after"]),
         _tool("split_segment",
               "Cut one segment in two at a second of its source clip, with nothing taken out. The first half keeps the id, the "
               "second gets a new one; level and zoom points go to the half they are in. To take a stretch out of the middle "
-              "of a segment (a filler word, a pause), split it and then trim the second half's `start`.",
+              "of a segment (a filler word, a pause), use `drop` instead.",
               {"id": {"type": "string", "description": "Id of the segment"},
                "at": {"type": "number", "description": "Second of the source clip where the cut goes, inside the segment"}}, ["id", "at"]),
         _tool("move_segment", "Move one segment to another place in the order. What sits on the reel over it moves with it.",
               {"id": {"type": "string", "description": "Id of the segment"}, "after": after}, ["id", "after"]),
         _tool("add_text",
-              "Put a new on-screen text on the reel. `start` and `end` are seconds of the reel as it is now. The answer gives its id.",
+              "Put a new on-screen text on the reel. `start` and `end` are seconds of the reel as it is now. The answer gives its id. " + TEXT_POLISH,
               text, text_req),
         _tool("edit_texts",
               "Change on-screen texts that are in the edit: wording, time on the reel, place, look. " + same +
-              " Setting `position` puts a text that was placed by hand back in that fixed place.",
+              " Setting `position` puts a text that was placed by hand back in that fixed place. " + TEXT_POLISH,
               {"ids": _ids("texts", "t1"), **text}, ["ids"]),
         _tool("add_layer",
               "Put footage or an uploaded image over the main picture (B-roll over speech, a window, a logo). Say when it "
-              "appears with `over_clip` and `over_time`, or with `at`. The answer gives its id.",
+              "appears with `over_clip` and `over_time`, or with `at`. The answer gives its id. " + LAYER_POLISH,
               layer, []),
-        _tool("edit_layers", "Change layers that are in the edit. " + same + " To move one, give `over_clip` with `over_time`, or `at`.",
+        _tool("edit_layers", "Change layers that are in the edit. " + same + " To move one, give `over_clip` with `over_time`, or `at`. " + LAYER_POLISH,
               {"ids": _ids("layers", "l1"), **{k: v for k, v in layer.items() if k != "kind"}}, ["ids"]),
         _tool("add_sound",
               "Put an uploaded sound on the reel: an effect or a voice-over. Say when it starts with `over_clip` and "
-              "`over_time`, or with `at`. The answer gives its id.",
+              "`over_time`, or with `at`. The answer gives its id. " + SOUND_POLISH,
               sound, sound_req),
-        _tool("edit_sounds", "Change sounds that are in the edit. " + same + " To move one, give `over_clip` with `over_time`, or `at`.",
+        _tool("edit_sounds", "Change sounds that are in the edit. " + same + " To move one, give `over_clip` with `over_time`, or `at`. " + SOUND_POLISH,
               {"ids": _ids("sounds", "a1"), **sound}, ["ids"]),
         _tool("edit_reel",
-              "Change what belongs to the reel as a whole: subtitles on or off, the post's caption and hashtags, the cover frame, "
-              "fades at the start and the end, the music's start and level points, the voice clean-up, title, concept, notes. "
-              "Only the fields you give change.",
+              "Change what belongs to the reel as a whole: title, concept, notes, the post's caption and hashtags, and when asked "
+              "subtitles on or off, the cover frame, fades at the start and the end, the music's start and level points, the "
+              "voice clean-up. Only the fields you give change. " + REEL_POLISH,
               reel, []),
         _tool("remove",
-              "Take segments, texts, layers or sounds out of the edit. What sat on the reel over a removed segment (a text, "
-              "a layer, an effect) goes with it, and everything after it moves earlier by itself.",
+              "Take texts, layers or sounds out of the edit. (Segments go with `drop`, which says why.)",
               {"ids": {"type": "array", "items": {"type": "string"},
-                       "description": "Ids of what to remove, of any kind, e.g. [\"s3\", \"t1\"]"}}, ["ids"]),
+                       "description": "Ids of what to remove, e.g. [\"t1\", \"l2\"]"}}, ["ids"]),
     ]
 
 

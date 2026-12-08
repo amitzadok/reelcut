@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from reelcut import director
-from reelcut.director import MAX_ROUNDS, SYSTEM, SYSTEM_EDIT, review_plan, revise_plan, sanitize
-from reelcut.edits import PHOTO_ZOOM, TOOLS, Editor
+from reelcut import decisions, director
+from reelcut.director import _ACCOUNT, _SELECT, MAX_ROUNDS, SYSTEM, SYSTEM_EDIT, review_plan, revise_plan, sanitize
+from reelcut.edits import LISTS, PHOTO_ZOOM, TOOLS, Editor
 from reelcut.plan import MAX_LAYERS, EditPlan, Layer, Segment, Sound, TextOverlay
 
 from conftest import make_plan, seg
@@ -61,6 +61,7 @@ def test_only_what_claude_names_changes(index):
         [{"text": "כותרת", "start": 0, "end": 1.2, "position": "top", "style": "hook", "x": 0.3, "y": 0.62, "size": 1.4, "color": "#FFE500"}],
         layers=[layer(at=3.4, end=2.0)], sounds=[{"file": "whoosh.m4a", "at": 1.35}],
         music_start=12.5, music_levels=[{"t": 2.0, "v": 0.3}], clean_voice=True), index, snap=False, sounds=SOUNDS)
+    decisions.settle(mine, index)                                 # what is out of the reel is listed, as it is in a saved edit
     ed = Editor(mine, index, sounds=SOUNDS)
     ok(ed, "edit_segments", ids=["s2"], look="warm")
     want = mine.model_dump()
@@ -286,19 +287,25 @@ def test_what_sat_on_a_removed_segment_goes_with_it(index):
                               sounds=[{"file": "whoosh.m4a", "at": 1.7}, {"file": "voice.m4a", "kind": "voice", "at": 0.2, "end": 4.0}]),
                     index, snap=False, sounds=SOUNDS)
     ed = Editor(mine, index, sounds=SOUNDS)
-    said = ok(ed, "remove", ids=["s2"])
-    assert said.startswith("Removed s2.") and all(x in said for x in ("t2 (a text)", "l1 (a layer)", "a1 (a sound)"))
+    said = ok(ed, "drop", clip_id="c2", start=1.0, end=3.0, kind="off_topic", reason="לא קשור", uncertain=False)
+    assert said.startswith("Dropped c2 1.00-3.00 as d") and all(x in said for x in ("t2 (a text)", "l1 (a layer)", "a1 (a sound)"))
     new = ed.plan
     assert ids(ed) == ["s1", "s3"] and new.duration() == pytest.approx(1.65 + 1.7)
     assert [o.text for o in new.overlays] == ["פתיחה", "עקבו"] and new.overlays[1].start == pytest.approx(1.65 + 0.75)
     assert [(x.clip_id, x.at) for x in new.layers] == [("c2", pytest.approx(1.65 + 0.3))]
     assert [(s.file, s.at) for s in new.sounds] == [("voice.m4a", 0.2)]       # the voice-over that began before it runs on
-    # ids of every kind in one call; an id that left the edit is not one any more
-    ok(ed, "remove", ids=["t1", "l2", "s1"])
+    # texts, layers and sounds go with `remove`; a segment only with `drop`, which says why
+    ok(ed, "remove", ids=["t1", "l2"])
+    assert "`drop`" in bad(ed, "remove", ids=["s1"])
+    ok(ed, "drop", clip_id="c1", start=0.4, end=2.05, kind="weak", reason="", uncertain=False)
     assert ids(ed) == ["s3"] and [o.text for o in new.overlays] == ["עקבו"] and new.layers == []
-    assert "s2" in bad(ed, "remove", ids=["s2"])
-    assert "at least one segment" in bad(ed, "remove", ids=["s3"])
+    assert "s2" in bad(ed, "remove", ids=["s2"])                               # an id that left the edit is not one any more
+    assert "at least one segment" in bad(ed, "drop", clip_id="c1", start=4.7, end=6.4, kind="weak", reason="", uncertain=False)
     assert "t9" in bad(ed, "remove", ids=["t3", "t9"])                         # one wrong id: nothing is removed
+    # the creator, on the decisions page, may take a segment out without a word of why
+    creator = Editor(mine, index, sounds=SOUNDS, by="creator")
+    ok(creator, "drop", clip_id="c2", start=1.0, end=3.0)
+    assert creator.plan.dropped[-1].by == "creator" or any(d.by == "creator" for d in creator.plan.dropped)
 
 
 # ----------------------------------------------------------------------------- layers and sounds
@@ -348,7 +355,7 @@ def test_an_operation_that_cannot_be_done_changes_nothing_and_says_why(plan, ind
     assert "captions" in bad(ed, "edit_reel", captions="perhaps")
     assert "no tool" in bad(ed, "write_plan", plan={})
     assert ed.run("edit_reel", ["captions"]) == ("The tool's input must be a JSON object.", True)
-    assert ed.done == 0 and ed.plan.model_dump() == plan.model_dump()
+    assert ed.done == 0 and ed.plan.model_dump() == decisions.settle(plan.model_copy(deep=True), index).model_dump()
     ok(ed, "edit_reel", captions=False, cover_time=99, hashtags=["ים"], title="בוקר")
     assert (ed.plan.captions, ed.plan.hashtags, ed.plan.title) == (False, ["ים"], "בוקר")
     assert ed.plan.cover_time == pytest.approx(ed.plan.duration() - 0.1)
@@ -364,24 +371,37 @@ def test_the_edit_as_claude_is_shown_it(index):
     reel = json.loads(lines[0][6:])
     assert reel["duration"] == 4.95 and reel["music_start"] == 12.5 and "segments" not in reel and "overlays" not in reel
     rows = [json.loads(x) for x in lines if x.startswith("{")]
-    assert [r["id"] for r in rows] == ["s1", "s2", "s3", "t1", "t2", "l1", "a1"]
+    assert [r["id"] for r in rows] == ["s1", "s2", "s3", "t1", "t2", "l1", "a1", "d1", "d2", "d3"]
     assert [r["on_reel"] for r in rows[:3]] == [[0.0, 1.65], [1.65, 3.65], [3.25, 4.95]]   # the fade lays the third over the second
     assert rows[0]["clip_id"] == "c1" and (rows[0]["start"], rows[0]["end"]) == (0.4, 2.05)
     assert "look" not in rows[0] and "zoom" not in rows[0]              # a field at its default is not listed
+    assert rows[0]["said"] == "שלום לכולם, היום" and "said" not in rows[1]   # what is heard in a segment; the sea is silent
+    # what is out of the reel: what nobody decided about (to be looked at), and the pauses
+    assert [(r["start"], r["end"], r["kind"], r["uncertain"], r["by"]) for r in rows[7:]] == [
+        (2.05, 3.68, None, True, "auto"), (3.68, 4.7, "silence", False, "auto"), (6.4, 10.0, "silence", False, "auto")]
+    assert rows[7]["said"] == "אה אני מראה לכם"
     assert rows[1]["transition"] == "fade" and rows[3]["text"] == "פתיחה"
     assert (rows[5]["at"], rows[5]["kind"]) == (3.55, "clip") and (rows[6]["file"], rows[6]["at"]) == ("whoosh.m4a", 1.65)
-    assert [x for x in lines if x.endswith(":")] == ["segments, in the order they play:", "texts:", "layers:", "sounds:"]
-    assert Editor(make_plan(overlays=[]), index).listing().splitlines()[-3:] == ["texts: none", "layers: none", "sounds: none"]
+    assert [x for x in lines if x.endswith(":")] == ["segments, in the order they play:", "texts:", "layers:", "sounds:",
+                                                     "dropped, not in the reel (in the order filmed):"]
+    assert lines[-1] == "lines said more than once: none"
+    bare = Editor(make_plan(overlays=[]), index).listing().splitlines()
+    assert {"texts: none", "layers: none", "sounds: none"} <= set(bare)
     # an id stays with its item while the edit changes around it, and a new item never gets an old id
-    ok(ed, "remove", ids=["s1", "t1"])
+    said = ok(ed, "drop", clip_id="c1", start=0.4, end=2.05, kind="weak", reason="חלש", uncertain=False)
+    assert "t1 (a text)" in said                                       # the opening's text went with it
     ok(ed, "add_text", text="חדש", start=0.5, end=1.0, position="top", style="label")
-    assert [json.loads(x)["id"] for x in ed.listing().splitlines() if x.startswith("{")] == ["s2", "s3", "t2", "t3", "l1", "a1"]
+    ed.settle()
+    listed = [json.loads(x) for x in ed.listing().splitlines() if x.startswith("{")]
+    assert [r["id"] for r in listed if r["id"][0] != "d"] == ["s2", "s3", "t2", "t3", "l1", "a1"]
+    mine_now = next(r for r in listed if r.get("reason") == "חלש")
+    assert (mine_now["start"], mine_now["end"], mine_now["kind"], mine_now["by"]) == (0.4, 2.05, "weak", "claude")
 
 
 def test_the_tools_claude_is_given():
     names = [t["name"] for t in TOOLS]
-    assert names == ["edit_segments", "add_segment", "split_segment", "move_segment", "add_text", "edit_texts",
-                     "add_layer", "edit_layers", "add_sound", "edit_sounds", "edit_reel", "remove"]
+    assert names == ["drop", "bring_back", "choose_take", "edit_segments", "add_segment", "split_segment", "move_segment",
+                     "add_text", "edit_texts", "add_layer", "edit_layers", "add_sound", "edit_sounds", "edit_reel", "remove"]
     assert all(hasattr(Editor, "op_" + n) for n in names)
     raw = json.dumps(TOOLS, ensure_ascii=False)
     assert "$ref" not in raw and "$defs" not in raw                               # each schema stands on its own
@@ -396,22 +416,33 @@ def test_the_tools_claude_is_given():
     assert set(by["add_segment"]["properties"]) == set(Segment.model_fields) | {"after"}
     assert set(by["edit_texts"]["properties"]) == set(TextOverlay.model_fields) | {"ids"}
     assert set(by["add_layer"]["properties"]) == set(Layer.model_fields) and set(by["add_sound"]["properties"]) == set(Sound.model_fields)
-    assert set(by["edit_reel"]["properties"]) == set(EditPlan.model_fields) - {"segments", "overlays", "layers", "sounds"}
+    assert set(by["edit_reel"]["properties"]) == set(EditPlan.model_fields) - set(LISTS)
+    assert by["drop"]["required"] == ["clip_id", "start", "end", "kind", "reason", "uncertain"]
+    assert by["drop"]["properties"]["kind"]["enum"] == ["repeat", "retake", "off_topic", "silence", "filler", "weak"]
+    assert by["bring_back"]["required"] == ["ids"] and by["choose_take"]["required"] == ["id", "take", "reason"]
     # a change names the items and nothing more; a new item needs what the plan needs of one
     assert all(by[n]["required"] == ["ids"] for n in ("edit_segments", "edit_texts", "edit_layers", "edit_sounds", "remove"))
+    # the polish is told with its tools, each time with the word that it waits for the creator to ask
+    for n in ("edit_texts", "add_layer", "add_sound", "edit_reel"):
+        assert "only when the creator asks for this change in so many words" in next(t["description"] for t in TOOLS if t["name"] == n)
     assert by["edit_reel"]["required"] == [] and {"clip_id", "start", "end", "after"} <= set(by["add_segment"]["required"])
     assert '"fit"' in raw and "over_clip" in raw and "clean_voice" in raw and "12.40" in by["edit_segments"]["properties"]["zooms"]["description"]
     assert set(by["edit_segments"]["properties"]["zooms"]["items"]["properties"]) == {"t", "v"}
 
 
 def test_what_claude_is_told_about_changing_an_edit():
-    assert "never write the plan out again" in SYSTEM_EDIT and "write an edit plan" not in SYSTEM_EDIT
-    assert "write an edit plan" in SYSTEM and "calling tools" not in SYSTEM
-    for told in ("s3, t1, l2, a1", "follow the picture under them", "seconds of its source clip", "seconds of the reel",
-                 "moved out of the middle of a word", "call no tool", "without ids"):
+    assert "never write the plan out again" in SYSTEM_EDIT and "calling tools" not in SYSTEM
+    assert "choose the moments" in SYSTEM and "account for all of the footage" in SYSTEM
+    for told in ("s3, t1, l2, a1", "(d1)", "(g1)", "`drop`", "`bring_back`", "`choose_take`", "follow the picture under them",
+                 "seconds of its source clip", "seconds of the reel", "moved out of the middle of a word", "call no tool",
+                 "without ids", "in so many words", "did not decide about"):
         assert told in SYSTEM_EDIT, told
-    craft = SYSTEM[SYSTEM.index("Editing principles:"):SYSTEM.index("Talking with the creator:")]
-    assert craft in SYSTEM_EDIT                                        # the craft of editing is the same for both
+    assert _SELECT in SYSTEM and _SELECT in SYSTEM_EDIT and _ACCOUNT in SYSTEM and _ACCOUNT in SYSTEM_EDIT   # the same choice
+    for kind in ("repeat", "retake", "off_topic", "silence", "filler", "weak", "`uncertain`"):
+        assert kind in _ACCOUNT
+    # no polish in the instructions: it is told with its tools, and used when the creator asks for it
+    for polish in ("`transition`", "`zoom_amount`", "`music_levels`", "`layers`", "`clean_voice`", "`animation`", "`look`"):
+        assert polish not in SYSTEM and polish not in SYSTEM_EDIT, polish
 
 
 # ----------------------------------------------------------------------------- the whole way, with a stand-in for the API
@@ -496,10 +527,12 @@ def test_a_change_is_carried_out_and_claude_is_shown_what_it_did(index, claude):
     rev = revise_plan(index, "רילז", mine, "תקצר את הסוף", sounds=SOUNDS, progress=stages.append)
     assert (rev.reply, rev.changed) == ("קיצרתי את הסוף.", True) and stages == ["writing", "editing", "writing"]
     # the edit: the trim and the title, and everything else as the creator had it (the cut inside a word too)
-    want = mine.model_dump()
+    want = mine.model_dump(exclude=set(LISTS[4:]))
     want["segments"][2]["end"], want["title"] = 5.75, "בוקר קצר"
     want["overlays"][1].update(start=3.5, end=pytest.approx(4.4))   # the closing text stays on its shot, which now ends at 4.4
-    assert rev.plan.model_dump() == want
+    assert rev.plan.model_dump(exclude=set(LISTS[4:])) == want
+    # the word the trim took out was not dropped with a reason: it waits for the creator, as nobody decided about it
+    assert any((d.start, d.uncertain, d.by) == (5.75, True, "auto") for d in rev.plan.dropped)
     assert rev.plan.duration() == pytest.approx(mine.duration() - (6.4 - 5.75)) and mine.segments[2].end == 6.4
     # the conversation: Claude's own blocks go back as they came, then one answer per call, in order, then the edit as it is
     assert len(fake.requests) == 3
@@ -554,9 +587,9 @@ def test_a_review_fixes_with_the_same_tools(plan, index, claude, tmp_path):
                   [said("הזזתי את המסגור וקיצרתי את הטקסט.")])
     rev = review_plan(index, "רילז", plan, [str(sheet)])
     assert rev.changed and rev.plan.segments[1].reframe == "right" and rev.plan.overlays[0].text == "קצר"
-    want = plan.model_dump()
+    want = plan.model_dump(exclude=set(LISTS[4:]))
     want["segments"][1]["reframe"], want["overlays"][0]["text"] = "right", "קצר"
-    assert rev.plan.model_dump() == want
+    assert rev.plan.model_dump(exclude=set(LISTS[4:])) == want
     first = fake.requests[0]["messages"][0]["content"]
     assert sum(1 for b in first if b["type"] == "image") == 1 and first[-1]["text"].startswith("# Review of the rendered preview")
     assert "s3" in first[-1]["text"] and "call no tool" in first[-1]["text"]

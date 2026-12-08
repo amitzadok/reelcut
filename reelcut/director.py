@@ -1,20 +1,24 @@
-"""Claude as the director: footage index + brief -> EditPlan, and changes to an edit that exists.
+"""Claude as the director: footage index + brief -> the choice of moments, and changes to it.
 
-The first edit comes back as a whole plan (`make_plan`). After that Claude does not write the
-plan out again: it changes the edit by calling tools that name the change (`revise_plan`,
-`review_plan`), and edits.py carries each one out. What Claude does not name stays as it is."""
+The first edit is a selection: Claude says which moments of the footage go in, in what order, and
+what stays out and why (`make_plan`); the code builds the edit plan from it, with the defaults of
+all the polish. After that Claude does not write the plan out again: it changes the edit by calling
+tools that name the change (`revise_plan`, `review_plan`), and edits.py carries each one out. What
+Claude does not name stays as it is. decisions.settle makes sure, in code, that every moment of the
+footage was decided about."""
 from __future__ import annotations
 
 import base64
-import json
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 import anthropic
 
+from . import decisions
 from .analyze import index_as_text
 from .edits import PHOTO_ZOOM, TOOLS, Editor, fit_layer, moment, on_screen, snap_cuts, tidy_segment
-from .plan import LAYER_MIN, MAX_LAYERS, MAX_SOUNDS, EditPlan, HookOption, HookOptions, Revision, TextOverlay
+from .plan import (DROP_KINDS, LAYER_MIN, MAX_LAYERS, MAX_SOUNDS, Dropped, EditPlan, HookIdeas, HookOption, HookOptions,
+                   Revision, Segment, Selection, TakeGroup, TextOverlay)
 
 MODEL = "claude-opus-5-5"
 MAX_IMAGES = 90  # API allows up to 100 images per request
@@ -24,129 +28,87 @@ _INTRO = """You are a senior short-form video editor who cuts Instagram Reels.
 You receive (1) an index of the creator's raw footage: transcripts with timestamps, scene changes,
 silences, quality warnings, and contact sheets of frames labelled "<clip id> <seconds>s";
 and (2) the creator's brief: the idea behind the video.
+
+What you decide is the heart of the edit: which moments of the footage go into the reel, in what order,
+and how it opens. The creator finishes the reel themselves (texts, music, effects), in reelcut or in
+another editor, so your work is the choice of moments, not the polish. Every decision is explained to the
+creator, including what you left out.
 """
 
-_CRAFT = """Editing principles:
-- Format is vertical 9:16. Horizontal shots will be cropped; pick `reframe` so the subject stays in frame
-  ("auto" follows faces; use left/right/center when you can see where the subject is; "track" is set by the
-  creator in the editor to follow an item they marked: keep it on shots that have it, never add it yourself).
-  "fit" does not crop: the whole horizontal picture runs across the width, with the same picture enlarged and
-  blurred above and below it. Choose it only for a wide view that a crop would ruin: a landscape or skyline, a
-  group spread across the frame, a whole stage or table, a screen recording or text across the picture. The
-  picture then fills only about a third of the height, so a face, a person talking or one subject is better
-  cropped. A "fit" shot has no zoom. Keep "fit" on shots where the creator set it.
-- The first 1-2 seconds decide everything: open on the strongest, most intriguing moment (the hook),
-  not on a slow setup. A short hook overlay text often helps.
-- Serve the brief. Every segment must earn its place; drop anything off-theme.
-- When speech is kept, cut only on word boundaries (use the transcript timestamps), keep a little air
-  (~0.1s) around words, choose the best take when the creator repeats themselves, and cut out filler,
-  false starts and dead air.
-- B-roll / visual shots: usually 0.8-3s each; vary rhythm; avoid frames flagged blurry or dark.
+_SELECT = """Choosing the moments:
+- The first 1-2 seconds decide everything: open on the strongest, most intriguing moment (the hook), not on
+  a slow setup. The hook may be a line from the middle of the footage.
+- Serve the brief. Judge every moment by what is said (the transcript) and by what is seen (the contact
+  sheets) against the idea of the reel: every piece must earn its place.
+- When speech is kept, cut only on word boundaries (use the transcript timestamps), with a little air
+  (~0.1s) around the words. Cut out filler words, false starts and dead air, also inside a sentence: a
+  sentence with an "um" in the middle is two pieces.
+- When the creator says the same line more than once, keep the best take: the clearest and most natural,
+  usually the last complete one.
+- B-roll / visual shots: usually 0.8-3s each; vary the rhythm; avoid frames flagged blurry or dark.
 - Photos: a clip marked PHOTO in the footage list is a still picture without sound; any stretch of it shows
-  the same picture. Use it like B-roll, 1.5-4s of it, as a shot of its own or as a layer over speech. A photo
-  that stands still looks dead, so give it a slow move: zoom "in" or "out" with `zoom_amount` 1.08-1.2 and
-  `zoom_x` / `zoom_y` on its subject; when photos follow each other, alternate "in" and "out". Leave a photo
-  without a zoom only where the creator took its zoom away.
-- Source times must lie inside the clip's duration. Segments play in the order they are listed.
-- Overlay times are on the OUTPUT timeline. Keep overlays short (max ~6 words) and in the language of
-  the brief. Do not duplicate what the subtitles already say.
-- Set `captions` true when speech carries the story.
-- Write `ig_caption` and `hashtags` in the brief's language, natural, not spammy (5-10 hashtags).
-- `notes` stays empty unless the creator has to act on something: a shot that is missing to tell the story,
-  footage too weak to use. Then one short sentence.
-
-The means of an edit (use with taste; restraint looks professional):
-- `transition` joins a shot to the next one. Hard cuts ("cut") should be the large majority. Use a
-  soft transition ("fade"/"dissolve") for a change of time or place, "fadeblack" for a strong pause,
-  energetic ones (slide*, wipe*, zoomin, hblur) only when the brief's tone is playful/energetic.
-  Keep `transition_duration` 0.2-0.5s unless a slow mood calls for more.
-- `zoom`: "punch" to emphasise a key line, "in" for a slow push on an emotional or reveal moment,
-  "out" for an ending. Most shots: "none". `zoom_amount` says how close it gets, from 1.05 up to 3.0 (three times
-  closer): 1.1-1.3 for emphasis, 1.5-3.0 to show a detail. The picture is cut from the original footage, so a
-  strong zoom stays sharp on 4K footage and turns soft on smaller footage; subtitles and texts are never zoomed.
-  `zoom_x` / `zoom_y` are the point the zoom closes in on, inside the vertical frame (0,0 = top-left, 1,1 =
-  bottom-right): aim them at the subject you see in the contact sheets, since a strong zoom on the middle can cut a
-  face off. When the creator placed that point or the amount by hand, keep theirs unless they ask for a change.
-  On a shot with reframe "track", the zoom follows the marked item by itself and the point is ignored.
-  "keys" is a zoom that changes during the shot, through the points in `zooms` (`t` = second of the source clip,
-  `v` = how close, 1 = not zoomed): use it when the creator asks for a zoom on a word or on a moment, with a
-  quick move in just before the word (about 0.12s), the same `v` at the word's start and end, and a move back out
-  after it (about 0.2s); take the word's times from the transcript. Zoom points the creator placed in the editor
-  are theirs: leave them alone unless the creator asks to change the zoom of that shot; zoom "none" takes them away.
-- `look`: one consistent look for the whole reel (or "none"); do not mix looks without a reason.
-- `volume`: lower (e.g. 0.3) for ambient sound under speech or music; 1.0 otherwise.
-- `levels`: points the creator draws on a shot's sound in the editor (a fade, a dip). Leave them alone, and leave
-  the list empty on shots you add. Change them only when the creator asks for a change in that shot's sound.
-- `layers`: footage shown OVER the main picture while the segments underneath, and their sound, keep playing.
-  This is how B-roll goes over speech: the creator keeps talking and the viewer sees what they are talking about.
-  When the footage has shots that show what is being said, cover parts of a long talking shot with them: 1.5-4s
-  each, starting on the words they illustrate, from footage that is not used as a segment at that moment. Leave
-  the speaker on screen for the hook's first second, for the emotional moments and for most of a talking reel;
-  a reel with no fitting footage has no layers. A layer takes its picture from `clip_id` `start`-`end`; its own
-  sound stays off (`keep_audio` false) unless that sound matters. Say where a new layer appears with `over_clip`
-  and `over_time`: the clip id and the second (source time, from the transcript) of the MAIN footage that is on
-  screen at that moment; `at` is then worked out for you. `size` 1.0 covers the frame. A smaller `size` makes a
-  window inside the picture, with its middle at `x`, `y` (e.g. the speaker in a corner over a screen recording);
-  use that only when the brief or the creator asks for it. Layers already in the edit were placed by the creator
-  or agreed with them: leave them alone unless asked to change them; they follow the footage under them by
-  themselves when segments are trimmed or reordered. `kind` "image" shows an uploaded image (a logo),
-  only when the creator asks for it and only an image named in the list of uploaded images; its `end` is how many
-  seconds it stays (`at` 0 with `end` 600 keeps it over the whole reel).
-- Overlay `animation`: "pop" for punchy hooks, "fade" for calm text, "slide" for labels.
-- An overlay normally sits where its `position` says and looks as its `style` does; leave `x`, `y`, `color`,
-  `box` and `font` null and `size` 1. Set them only when the creator asks, or when the contact sheets show that
-  the usual place would cover a face or the thing the shot is about: `x`, `y` put the middle of the text anywhere
-  in the frame (0,0 = top-left, 1,1 = bottom-right; keep `y` between 0.12 and 0.75, the part Instagram leaves
-  clear), `size` makes the letters smaller or larger (0.4-3), `color` and `box` take "#RRGGBB" (`box` "none" =
-  letters with an outline and no box). Where the creator placed or styled a text by hand, keep their values.
-- `fade_in` / `fade_out`: gentle start/end; use fade_out for calm endings.
-- `music_start` and `music_levels` belong to the music track the creator added in the editor; you cannot hear it.
-  Leave both as they are. Change them only when the creator asks: `music_start` is the second of the
-  song that plays when the reel starts, and `music_levels` are points along the reel (`t` = second of the reel,
-  `v` = 0-2 of the music's level, straight lines between them), e.g. two points that bring the music down before
-  a part and two that bring it back after. The music already goes quieter by itself while someone speaks. The
-  points follow the footage under them by themselves when segments are trimmed or reordered.
-- `sounds`: sound effects and voice-over that are heard on top of the reel, from sound files the creator uploaded
-  or recorded in the editor; you cannot hear them. Leave every sound as it is: it follows the footage under it by
-  itself when segments are trimmed or reordered. Add, move or remove a sound only when the
-  creator asks, and use only a `file` named in the list of uploaded sounds. Say where a new sound starts with
-  `over_clip` and `over_time`, as for a layer (a whoosh on the cut into a shot: that shot's clip and its in-point).
-  `kind` "voice" is narration the creator recorded: the music goes quieter under it, as it does under speech.
-- `clean_voice` and `even_voice` are switches of the voice clean-up; you cannot hear the footage, so leave both
-  as they are. Turn one on or off only when the creator asks (noise, hiss or hum behind the voice: `clean_voice`;
-  one clip quieter or louder than the others: `even_voice`).
+  the same picture. Use 1.5-4s of it, as a shot of its own.
+- Framing: the reel is vertical 9:16, so a horizontal shot is cropped. `reframe` "auto" follows faces;
+  left/center/right when you can see where the subject is; "fit" shows the whole picture across the width
+  over a blurred copy of it, only for a wide view that a crop would ruin (a landscape, a group spread across
+  the frame, a screen recording). A face or one subject is better cropped.
+- Source times must lie inside the clip's duration. Pieces play in the order they are listed.
 """
 
-_WRITE_JOB = """Your job: write an edit plan that turns this footage into the best possible Reel for that brief.
+_KINDS = "\n".join(f"  - {k}: {v}" for k, v in DROP_KINDS.items())
+
+_ACCOUNT = f"""Accounting for the footage: the creator sees all of their footage, sentence by sentence and shot by shot,
+marked with what you decided, so nothing may be cut silently.
+- Every stretch of speech is either in the reel or dropped, with its `kind` and a short `reason`:
+{_KINDS}
+- `uncertain`: true on a dropped stretch that could have belonged in the reel (on topic, a judgment call),
+  so the creator looks at it before it is gone. Never leave out a stretch like that without it.
+- Footage without speech is accounted for scene by scene (the index lists where the picture changes): a scene
+  has a piece in the reel or is dropped with a reason. A whole clip that does not fit is one dropped stretch.
+- Pauses between words need no entry: reelcut marks them itself.
+- A line the creator said more than once, all of it each time, is a group of takes: every time it is said,
+  which one is in the reel, and why that one. The takes that are not in the reel are marked as repeats
+  for you; drop one yourself only to give it another kind. A false start that is said again right after is
+  no group: it is dropped as "retake".
 """
 
 _WRITE_TALK = """Talking with the creator:
-- Everything you write for the creator (`reply`, `title`, `concept`, `notes`, each shot's `reason`, hook titles) appears
-  inside a compact editor, next to the timeline, where long text gets in the way. The creator sees the edit
-  itself, so never walk through it shot by shot. Write in the creator's language, plainly, without headings,
+- Everything you write for the creator (`reply`, `title`, `concept`, `notes`, every `reason`) appears inside a
+  compact editor, where long text gets in the way. Write in the creator's language, plainly, without headings,
   lists or timestamps.
-- `reply`: one or two short sentences, about 30 words at most: the gist of what you did. Say what you could
-  not do (e.g. the footage lacks a shot) only when there is something to say.
-- `title`: the reel's name, 2-5 words. `concept`: one sentence. `reason`: a few words per shot.
+- `reply`: one or two short sentences, about 30 words at most: the gist of the story you built. Mention weak or
+  missing footage only if the creator has to do something about it.
+- `title`: the reel's name, 2-5 words. `concept`: one sentence. Every `reason`: a few words.
+- `notes` stays empty unless the creator has to act on something: a shot that is missing to tell the story,
+  footage too weak to use. Then one short sentence.
+- `ig_caption` and `hashtags` in the brief's language, natural, not spammy (5-10 hashtags).
 """
 
-_CHANGE_JOB = """The reel already has an edit, and the creator may have changed it by hand in the editor. You are shown
-the edit as it is now, and you change it by calling tools. You never write the plan out again.
+_CHANGE_JOB = """The reel already has an edit, and the creator may have changed it by hand. You are shown the edit as it
+is now, with what is out of the reel and why, and you change it by calling tools.
+You never write the plan out again.
 """
 
 _CHANGE_HOW = """Changing the edit:
 - Change what the creator's message asks for (in a review: what does not work on screen) and nothing else.
   Whatever you do not touch stays exactly as it is, so there is nothing to copy and nothing to give back.
-- Every segment, text, layer and sound in the edit has an id (s3, t1, l2, a1), and the tools take those ids.
-  The tools call an overlay a text. What you add gets its id in the tool's answer.
-- A segment's `start` and `end`, and its zoom and level points, are seconds of its source clip. A text's `start`
-  and `end`, the `at` of a layer or a sound, the music's level points and `cover_time` are seconds of the reel as
-  it is when the tool runs.
-- Texts, layers, sounds, the music's level points and the cover frame follow the picture under them by themselves
-  when segments are trimmed, moved, added or removed, and what sat on a removed segment goes with it. So when a
-  change to the segments also calls for placing or retiming texts, change the segments first: after your tool
-  calls you are shown the edit as it then is, with the time of every item on the reel, and you set the texts from
-  that. A layer or a sound you add is best placed with `over_clip` and `over_time`, which name the footage under it.
+- Every segment, text, layer and sound in the edit has an id (s3, t1, l2, a1), and so does every stretch that
+  is out of the reel (d1) and every line said more than once (g1). The tools take those ids. The tools call
+  an overlay a text. What you add gets its id in the tool's answer.
+- Take a stretch out of the reel with `drop`, which says why it goes, and the creator sees that reason. Put a
+  dropped stretch back with `bring_back`, and switch to another take of a line with `choose_take`. Speech that
+  leaves the reel in any other way (a segment trimmed shorter) is shown to the creator
+  as something you did not decide about.
+- A segment's `start` and `end` are seconds of its source clip, and so are the stretches you drop. A text's
+  `start` and `end`, the `at` of a layer or a sound, the music's level points and `cover_time` are
+  seconds of the reel as it is when the tool runs.
+- Texts, layers, sounds, the music's level points and the cover frame follow the picture under them by
+  themselves when segments change, and what sat on a stretch that left the reel goes with it.
+- The polish of the reel (texts, zoom, transitions, looks, layers, sounds, music, the voice clean-up,
+  subtitles) is the creator's. Leave it exactly as it is, and use its tools only when the creator asks for that
+  change in so many words; each of those tools says how to use it well. When a change to the segments also
+  calls for retiming a text, change the segments first: after your tool calls you are shown the edit as it
+  then is, with the time of every item on the reel.
 - A cut you set on a segment whose sound is kept is moved out of the middle of a word for you. Cuts you do not
   touch stay exactly where the creator put them.
 - Call as many tools at once as the change needs. When a tool answers that it could not do something, that call
@@ -154,19 +116,21 @@ _CHANGE_HOW = """Changing the edit:
 - When the edit is as it should be, stop calling tools and write your message to the creator.
 
 Talking with the creator:
-- Everything you write for the creator (your message, `concept`, `notes`, each segment's `reason`) appears inside
-  a compact editor, next to the timeline, where long text gets in the way. The creator sees the edit itself, so
-  never walk through it shot by shot. Write in the creator's language, plainly, without headings, lists or
-  timestamps, and without ids: the creator does not see them.
+- Everything you write for the creator (your message, `concept`, `notes`, every `reason`) appears inside a
+  compact editor, where long text gets in the way. The creator sees the edit itself, so never walk through it
+  shot by shot. Write in the creator's language, plainly, without headings, lists or timestamps,
+  and without ids: the creator does not see them.
 - Your message: one or two short sentences, about 30 words at most: the gist of what you did. Say what you could
   not do (e.g. the footage lacks a shot) only when there is something to say.
-- `reason`: a few words on each segment you add. Rewrite `concept` only when the story the edit tells changed.
+- `reason`: a few words on each segment you add and each stretch you drop. Rewrite `concept` only when the story
+  the edit tells changed.
 - When the creator only asks a question or gives feedback that needs no change, call no tool and answer in up to
   three short sentences.
 """
 
-SYSTEM = "\n".join([_INTRO, _WRITE_JOB, _CRAFT, _WRITE_TALK])        # the first edit, and openings to choose from
-SYSTEM_EDIT = "\n".join([_INTRO, _CHANGE_JOB, _CRAFT, _CHANGE_HOW])   # changes to an edit that exists
+SYSTEM = "\n".join([_INTRO, "Your job: choose the moments for the best possible Reel for this brief, and account for "
+                               "all of the footage.\n", _SELECT, _ACCOUNT, _WRITE_TALK])   # the first edit, and openings
+SYSTEM_EDIT = "\n".join([_INTRO, _CHANGE_JOB, _SELECT, _ACCOUNT, _CHANGE_HOW])           # changes to an edit that exists
 
 
 def _client() -> anthropic.Anthropic:
@@ -224,7 +188,7 @@ def _check(resp) -> None:
         raise RuntimeError("The answer was cut off (max_tokens). Try a shorter target length.")
 
 
-def _call(content: List[dict], profile_text: str = "", fmt=Revision, effort: str = "high",
+def _call(content: List[dict], profile_text: str = "", fmt=Selection, effort: str = "high",
           progress: Optional[Callable[[str], None]] = None):
     """One request, streamed: a long plan plus the model's thinking can run for minutes and
     well past what a non-streaming request allows, so we stream and collect the final message."""
@@ -296,6 +260,7 @@ def _edit(content: List[dict], editor: Editor, profile_text: str = "", effort: s
             text, failed = editor.run(call.name, call.input)
             results.append({"type": "tool_result", "tool_use_id": call.id, "content": text, **({"is_error": True} if failed else {})})
         if editor.done > done:
+            editor.settle()   # what the round left undecided is marked, and shown as such
             results.append({"type": "text", "text": "# The edit as it is now\n\n" + editor.listing()})
         messages.append({"role": "assistant", "content": resp.content})
         messages.append({"role": "user", "content": results})
@@ -307,10 +272,34 @@ def _revision(reply: str, editor: Editor, plan: EditPlan, index: dict, images: O
     """What Claude's operations came to: its message, and the new plan when there is one. The
     clean-up is the one a save from the editor gets: no cut is moved here (the cuts Claude set
     were moved out of words as it set them)."""
-    new = sanitize(editor.plan, index, snap=False, images=images, sounds=sounds) if editor.done else plan
-    changed = editor.done > 0 and new.model_dump() != plan.model_dump()
+    if not editor.done:
+        return Revision(reply=reply or "לא שיניתי את העריכה.", changed=False, plan=plan)
+    new = decisions.settle(sanitize(editor.plan, index, snap=False, images=images, sounds=sounds), index)
+    changed = new.model_dump() != decisions.settle(plan.model_copy(deep=True), index).model_dump()
     return Revision(reply=reply or ("העריכה עודכנה." if changed else "לא שיניתי את העריכה."), changed=changed,
                     plan=new if changed else plan)
+
+
+def plan_from(sel: Selection, index: dict, images: Optional[List[str]] = None,
+              sounds: Optional[Dict[str, float]] = None) -> EditPlan:
+    """The edit plan of Claude's choice of moments: its pieces in order, with every polish field at its
+    default (cuts, no texts, no music points); subtitles when the reel has speech, and the cover frame
+    in the middle of the opening. Then the decisions are made whole."""
+    clips = index["clips"]
+    segs = [Segment(clip_id=k.clip_id, start=k.start, end=k.end, role=k.role, reframe=k.reframe,
+                    keep_audio=k.keep_audio and bool(clips.get(k.clip_id, {}).get("has_audio", True)),
+                    speed=1.0, reason=k.reason) for k in sel.keep]
+    dropped = [Dropped(clip_id=d.clip_id, start=d.start, end=d.end, kind=d.kind, reason=d.reason, uncertain=d.uncertain, by="claude")
+               for d in sel.dropped]
+    takes = [TakeGroup(line=t.line, takes=t.takes, chosen=t.chosen, reason=t.reason) for t in sel.takes]
+    plan = EditPlan(title=sel.title, concept=sel.concept, segments=segs, overlays=[], captions=False, music_mood=None,
+                    ig_caption=sel.ig_caption, hashtags=sel.hashtags, cover_time=0.0, notes=sel.notes,
+                    dropped=dropped, takes=takes)
+    plan = sanitize(plan, index, images=images, sounds=sounds)
+    plan.captions = any(s.keep_audio and decisions.said(clips[s.clip_id], s.start, s.end) for s in plan.segments)
+    if plan.segments:
+        plan.cover_time = round(min(plan.timeline()[0][1] / 2, max(0.0, plan.duration() - 0.1)), 2)
+    return decisions.settle(plan, index)
 
 
 def make_plan(index: dict, brief: str, target_len: Optional[float] = None, profile_text: str = "",
@@ -319,13 +308,15 @@ def make_plan(index: dict, brief: str, target_len: Optional[float] = None, profi
     content = _footage_blocks(index) + [
         {"type": "text", "text": _brief_text(brief, target_len, images, sounds)},
         {"type": "text", "text": (
-            "Write the edit plan. In `reply`, tell the creator in one or two short sentences what story you built; "
-            "mention weak or missing footage only if they need to do something about it.")},
+            "Choose the moments: what goes into the reel, in order, and what of the footage stays out and why. In `reply`, "
+            "tell the creator in one or two short sentences what story you built; mention weak or missing footage only if "
+            "they need to do something about it.")},
     ]
-    rev = _call(content, profile_text, progress=progress)
-    rev.changed = True
-    rev.plan = sanitize(rev.plan, index, images=images, sounds=sounds)
-    return rev
+    sel: Selection = _call(content, profile_text, fmt=Selection, progress=progress)
+    plan = plan_from(sel, index, images=images, sounds=sounds)
+    if not plan.segments:
+        raise RuntimeError("Claude did not choose any moment of the footage that exists.")
+    return Revision(reply=sel.reply, changed=True, plan=plan)
 
 
 def _chat_text(chat: List[dict]) -> str:
@@ -364,20 +355,19 @@ def revise_plan(index: dict, brief: str, plan: EditPlan, instruction: str, targe
 
 REVIEW_BRIEF = """# Review of the rendered preview
 
-Above are frames from the RENDERED preview of the edit: exactly what a viewer sees, after the 9:16 crop, with
-subtitles and on-screen texts burned in. Each frame is labelled with its output time and shot number; shot
-number 3 is the segment with the id s3.
+Above are frames from the RENDERED preview of the edit: exactly what a viewer sees, after the 9:16 crop. Each frame
+is labelled with its output time and shot number; shot number 3 is the segment with the id s3.
 
-Check the edit like a senior editor before it goes to the creator:
-- Framing: is the subject cut off or off-centre after the crop? Fix with `reframe` (left/center/right/auto),
-  or "fit" when what matters is wider than the vertical frame.
-  On a zoomed shot, a subject that the zoom cuts off is fixed by moving `zoom_x` / `zoom_y` onto it or by a smaller
-  `zoom_amount`.
-- Texts: unreadable, too long, covering a face or the subtitles, or shown over the wrong shot? Move, shorten or retime them.
-- Layers: one that hides what matters, shows the wrong thing for the words under it, or is too short to read? Move,
-  shorten or remove it.
-- Shots: blurry, dark, or a weak opening frame? Trim or replace them using the footage index.
-- Rhythm and story: does the first second hook, does anything drag, does the ending land?
+Check the choice of moments like a senior editor before it goes to the creator:
+- The opening: does the first second hook? If a stronger moment is in the footage, also among what was dropped,
+  open on it.
+- The story: does anything drag, repeat or stray from the idea? Does the ending land? Is a moment the story needs
+  among the dropped stretches?
+- Takes: is the take in the reel the best one of each line said more than once?
+- Shots: blurry, dark, or a weak frame? Trim, drop or replace them using the footage index.
+- Framing: is the subject cut off or off-centre after the crop? Fix with `reframe` (left/center/right/auto), or "fit"
+  when what matters is wider than the vertical frame.
+- The polish (texts, zoom, transitions, layers, music, sounds) is the creator's: leave it as it is.
 
 Fix only real problems, with the tools; do not redo an edit that works. If you changed something, say in one or two
 short sentences what you fixed. If the edit is good as it is, call no tool and say so in one short sentence."""
@@ -404,33 +394,42 @@ def review_plan(index: dict, brief: str, plan: EditPlan, sheets: List[str], targ
 HOOKS_BRIEF = """# Three alternative openings
 
 Propose exactly 3 clearly different openings for this reel, for the creator to choose from. Each replaces the
-current opening (the leading 'hook' shots) and nothing else; the rest of the edit stays as it is.
-- Each option: 1-2 shots taken from the footage (role "hook", together at most ~3 seconds), cut on word boundaries when
-  speech is kept, plus an optional short hook text (`overlay`, start 0, end within the opening).
+current opening (the leading 'hook' segments) and nothing else; the rest of the edit stays as it is.
+- Each option: 1-2 pieces of the footage (together at most ~3 seconds), cut on word boundaries when speech is kept,
+  and a short hook text shown over them (`text`, at most ~6 words; an empty string when the shot speaks for itself).
 - Make them different in kind, e.g. the strongest spoken line, the most striking visual, a teaser of the payoff,
-  a question on screen. An opening may reuse a moment that also appears later in the reel (a teaser).
+  a question on screen. An opening may reuse a moment that also appears later in the reel (a teaser), or one that
+  was dropped.
 - `title` (2-4 words) and `why` (at most 10 words) in the creator's language."""
 
 
 def hook_options(index: dict, brief: str, plan: EditPlan, target_len: Optional[float] = None,
                  profile_text: str = "", progress: Optional[Callable[[str], None]] = None) -> HookOptions:
+    """Three other openings, for the creator to choose from. Claude names the pieces; the code makes
+    them opening shots (with the polish at its defaults) and the hook text."""
     content = _footage_blocks(index) + [
         {"type": "text", "text": _brief_text(brief, target_len)},
-        {"type": "text", "text": "# Current edit plan\n\n" + json.dumps(plan.model_dump(), ensure_ascii=False, indent=1)},
+        {"type": "text", "text": EDIT_HEADING + "\n\n" + Editor(plan, index).listing()},
         {"type": "text", "text": HOOKS_BRIEF},
     ]
-    res: HookOptions = _call(content, profile_text, fmt=HookOptions, effort="medium", progress=progress)
+    res: HookIdeas = _call(content, profile_text, fmt=HookIdeas, effort="medium", progress=progress)
     good = []
-    for opt in res.options:
-        probe = sanitize(EditPlan(title="", concept="", segments=list(opt.segments), overlays=[], captions=False,
+    for idea in res.options:
+        segs = [Segment(clip_id=x.clip_id, start=x.start, end=x.end, role="hook", reframe="auto", keep_audio=x.keep_audio,
+                        speed=1.0, reason=idea.title) for x in idea.pieces]
+        probe = sanitize(EditPlan(title="", concept="", segments=segs, overlays=[], captions=False,
                                   music_mood=None, ig_caption="", hashtags=[], cover_time=0, notes=""), index)
-        if probe.segments:
-            opt.segments = probe.segments[:2]
-            for seg in opt.segments:
-                seg.role = "hook"
-            good.append(opt)
-    res.options = good[:3]
-    return res
+        if not probe.segments:
+            continue
+        head = probe.segments[:2]
+        for seg in head:
+            seg.role = "hook"
+        text = " ".join(idea.text.split())
+        length = sum(seg.out_duration() for seg in head)
+        overlay = TextOverlay(text=text, start=0.0, end=round(max(0.8, min(2.5, length)), 2), position="top",
+                              style="hook", animation="pop") if text else None
+        good.append(HookOption(title=idea.title, why=idea.why, segments=head, overlay=overlay))
+    return HookOptions(reply=res.reply, options=good[:3])
 
 
 def lead_count(plan: EditPlan) -> int:
@@ -486,7 +485,8 @@ def apply_hook(plan: EditPlan, option: HookOption, index: dict) -> EditPlan:
         heard.append(snd)
     new.sounds = heard
     new.cover_time = max(0.0, new.cover_time + shift) if new.cover_time >= old_len else new.cover_time
-    return sanitize(new, index, keep=plan)
+    # the creator chose this opening: what the old one said is out by their choice
+    return decisions.settle(sanitize(new, index, keep=plan), index, before=plan, who="creator")
 
 
 def _place_layers(plan: EditPlan, clips: dict, images: Optional[List[str]]) -> None:

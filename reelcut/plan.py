@@ -400,6 +400,48 @@ class TextOverlay(BaseModel):
         self.font = (str(self.font).replace(",", " ").strip()[:60] or None) if self.font else None
 
 
+DropKind = Literal["repeat", "retake", "off_topic", "silence", "filler", "weak"]
+DROP_KINDS = {
+    "repeat": "said again elsewhere in the footage, and the other time is the one in the reel",
+    "retake": "a mistake or a false start, said again right after",
+    "off_topic": "does not serve the idea of this reel",
+    "silence": "a pause, or nothing happening",
+    "filler": "filler words: um, uh, like, so",
+    "weak": "on topic, but weaker than what is in the reel, or not needed for the story",
+}
+
+
+class Dropped(BaseModel):
+    """A stretch of the raw footage that is not in the reel, and why. Every word that was said is
+    either in the reel or in the list of these (decisions.settle makes sure of it)."""
+    clip_id: str = Field(description="Id of the source clip")
+    start: float = Field(description="Start in the source clip, seconds")
+    end: float = Field(description="End in the source clip, seconds")
+    kind: Optional[DropKind] = Field(default=None, description=(
+        "Why it is out: " + "; ".join(f"{k} = {v}" for k, v in DROP_KINDS.items()) +
+        ". Null when nobody gave a reason: the creator took it out, or nobody decided about it"))
+    reason: str = Field(default="", description="Why, in a few words, in the creator's language")
+    uncertain: bool = Field(default=False, description=(
+        "True when it could have belonged in the reel: the creator should look at it before it is gone"))
+    by: Literal["claude", "auto", "creator"] = Field(default="claude", description=(
+        "Who decided: Claude, reelcut itself (a pause, a take that was not chosen, or a moment nobody decided about), or the creator"))
+
+
+class Take(BaseModel):
+    clip_id: str = Field(description="Id of the source clip")
+    start: float = Field(description="Start in the source clip, seconds")
+    end: float = Field(description="End in the source clip, seconds")
+
+
+class TakeGroup(BaseModel):
+    """One line that the creator said more than once, and which of the times is in the reel."""
+    line: str = Field(description="What is said, in a few words, in the creator's language")
+    takes: List[Take] = Field(description="Every time it is said, in the order they were filmed")
+    chosen: int = Field(default=0, description="Which take is in the reel: its place in `takes`, from 0")
+    reason: str = Field(default="", description="Why that take, in a few words, in the creator's language")
+    by: Literal["claude", "creator"] = Field(default="claude", description="Who chose the take")
+
+
 class EditPlan(BaseModel):
     title: str = Field(description="The reel's name, 2-5 words in the creator's language: the project is called by it on screen")
     concept: str = Field(description="The story this edit tells: one sentence, at most 15 words, in the creator's language")
@@ -431,6 +473,10 @@ class EditPlan(BaseModel):
         "Voice clean-up: take the steady background noise (hiss, hum, an air conditioner) down under the speech of every clip"))
     even_voice: bool = Field(default=False, description=(
         "Voice clean-up: bring the speech of all the clips to one level, so a clip recorded quieter is not quieter in the reel"))
+    dropped: List[Dropped] = Field(default_factory=list, description=(
+        "What of the raw footage is not in the reel, and why. Not part of the picture or the sound"))
+    takes: List[TakeGroup] = Field(default_factory=list, description=(
+        "Lines said more than once, and which time is in the reel. Not part of the picture or the sound"))
 
     # --- timing ---------------------------------------------------------
     def transition_at(self, i: int) -> float:
@@ -502,6 +548,79 @@ class Revision(BaseModel):
         "walkthrough. If they asked a question, answer it in up to three short sentences."))
     changed: bool = Field(description="True when `plan` is a new edit; false when it is the edit as it was")
     plan: EditPlan
+
+
+# ----------------------------------------------------------------------------- what Claude answers with
+# The first edit is a selection: which moments go in, in what order, and what stays out and why. Every
+# field is required and there is no polish in it, so the shape stays small; the code builds the edit
+# plan from it with the defaults of every polish field (director.plan_from).
+
+Role = Literal["hook", "beat", "payoff", "cta", "broll"]
+
+
+class Keep(BaseModel):
+    clip_id: str = Field(description="Id of the source clip, e.g. 'c1'")
+    start: float = Field(description="In-point in the source clip, seconds")
+    end: float = Field(description="Out-point in the source clip, seconds")
+    role: Role = Field(description="What this piece does in the story")
+    reframe: Literal["auto", "center", "left", "right", "fit"] = Field(description=(
+        "How a horizontal shot is cropped to 9:16: 'auto' follows faces; left/center/right where the subject is; "
+        "'fit' shows the whole picture across the width over a blurred copy of it, only for a wide view a crop would ruin"))
+    keep_audio: bool = Field(description="Keep the clip's own sound (speech etc.)")
+    reason: str = Field(description="Why this piece, here: at most 8 words, in the creator's language")
+
+
+class Drop(BaseModel):
+    clip_id: str = Field(description="Id of the source clip")
+    start: float = Field(description="Start in the source clip, seconds")
+    end: float = Field(description="End in the source clip, seconds")
+    kind: DropKind = Field(description="Why it is out: " + "; ".join(f"{k} = {v}" for k, v in DROP_KINDS.items()))
+    reason: str = Field(description="Why, in a few words, in the creator's language")
+    uncertain: bool = Field(description="True when it could have belonged in the reel: the creator should look at it")
+
+
+class TakeChoice(BaseModel):
+    line: str = Field(description="What is said, in a few words, in the creator's language")
+    takes: List[Take] = Field(description="Every time the line is said, in the order filmed")
+    chosen: int = Field(description="Which take is in the reel: its place in `takes`, from 0")
+    reason: str = Field(description="Why that take, in a few words, in the creator's language")
+
+
+class Selection(BaseModel):
+    """The first edit, as Claude writes it."""
+    reply: str = Field(description=(
+        "Your message to the creator, in their language: one or two short sentences, about 30 words at most: the gist "
+        "of the story you built. No lists, no timestamps."))
+    title: str = Field(description="The reel's name, 2-5 words in the creator's language: the project is called by it on screen")
+    concept: str = Field(description="The story this edit tells: one sentence, at most 15 words, in the creator's language")
+    keep: List[Keep] = Field(description="The pieces that go into the reel, in the order they play")
+    dropped: List[Drop] = Field(description="What of the footage stays out, and why")
+    takes: List[TakeChoice] = Field(description="Every line said more than once, and which time is in the reel")
+    notes: str = Field(description=(
+        "Empty string unless the creator has to act on something (a missing shot, footage too weak to use). "
+        "Then one sentence, at most 20 words, in the creator's language"))
+    ig_caption: str = Field(description="Post caption for Instagram, in the reel's language")
+    hashtags: List[str] = Field(description="Hashtags for the post")
+
+
+class HookPiece(BaseModel):
+    clip_id: str = Field(description="Id of the source clip")
+    start: float = Field(description="In-point in the source clip, seconds")
+    end: float = Field(description="Out-point in the source clip, seconds")
+    keep_audio: bool = Field(description="Keep the clip's own sound (speech etc.)")
+
+
+class HookIdea(BaseModel):
+    title: str = Field(description="2-4 words naming this opening, in the creator's language")
+    why: str = Field(description="Why this opening would stop the scroll: at most 10 words")
+    pieces: List[HookPiece] = Field(description="The 1-2 opening pieces that replace the current opening")
+    text: str = Field(description="A short hook text shown over the opening, or an empty string if the shot speaks for itself")
+
+
+class HookIdeas(BaseModel):
+    """Alternative openings, as Claude writes them; the code makes HookOptions of them."""
+    reply: str = Field(description="One short sentence introducing the options, in the creator's language")
+    options: List[HookIdea] = Field(description="Exactly 3 clearly different openings")
 
 
 class HookOption(BaseModel):

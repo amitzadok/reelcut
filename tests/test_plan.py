@@ -2,9 +2,12 @@
 import pytest
 
 from reelcut.director import apply_hook, lead_count, sanitize
+from reelcut.edits import TOOLS
 from reelcut.plan import HookOption
 
 from conftest import make_plan, seg
+
+TOLD = "\n".join(t["description"] for t in TOOLS)   # what Claude is told with the tools: how to use the polish well
 
 
 def test_timeline_and_duration(plan):
@@ -80,7 +83,8 @@ def test_a_wide_shot_shown_whole_has_no_zoom_and_claude_knows_it(index):
     hand = sanitize(make_plan([seg("c1", 0.4, 2.05, reframe="fit", zoom="punch")], []), index, snap=False)
     assert hand.segments[0].zoom == "none"
     # what Claude is told: when to show the whole picture, that it has no zoom, and to keep it where the creator set it
-    assert '"fit"' in SYSTEM and "blurred" in SYSTEM and 'Keep "fit"' in SYSTEM and '"fit"' in REVIEW_BRIEF
+    assert '"fit"' in SYSTEM and "blurred" in SYSTEM and '"fit"' in REVIEW_BRIEF
+    assert 'A "fit" shot has no zoom' in TOLD and "never add it yourself" in TOLD
     field = EditPlan.model_json_schema()["$defs"]["Segment"]["properties"]["reframe"]
     assert "fit" in field["enum"] and "No zoom" in field["description"]
 
@@ -132,7 +136,8 @@ def test_claude_is_told_about_zoom_points():
     from reelcut.director import SYSTEM
     from reelcut.plan import EditPlan
 
-    assert '"keys"' in SYSTEM and "`zooms`" in SYSTEM and "on a word" in SYSTEM and "are theirs: leave them alone" in SYSTEM
+    assert '"keys"' in TOLD and "`zooms`" in TOLD and "on a word" in TOLD and "the creator set are theirs" in TOLD
+    assert "`zooms`" not in SYSTEM                        # the first edit is a choice of moments: no polish in it
     defs = EditPlan.model_json_schema()["$defs"]
     field = defs["Segment"]["properties"]
     assert "keys" in field["zoom"]["enum"] and "keys" in field["zoom"]["description"]
@@ -174,7 +179,8 @@ def test_claude_is_told_about_layers():
     from reelcut.director import REVIEW_BRIEF, SYSTEM
     from reelcut.plan import EditPlan
 
-    assert "`layers`" in SYSTEM and "over_clip" in SYSTEM and "B-roll" in SYSTEM and "Layers" in REVIEW_BRIEF
+    assert "B-roll over speech" in TOLD and "`over_clip`" in TOLD and "layers" in REVIEW_BRIEF
+    assert "over_clip" not in SYSTEM
     schema = EditPlan.model_json_schema()
     assert "layers" in schema["properties"] and schema["properties"]["layers"]["description"]
     assert all(f.get("description") for f in schema["$defs"]["Layer"]["properties"].values())
@@ -197,7 +203,7 @@ def test_claude_is_told_about_placing_and_styling_texts():
     from reelcut.director import SYSTEM
     from reelcut.plan import EditPlan
 
-    assert "`x`, `y`" in SYSTEM and "`box`" in SYSTEM and "by hand" in SYSTEM
+    assert "`x`, `y`" in TOLD and "`box`" in TOLD and "by hand" in TOLD and "`box`" not in SYSTEM
     fields = EditPlan.model_json_schema()["$defs"]["TextOverlay"]["properties"]
     assert all(fields[k].get("description") for k in ("x", "y", "size", "color", "box", "font"))
 
@@ -226,7 +232,7 @@ def test_claude_is_told_about_the_music():
     from reelcut.director import SYSTEM
     from reelcut.plan import EditPlan
 
-    assert "`music_start`" in SYSTEM and "`music_levels`" in SYSTEM and "cannot hear" in SYSTEM
+    assert "`music_start`" in TOLD and "`music_levels`" in TOLD and "cannot hear" in TOLD and "`music_levels`" not in SYSTEM
     fields = EditPlan.model_json_schema()["properties"]
     assert fields["music_start"]["description"] and fields["music_levels"]["description"]
 
@@ -263,7 +269,7 @@ def test_claude_is_told_about_sounds():
     from reelcut.director import SYSTEM, _brief_text
     from reelcut.plan import Sound
 
-    assert "`sounds`" in SYSTEM and "list of uploaded sounds" in SYSTEM and "cannot hear them" in SYSTEM
+    assert "list of uploaded sounds" in TOLD and "cannot hear them" in TOLD and "list of uploaded sounds" not in SYSTEM
     assert all(f.get("description") for f in Sound.model_json_schema()["properties"].values())
     assert "Uploaded sounds" in _brief_text("רעיון", None, None, SOUNDS) and "whoosh.m4a (0.8s)" in _brief_text("רעיון", None, None, SOUNDS)
     assert "Uploaded sounds" not in _brief_text("רעיון", None)
@@ -279,7 +285,7 @@ def test_the_voice_clean_up_stays_as_the_creator_set_it(index):
     option = HookOption.model_validate({"title": "קצר", "why": "מהיר", "segments": [seg("c2", 0.0, 1.0, role="hook", keep_audio=False)], "overlay": None})
     assert apply_hook(mine, option, index).clean_voice
     assert not sanitize(make_plan(), index, snap=False).clean_voice          # a first edit has neither
-    assert "`clean_voice`" in SYSTEM and "`even_voice`" in SYSTEM and "cannot hear" in SYSTEM
+    assert "`clean_voice`" in TOLD and "`even_voice`" in TOLD and "cannot hear" in TOLD and "`clean_voice`" not in SYSTEM
     assert all(EditPlan.model_json_schema()["properties"][f].get("description") for f in ("clean_voice", "even_voice"))
 
 

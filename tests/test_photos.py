@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from reelcut import media
 from reelcut.analyze import analyze_clip, index_as_text
 from reelcut.director import PHOTO_ZOOM, SYSTEM, apply_hook, sanitize
-from reelcut.edits import Editor
+from reelcut.edits import TOOLS, Editor
 from reelcut.plan import HookOption, Segment
 from reelcut.project import Project
 from reelcut.render import FPS, Framing, render_segment
@@ -199,7 +199,7 @@ def test_claude_moves_a_photo_slowly(tmp_path):
     # and an edit saved by hand is never given a zoom it does not have
     hand = sanitize(make_plan([seg("c2", 0, 3)], []), index, snap=False)
     assert hand.segments[0].zoom == "none"
-    assert "PHOTO" in SYSTEM and "stands still" in SYSTEM and 'alternate "in" and "out"' in SYSTEM
+    assert "PHOTO" in SYSTEM and "stands still" in " ".join(t["description"] for t in TOOLS)
 
 
 def test_a_photo_in_the_reel_moves_as_the_plan_says(tmp_path):
