@@ -217,6 +217,43 @@ const tests = {
     const becomes = seg("c2", 0, 2, { zoom: "in", zoom_amount: 1.6, levels: [] });
     RC.pasteSettings(seg("c1", 0, 1, { reframe: "fit" }), becomes, { srcWide: true, wide: true });
     assert.deepEqual([becomes.reframe, becomes.zoom], ["fit", "none"]);
+    // a zoom drawn with points belongs to its own footage: neither copied from it nor pasted over it; the rest still goes
+    const word = [{ t: 0.5, v: 1 }, { t: 0.6, v: 1.25 }, { t: 0.9, v: 1.25 }, { t: 1.1, v: 1 }];
+    const drawn = seg("c1", 0, 2, { zoom: "keys", zooms: clone(word), zoom_amount: 1.25, zoom_x: 0.3, look: "warm" });
+    const other = seg("c2", 0, 2, { zoom: "punch", zoom_amount: 2, zoom_x: 0.8, zooms: [] });
+    RC.pasteSettings(drawn, other, { sound: true });
+    assert.deepEqual([other.zoom, other.zoom_amount, other.zoom_x, other.zooms, other.look], ["punch", 2, 0.8, [], "warm"]);
+    RC.pasteSettings(seg("c2", 0, 2, { zoom: "in", zoom_amount: 2, zoom_x: 0.8, look: "cool" }), drawn, { sound: true });
+    assert.deepEqual([drawn.zoom, drawn.zoom_amount, drawn.zoom_x, drawn.zooms, drawn.look], ["keys", 1.25, 0.3, word, "cool"]);
+  },
+
+  "zoom points: the line between them, and what is kept of them when the piece changes"() {
+    const word = [{ t: 0.93, v: 1 }, { t: 1.05, v: 1.25 }, { t: 1.5, v: 1.25 }, { t: 1.7, v: 1 }];
+    const z = (t) => RC.zoomOnCurve(word, t);
+    assert.deepEqual([0.4, 0.93, 1.05, 1.3, 1.5, 1.7, 3].map(z), [1, 1, 1.25, 1.25, 1.25, 1, 1]);
+    near(z(0.99), Math.sqrt(1.25), "halfway in time is halfway in size");
+    near(z(1.6), Math.sqrt(1.25));
+    // trimmed into the word: a point on the new edge, and what is seen inside the piece stays the same
+    const s = seg("c1", 1.2, 1.6, { zoom: "keys", zooms: clone(word), zoom_amount: 1.25 });
+    RC.tidyZooms(s);
+    assert.deepEqual(s.zooms, [{ t: 1.2, v: 1.25 }, { t: 1.5, v: 1.25 }, { t: 1.6, v: 1.118 }]);
+    assert.deepEqual([s.zoom, s.zoom_amount], ["keys", 1.25]);
+    // out of order, on top of each other, out of range and too many
+    const messy = seg("c1", 1, 4, { zoom: "keys", zooms: [{ t: 3, v: 9 }, { t: 2, v: 0.2 }, { t: 2.005, v: 2 }, { t: 9, v: 1.5 }] });
+    RC.tidyZooms(messy);
+    assert.deepEqual(messy.zooms, [{ t: 2, v: 1 }, { t: 3, v: 3 }, { t: 4, v: 2.673 }]);
+    assert.equal(messy.zoom_amount, 3);
+    const many = seg("c1", 0, 6, { zoom: "keys", zooms: Array.from({ length: 100 }, (_, k) => ({ t: k * 0.05, v: 1.1 })) });
+    RC.tidyZooms(many);
+    assert.equal(many.zooms.length, RC.MAX_ZOOM_POINTS);
+    // points that never zoom in are no zoom, and so are points left outside a piece that was cut before them
+    const flat = seg("c1", 0, 2, { zoom: "keys", zooms: [{ t: 0.5, v: 1 }, { t: 1.5, v: 1 }] });
+    const before = seg("c1", 0.4, 0.9, { zoom: "keys", zooms: clone(word) });
+    [flat, before].forEach((x) => { RC.tidyZooms(x); assert.deepEqual([x.zoom, x.zooms], ["none", []]); });
+    // and a zoom that is not drawn with points has none
+    const punch = seg("c1", 0, 2, { zoom: "punch", zoom_amount: 1.4, zooms: clone(word) });
+    RC.tidyZooms(punch);
+    assert.deepEqual([punch.zoom, punch.zoom_amount, punch.zooms], ["punch", 1.4, []]);
   },
 
   "beats of a looped track"() {

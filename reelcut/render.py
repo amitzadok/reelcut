@@ -283,7 +283,9 @@ class Framing:
 
     def moves(self) -> bool:
         """Does the zoom window change while the shot plays?"""
-        return self.seg.zoom in ("in", "out") or len(self.xs) > 1 or bool(self.item and len(self.item) > 1)
+        seg = self.seg
+        keys = seg.zoom == "keys" and len({round(p.v, 3) for p in seg.zooms}) > 1
+        return seg.zoom in ("in", "out") or keys or len(self.xs) > 1 or bool(self.item and len(self.item) > 1)
 
     def base(self, tau: float):
         return (self._along(self.xs, tau, 1), float(self.y), float(self.w), float(self.h))
@@ -299,7 +301,7 @@ class Framing:
             focus = (self._along(self.item, tau, 1), self._along(self.item, tau, 2))
         else:
             focus = (base[0] + seg.zoom_x * base[2], base[1] + seg.zoom_y * base[3])
-        return zoom_rect(base, focus, seg.zoom_amount, seg.zoom_amount if full else seg.zoom_at(u))
+        return zoom_rect(base, focus, seg.zoom_amount, seg.zoom_amount if full else seg.zoom_at(u, seg.start + tau))
 
 
 def framing_path(seg: Segment, clip: dict, work: Path, targets: Optional[dict] = None) -> dict:
@@ -518,7 +520,14 @@ def _zoom_head(fr: Framing, dw: int, dh: int, frames: int, speed: float, w: int,
         x, y = min(max(0, int(round(x))), dw - cw), min(max(0, int(round(y))), dh - ch)
         return f"crop={cw}:{ch}:{x}:{y},scale={w}:{h}:flags={flags},setsar=1{tone},{pace}"
     n_keys = min(last, ZOOM_KEYS)
-    keys = [(n, fr.window(n / FPS * speed, n / last)) for n in (last * k / n_keys for k in range(n_keys + 1))]
+    at = [last * k / n_keys for k in range(n_keys + 1)]
+    # a zoom point is a corner of the move: the window is placed on it exactly, or a quick move in
+    # on a word would be rounded off into a slow one
+    seg = fr.seg
+    corners = [(p.t - seg.start) / speed * FPS for p in seg.zooms] if seg.zoom == "keys" else []
+    at = sorted(set(at) | {round(min(float(last), max(0.0, n)), 3) for n in corners})
+    at = [n for k, n in enumerate(at) if k == 0 or n - at[k - 1] > 1e-3]
+    keys = [(n, fr.window(n / FPS * speed, n / last)) for n in at]
     # the part of the picture the window passes over, and how large it has to be kept: large
     # enough that the tightest window still has a source pixel for every pixel of the output
     x0 = max(0, math.floor(min(r[0] for _, r in keys) / 2) * 2)

@@ -416,6 +416,14 @@ summary { cursor: pointer; margin-top: 6px; }
 .tly:hover .hdl, .tly.sel .hdl { background: rgba(255,255,255,.28); }
 /* ---- effects and voice-over: their lane, the list of the project's sounds */
 .h-snd { background: color-mix(in srgb, #c9a0ff 6%, transparent); }
+/* the zoom along the pieces: a line that rises as the picture comes closer, with the points that shape it */
+.h-zoom { background: color-mix(in srgb, #5cc8ff 6%, transparent); }
+.zclip { position: absolute; top: 4px; border-radius: 6px; cursor: pointer; touch-action: none; background: color-mix(in srgb, #5cc8ff 16%, #15161b); box-shadow: inset 0 0 0 1px color-mix(in srgb, #5cc8ff 35%, transparent); }
+.zclip.plain { background: color-mix(in srgb, #5cc8ff 7%, #15161b); box-shadow: inset 0 0 0 1px var(--line); }
+.zclip.plain .lvls polyline { stroke: color-mix(in srgb, #fff 55%, transparent); stroke-width: 1.5; }
+.zclip.sel { box-shadow: inset 0 0 0 2px #fff; }
+.zclip:hover .lvls polyline { stroke: var(--warn); }
+.chip.pick.on { background: color-mix(in srgb, var(--accent) 30%, transparent); border-color: var(--accent); color: #fff; }
 .tsn { position: absolute; border-radius: 5px; background: color-mix(in srgb, #a678e8 42%, #1c1630); font-size: 10.5px; overflow: hidden; white-space: nowrap; cursor: grab;
   display: flex; align-items: center; padding: 0 8px; direction: ltr; touch-action: none; user-select: none; }
 .tsn.voice { background: color-mix(in srgb, #f0a040 40%, #2a1c0c); }

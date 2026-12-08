@@ -135,6 +135,7 @@ const ROLES = { hook: "פתיחה", beat: "תוכן", payoff: "שיא", cta: "ק
 const REFRAME = { auto: "אוטומטי", left: "שמאל", center: "מרכז", right: "ימין", track: "מעקב אחרי פריט", fit: "כל התמונה" };
 const NO_ZOOM = "בקטע שמוצג במלואו אין זום, ולכן הזום הוסר (⌘Z מחזיר)";
 const ZOOMS = { none: "ללא", punch: "קירוב", in: "התקרבות איטית", out: "התרחקות איטית" };
+const ZOOM_NAMES = { ...ZOOMS, keys: "נקודות" };   // a zoom drawn with points along the piece: named only where a piece has one
 const LOOKS = {
   none: ["מקורי", "none"], warm: ["חם", "sepia(.22) saturate(1.15) hue-rotate(-6deg)"], cool: ["קר", "saturate(.9) hue-rotate(12deg) brightness(1.03)"],
   bw: ["שחור־לבן", "grayscale(1) contrast(1.12)"], vivid: ["צבעוני", "saturate(1.45) contrast(1.08)"],
@@ -177,7 +178,7 @@ const { outDur, transAt, timeline, totalDur } = RC;
 // a text as it is before anyone placed or styled it by hand (plan.TextOverlay)
 const TEXT0 = { animation: "fade", x: null, y: null, size: 1, color: null, box: null, font: null };
 function normalize(pl) {
-  for (const s of pl.segments) { s.transition ??= "cut"; s.transition_duration ??= 0.4; s.zoom ??= "none"; s.zoom_amount ??= 1.15; s.zoom_x ??= 0.5; s.zoom_y ??= 0.5; s.look ??= "none"; s.volume ??= 1; s.levels ??= []; }
+  for (const s of pl.segments) { s.transition ??= "cut"; s.transition_duration ??= 0.4; s.zoom ??= "none"; s.zooms ??= []; s.zoom_amount ??= 1.15; s.zoom_x ??= 0.5; s.zoom_y ??= 0.5; s.look ??= "none"; s.volume ??= 1; s.levels ??= []; }
   pl.overlays = pl.overlays.map((o) => ({ ...TEXT0, ...o }));
   pl.layers = (pl.layers || []).map((L) => ({ ...LAYER0, ...L }));
   pl.sounds = (pl.sounds || []).map((x) => ({ ...SOUND0, ...x }));
@@ -1086,10 +1087,94 @@ function lookTool() {
     h("h3", {}, "זום"),
     !zidx.length ? h("div", { class: "small muted", id: "nozoom" }, idx.length === 1 ? "הקטע מוצג במלואו (מסגור ״כל התמונה״), ולכן אין בו זום ואין מעקב אחרי פריט."
       : "הקטעים מוצגים במלואם (מסגור ״כל התמונה״), ולכן אין בהם זום.") : [
-      segc(ZOOMS, zoom, (v) => setSegs(zidx, "zoom", v)),
+      segc(zidx.some((k) => pl.segments[k].zoom === "keys") ? ZOOM_NAMES : ZOOMS, zoom,
+        (v) => (v === "keys" ? edit((p) => zidx.forEach((k) => toKeys(p.segments[k]))) : setSegs(zidx, "zoom", v))),
       h("div", { class: "small muted" }, "קירוב: התמונה קרובה יותר לאורך כל הקטע. התקרבות והתרחקות: תנועה איטית במהלכו." +
         (zidx.length < idx.length ? " בקטעים שמוצגים במלואם אין זום." : "")),
-      zoom !== "none" ? zoomControls(zidx) : null]);
+      zoom !== "none" ? zoomControls(zidx) : null,
+      zidx.length === 1 && idx.length === 1 ? zoomPoints(zidx[0]) : null]);
+}
+// ---- a zoom that changes along a piece: zoom points, and a zoom on a word
+const ZOOM_WORD = 1.25, ZOOM_IN = 0.12, ZOOM_OUT = 0.2;   // how close a word brings the picture, and how fast it moves in and back out (seconds)
+const zoomNow = (s, t) => RCLive.math.zoomAt(s, s.end > s.start ? (t - s.start) / (s.end - s.start) : 0, t);
+// the zoom of a piece as points, whatever it was: this is what a point can be added to
+function toKeys(s) {
+  if (s.zoom === "keys") return;
+  const a = s.zoom_amount ?? 1.15;
+  s.zooms = s.zoom === "punch" ? [{ t: s.start, v: a }, { t: s.end, v: a }] : s.zoom === "in" ? [{ t: s.start, v: 1 }, { t: s.end, v: a }]
+    : s.zoom === "out" ? [{ t: s.start, v: a }, { t: s.end, v: 1 }] : [{ t: s.start, v: 1 }, { t: s.end, v: 1 }];
+  s.zoom = "keys";
+}
+// a new point sits on the line; on a piece that is not zoomed at all it comes in a little closer, or nothing would be seen
+function addZoomPoint(s, t) {
+  toKeys(s);
+  t = r2(clamp(t, s.start, s.end));
+  const flat = s.zooms.every((p) => p.v < 1.005), v = flat ? ZOOM_WORD : Math.round(zoomNow(s, t) * 100) / 100;
+  const near = s.zooms.findIndex((p) => Math.abs(p.t - t) < 0.05);
+  if (near >= 0) { if (flat) s.zooms[near].v = v; return near; }
+  s.zooms.push({ t, v });
+  s.zooms.sort((a, b) => a.t - b.t);
+  return s.zooms.findIndex((p) => p.t === t);
+}
+// when the points that are left are all as close as each other, the piece goes back to a plain zoom
+function dropZoomPoint(s, k) {
+  s.zooms.splice(k, 1);
+  const left = s.zooms;
+  if (left.every((p) => Math.abs(p.v - left[0].v) < 0.005)) {
+    const v = left.length ? left[0].v : 1;
+    s.zoom = v > 1.005 ? "punch" : "none"; s.zooms = [];
+    if (v > 1.005) s.zoom_amount = Math.max(1.05, v);
+  }
+}
+function clearZooms(s) { s.zoom = "none"; s.zooms = []; }
+function zoomPointAtPlayhead(i) {
+  const tl = timeline(S.plan)[i], s = S.plan.segments[i];
+  if (S.playhead < tl.start - 0.001 || S.playhead > tl.start + tl.dur + 0.001) return toast("הסמן לא עומד על הקטע הזה");
+  const t = s.start + (S.playhead - tl.start) * (s.speed || 1);
+  if (s.zoom === "keys" && s.zooms.some((p) => Math.abs(p.t - t) < 0.05)) return toast("כבר יש נקודת זום במקום הזה");
+  edit((p) => addZoomPoint(p.segments[i], t));
+}
+const wordsOf = (s) => S.index.clips[s.clip_id].words.filter((w) => w.word && w.start >= s.start - 0.02 && w.end <= s.end + 0.05);
+// is the picture closer for the length of word `w`, with a point on each end of it?
+function wordZoomed(s, w) {
+  if (s.zoom !== "keys") return false;
+  const at = (t) => s.zooms.some((p) => Math.abs(p.t - clamp(t, s.start, s.end)) < 0.03);
+  return at(w.start) && at(w.end) && zoomNow(s, (w.start + w.end) / 2) > 1.02;
+}
+// a zoom on a word: a quick move in that lands on the word's first moment, held to its last, and a move back out.
+// A second click takes it off again.
+function zoomOnWord(i, w) {
+  edit((p) => {
+    const s = p.segments[i], sp = s.speed || 1, on = wordZoomed(s, w);
+    toKeys(s);
+    const b = clamp(w.start, s.start, s.end), c = clamp(w.end, s.start, s.end);
+    const a = Math.max(s.start, b - ZOOM_IN * sp), d = Math.min(s.end, c + ZOOM_OUT * sp);
+    const before = zoomNow(s, a - 0.006), after = zoomNow(s, d + 0.006);
+    const top = Math.max(...s.zooms.map((q) => q.v)), z = top > 1.005 ? top : ZOOM_WORD;
+    s.zooms = s.zooms.filter((q) => q.t < a - 0.005 || q.t > d + 0.005);
+    if (on) {   // what is around the word joins up again
+      if (Math.abs(before - after) > 0.005) s.zooms.push({ t: r2(a), v: before }, { t: r2(Math.min(d, a + ZOOM_OUT * sp)), v: after });
+    } else {
+      if (b - a > 0.03) s.zooms.push({ t: r2(a), v: before });
+      s.zooms.push({ t: r2(b), v: Math.max(z, before) }, { t: r2(c), v: Math.max(z, before) });
+      if (d - c > 0.03) s.zooms.push({ t: r2(d), v: after });
+    }
+    s.zooms.sort((x, y) => x.t - y.t);
+  });
+}
+// what the look tool says about the zoom points of piece i: the words to zoom on, a point at the playhead, and clearing them
+function zoomPoints(i) {
+  const s = S.plan.segments[i], words = wordsOf(s), keys = s.zoom === "keys";
+  return h("div", { class: "stack", id: "zoompts" },
+    words.length ? [
+      h("div", { class: "small" }, "זום על מילה"),
+      h("div", { class: "row wrap", id: "zwords" }, words.map((w) => h("button", { class: "chip pick" + (wordZoomed(s, w) ? " on" : ""),
+        title: wordZoomed(s, w) ? "הסרת הזום מהמילה" : "התמונה מתקרבת כשהמילה נאמרת, וחוזרת אחריה", onclick: () => zoomOnWord(i, w) }, w.word)))] : null,
+    h("div", { class: "row", id: "zptsrow" },
+      keys ? h("span", { class: "small" }, `על הקטע ${s.zooms.length} נקודות זום`) : null, h("div", { class: "grow" }),
+      h("button", { class: "btn sm ghost", id: "zpt-add", title: "נקודת זום חדשה בדיוק במקום שבו עומד הסמן", onclick: () => zoomPointAtPlayhead(i) }, icon("plus", 13), "נקודת זום במקום הסמן"),
+      keys ? h("button", { class: "btn sm ghost", id: "zpts-clear", onclick: () => edit((q) => clearZooms(q.segments[i])) }, "הסרת הנקודות") : null),
+    keys ? h("div", { class: "small muted" }, "במסלול ״זום״ שבציר הזמן: גרירת נקודה קובעת מתי ועד כמה התמונה מתקרבת, לחיצה כפולה על הקו מוסיפה נקודה, ולחיצה כפולה על נקודה מוחקת אותה.") : null);
 }
 // how soft a zoom makes piece `s`: every pixel of its footage becomes `x` pixels of the video
 function zoomSharpness(s, amount = s.zoom_amount) {
@@ -1115,13 +1200,17 @@ function zoomControls(idx) {
     live.textContent = a > 1.5 ? "בתצוגה החיה זום חזק נראה רך יותר מאשר בסרטון המוכן." : "";
   };
   show(amount());
-  let grabbed = false;
+  let grabbed = false, drawn = [];
   const range = h("input", { type: "range", min: 1.05, max: 3, step: 0.05, value: amount(), "data-k": "zoomamt", id: "zoomamt",
     oninput: (e) => {  // the picture answers while the thumb moves; the tools are redrawn only on release
       if (claudeBusy()) return;
-      if (!grabbed) { snap(); grabbed = true; }
+      if (!grabbed) { snap(); grabbed = true; drawn = zi.map((k) => clone(S.plan.segments[k].zooms)); }
       const a = +e.target.value;
-      zi.forEach((k) => (S.plan.segments[k].zoom_amount = a));
+      zi.forEach((k, n) => {   // a zoom drawn with points keeps its shape: its closest point comes to the amount, the rest in proportion
+        const q = S.plan.segments[k], top = Math.max(1.005, ...drawn[n].map((x) => x.v));
+        if (q.zoom === "keys") q.zooms = drawn[n].map((x) => ({ t: x.t, v: Math.round((1 + (x.v - 1) * (a - 1) / (top - 1)) * 1000) / 1000 }));
+        q.zoom_amount = a;
+      });
       show(a); syncLive(); renderStage();
     },
     onchange: () => { if (claudeBusy()) { renderTools(); return toast(BUSY, true); } grabbed = false; afterEdit({ tl: false }); } });
@@ -1259,7 +1348,7 @@ function edit(fn, opts = {}) {
 }
 function afterEdit(opts = {}) {
   S.manual = true;
-  for (const s of S.plan.segments) s.levels = RC.tidyLevels(s);  // points of a piece that was trimmed or cut stay inside it
+  for (const s of S.plan.segments) { s.levels = RC.tidyLevels(s); RC.tidyZooms(s); }  // points of a piece that was trimmed or cut stay inside it
   const total = totalDur(S.plan);
   S.plan.layers = S.plan.layers.filter((L) => RC.fitLayer(L, total));   // nothing lies over the picture after the reel has ended
   RC.tidyMusic(S.plan, total);
@@ -1650,7 +1739,7 @@ function pieceView(i) {
         h("div", { class: "field" }, "עוד על הקטע הזה",
           h("div", { class: "sugg" },
             hasSound(s) ? link("sound", "sound", s.keep_audio ? "vol" : "mute", s.keep_audio ? `סאונד ${pct(s.volume)}` : "סאונד מושתק") : null,
-            link("look", "look", "look", `צבע: ${LOOKS[s.look][0]} · זום: ${ZOOMS[s.zoom]}${zoomOn ? " " + pct(s.zoom_amount) : ""}`),
+            link("look", "look", "look", `צבע: ${LOOKS[s.look][0]} · זום: ${ZOOM_NAMES[s.zoom]}${zoomOn ? " " + pct(s.zoom_amount) : ""}`),
             last ? null : link("trans", "trans", "trans", `מעבר: ${TRANS[s.transition][1]}`),
             s.keep_audio && spoken(s) ? link("captions", "captions", "cc", "תיקון מילים בכתוביות") : null)))),
   ];
@@ -1695,11 +1784,14 @@ function soundRows(pl) {
   return { row, n: ends.length };
 }
 const sndH = () => (S.plan && S.plan.sounds && S.plan.sounds.length ? soundRows(S.plan).n * SND_ROW + 6 : 0);
-const tlBase = () => TL_H + overH() + sndH();   // the standard height of the timeline
+// and the lane of the zoom: there only when a piece has zoom points
+const ZOOM_LANE = 42;
+const zoomH = () => (S.plan && S.plan.segments.some((s) => s.zoom === "keys") ? ZOOM_LANE : 0);
+const tlBase = () => TL_H + overH() + sndH() + zoomH();   // the standard height of the timeline
 // a taller timeline gives its extra height to the lanes where precise work happens: sound first, then picture and music
 function sizeLanes(el) {
   const extra = Math.max(0, (el.clientHeight || tlBase()) - tlBase()), v = Math.round(extra * 0.32), m = Math.round(extra * 0.2);
-  LANES = { ...LANE0, over: overH(), snd: sndH(), video: LANE0.video + v, music: LANE0.music + m, sound: LANE0.sound + extra - v - m };
+  LANES = { ...LANE0, over: overH(), snd: sndH(), zoom: zoomH(), video: LANE0.video + v, music: LANE0.music + m, sound: LANE0.sound + extra - v - m };
 }
 // where the level line sits inside a lane block of height H: 0 at the bottom, `max` at the top
 const laneH = (k) => LANES[k] - 9;  // a block inside a lane: 4px above and below, and the lane's own border
@@ -1756,6 +1848,7 @@ function renderTimeline() {
     head("text", "text", "טקסטים", "text", h("button", { class: "thb", title: "הוספת טקסט במקום הסמן", onclick: addText }, icon("plus", 13))),
     pl.layers.length ? head("over", "layers", "מעל התמונה", "media") : null,
     head("video", "video", "וידאו", "media"),
+    zoomH() ? head("zoom", "zin", "זום", "look") : null,
     head("sound", "wave", "סאונד", "sound", withSound.length ? tog("tog-sound", anyOn, "השתקת הסאונד של כל הקטעים", "החזרת הסאונד לכל הקטעים",
       () => edit((p) => p.segments.forEach((s) => { if (hasSound(s)) s.keep_audio = !anyOn; }))) : null),
     pl.sounds.length ? head("snd", "mic", "צלילים", "sound") : null,
@@ -1857,6 +1950,32 @@ function drawTracks() {
     }
   });
 
+  // the zoom along the pieces, when one of them has zoom points: its line, and the points to drag
+  let ztrack = null;
+  if (LANES.zoom) {
+    const ZH = laneH("zoom"), top = S.ztop || zoomTop(pl), zy = (v) => levelY(Math.log(Math.max(1, v)), Math.log(top), ZH) + 1;
+    ztrack = h("div", { class: "track h-zoom", style: { height: LANES.zoom + "px" } });
+    pl.segments.forEach((s, i) => {
+      if (s.zoom === "none" || isWhole(s)) return;
+      const { start, dur } = tl[i], w = Math.max(6, dur * pps), keys = s.zoom === "keys", span = (s.end - s.start) / w, px = (t) => (t - s.start) / span;
+      const n = Math.max(2, Math.min(80, Math.round(w / 6))), kids = [];
+      // the line is drawn through enough moments to show its bends; every point is on it
+      const ts = [...new Set([...Array.from({ length: n + 1 }, (_, k) => s.start + (s.end - s.start) * k / n), ...(keys ? s.zooms.map((q) => q.t) : [])])].sort((a, b) => a - b);
+      kids.push(levelLine(ts.map((t) => [px(t), zy(zoomNow(s, t))]), w, ZH));
+      if (keys) s.zooms.forEach((q, k) => {
+        const held = S.zpt && S.zpt.i === i && S.zpt.k === k;
+        const dot = h("div", { class: "lpt zpt" + (held ? " held" : ""), "data-k": k, title: "גרירה מזיזה את הנקודה · לחיצה כפולה מוחקת אותה", style: { left: clamp(px(q.t), 5, Math.max(5, w - 5)) + "px", top: clamp(zy(q.v), 5, ZH - 5) + "px" } });
+        dot.addEventListener("pointerdown", (e) => zoomPointPointer(e, i, k));
+        kids.push(dot);
+        if (held) kids.push(h("span", { class: "lptip" + (px(q.t) > w - 96 ? " left" : "") + (zy(q.v) < 22 ? " under" : ""), style: { left: px(q.t) + "px", top: zy(q.v) + "px" } }, `${pct(q.v)} · ${tc(start + (q.t - s.start) / (s.speed || 1))}`));
+      });
+      const z = h("div", { class: "zclip" + (keys ? "" : " plain") + (picked.has(i) ? " sel" : ""), "data-i": i, title: "לחיצה כפולה מוסיפה נקודת זום על הקו",
+        style: { left: X(start) + "px", width: w + "px", height: ZH + "px", zIndex: i + 1 } }, kids);
+      z.addEventListener("pointerdown", (e) => zoomLanePointer(e, i));
+      ztrack.append(z);
+    });
+  }
+
   // sound of the pieces: waveform, a level line to drag (through the points the creator placed on it), a mute button
   const atrack = h("div", { class: "track h-sound", style: { height: LANES.sound + "px" } }), AH = laneH("sound");
   pl.segments.forEach((s, i) => {
@@ -1952,7 +2071,7 @@ function drawTracks() {
   } else mtrack.append(h("span", { class: "addhint", onclick: () => openTool("sound") }, "+ מוזיקה"));
 
   const ph = h("div", { class: "ph", id: "ph", style: { left: X(S.playhead) + "px" } });
-  const inner = h("div", { class: "tlinner", style: { width: width + "px" } }, ruler, ttrack, otrack, vtrack, atrack, strack, ctrack, mtrack, ph);
+  const inner = h("div", { class: "tlinner", style: { width: width + "px" } }, ruler, ttrack, otrack, vtrack, ztrack, atrack, strack, ctrack, mtrack, ph);
   // a click on an empty part of the picture, sound or text lanes clears the selection: back to the whole story
   inner.addEventListener("pointerdown", (e) => { if (e.target.classList.contains("track") && !e.target.classList.contains("h-cc") && S.sel) select(null); });
   const keep = sc.scrollLeft;
@@ -2115,6 +2234,67 @@ function fadeSound(i, side) {
     s.levels.push(side === "in" ? { t: r2(a), v: 0 } : { t: r2(a), v: after }, side === "in" ? { t: r2(b), v: after } : { t: r2(b), v: 0 });
     s.levels.sort((x, y) => x.t - y.t);
   });
+}
+
+// the top of the zoom lane: a little above the closest zoom of the reel, so a small zoom is not a flat line at the bottom
+const zoomTop = (pl) => clamp(Math.max(1.5, ...pl.segments.filter((s) => s.zoom !== "none").map((s) => (s.zoom_amount ?? 1.15) * 1.12)), 1.5, RC.ZOOM_MAX);
+// the zoom lane: a click selects the piece and opens the look tool, a double click puts a new point on the line
+function zoomLanePointer(e, i) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  if (claudeBusy() || pickSeg(e, i, "look")) return;
+  const s0 = S.plan.segments[i], box = e.currentTarget.getBoundingClientRect(), at = s0.start + clamp((e.clientX - box.left) / box.width, 0, 1) * (s0.end - s0.start);
+  const twice = S.tap && S.tap.z === i && e.timeStamp - S.tap.at < 400 && Math.hypot(e.clientX - S.tap.x, e.clientY - S.tap.y) < 6;
+  S.tap = { z: i, at: e.timeStamp, x: e.clientX, y: e.clientY };
+  if (twice) {
+    S.tap = null;
+    return edit((p) => { addZoomPoint(p.segments[i], at); S.sel = { kind: "seg", i }; });
+  }
+  select({ kind: "seg", i }, "look");
+  setPlayhead(timeline(S.plan)[i].start + (at - s0.start) / (s0.speed || 1));
+}
+// a zoom point: drag = move it (in time between its neighbours, in zoom from 100% up), double click = remove it.
+// It catches on 100%, on the zoom of the points next to it, on the words of the piece and on the playhead; Alt lets it move freely.
+function zoomPointPointer(e, i, k) {
+  if (e.button !== 0) return;
+  e.preventDefault(); e.stopPropagation();
+  if (claudeBusy()) return;
+  const s0 = S.plan.segments[i], p0 = { ...s0.zooms[k] }, x0 = e.clientX, y0 = e.clientY, H = laneH("zoom"), top = zoomTop(S.plan);
+  const twice = S.tap && S.tap.z === i && S.tap.k === k && e.timeStamp - S.tap.at < 400;
+  S.tap = { z: i, k, at: e.timeStamp, x: x0, y: y0 };
+  if (twice) {
+    S.tap = null; S.zpt = null;
+    return edit((p) => dropZoomPoint(p.segments[i], k));
+  }
+  const pxPerLog = (H - 3) / Math.log(top), stopsT = wordsOf(s0).flatMap((w) => [w.start, w.end]);
+  let moved = false;
+  const onMove = (ev) => {
+    const dx = ev.clientX - x0, dy = ev.clientY - y0;
+    if (!moved && Math.hypot(dx, dy) < 3) return;
+    if (!moved) { snap(); moved = true; S.tap = null; S.ztop = top; }   // the lane keeps its scale while a point is held
+    const s = S.plan.segments[i], pts = s.zooms, sp = s.speed || 1, free = ev.altKey;
+    const lo = k > 0 ? pts[k - 1].t + RC.LEVEL_GAP : s.start, hi = k < pts.length - 1 ? pts[k + 1].t - RC.LEVEL_GAP : s.end;
+    let t = p0.t + (dx / S.pps) * sp, v = clamp(Math.exp(Math.log(p0.v) - dy / pxPerLog), 1, RC.ZOOM_MAX);
+    if (!free) {
+      const head = s.start + (S.playhead - timeline(S.plan)[i].start) * sp;   // the playhead, in the piece's own footage
+      const stop = [head, ...stopsT].filter((x) => Math.abs(x - t) / sp * S.pps < 6).sort((a, b) => Math.abs(a - t) - Math.abs(b - t))[0];
+      if (stop != null) t = stop;
+      const level = [1, k > 0 ? pts[k - 1].v : null, k < pts.length - 1 ? pts[k + 1].v : null].filter((x) => x != null).find((x) => Math.abs(Math.log(x / v)) * pxPerLog < 4);
+      if (level != null) v = level;
+    }
+    pts[k] = { t: r2(clamp(t, Math.min(lo, hi), Math.max(lo, hi))), v: Math.round(v * 100) / 100 };
+    s.zoom_amount = Math.max(1.05, ...pts.map((q) => q.v));
+    S.sel = { kind: "seg", i }; S.zpt = { i, k };
+    drawTracks();
+    syncLive();
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
+    S.zpt = null; S.ztop = null;
+    if (moved) return afterEdit();
+    if (selSeg() !== i) select({ kind: "seg", i }, "look");
+  };
+  window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
 }
 
 // the sound lane: drag up/down = the piece's level (the whole line), double click = a new point on

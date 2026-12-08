@@ -36,7 +36,8 @@ Transition = Literal[
     "cut", "fade", "dissolve", "fadeblack", "fadewhite", "slideleft", "slideright",
     "slideup", "slidedown", "wipeleft", "wiperight", "zoomin", "circleopen", "pixelize", "hblur",
 ]
-Zoom = Literal["none", "punch", "in", "out"]
+Zoom = Literal["none", "punch", "in", "out", "keys"]
+PlainZoom = Literal["none", "punch", "in", "out"]  # what is over the picture has no zoom points
 Look = Literal["none", "warm", "cool", "bw", "vivid", "cinematic", "vintage"]
 Animation = Literal["fade", "pop", "slide", "none"]
 
@@ -54,6 +55,12 @@ class LevelPoint(BaseModel):
 
 MAX_LEVEL_POINTS = 60
 LEVEL_GAP = 0.02  # two points are never closer than this, seconds
+MAX_ZOOM_POINTS = 24
+
+
+class ZoomPoint(BaseModel):
+    t: float = Field(description="Second in the source clip")
+    v: float = Field(description="How close the picture is at that moment: 1.0 = not zoomed, 1.25 = 25% closer (1-3)")
 
 
 def _on_line(pts: List[LevelPoint], t: float) -> float:
@@ -62,6 +69,18 @@ def _on_line(pts: List[LevelPoint], t: float) -> float:
     for a, b in zip(pts, pts[1:]):
         if t <= b.t:
             return a.v + (b.v - a.v) * (t - a.t) / (b.t - a.t) if b.t - a.t > 1e-9 else b.v
+    return pts[-1].v
+
+
+def _on_curve(pts: list, t: float) -> float:
+    """The zoom at second `t` on the way through the zoom points `pts` (in order): between two points
+    it moves at a steady pace to the eye (the amount grows as a power), before the first and after
+    the last it stays. timing.js (zoomOnCurve) is the same arithmetic."""
+    if t <= pts[0].t:
+        return pts[0].v
+    for a, b in zip(pts, pts[1:]):
+        if t <= b.t:
+            return a.v * (b.v / a.v) ** ((t - a.t) / (b.t - a.t)) if b.t - a.t > 1e-9 else b.v
     return pts[-1].v
 
 
@@ -83,13 +102,17 @@ class Segment(BaseModel):
     transition_duration: float = Field(default=0.4, description="Transition length in seconds (0.2-1.0)")
     zoom: Zoom = Field(default="none", description=(
         "none | punch (closer by `zoom_amount` for the whole shot) | in (slow push-in that ends at `zoom_amount`) | "
-        "out (slow pull-out that starts from it)"))
+        "out (slow pull-out that starts from it) | keys (the zoom changes during the shot, through the points in `zooms`)"))
     zoom_amount: float = Field(default=ZOOM_DEFAULT, description=(
         "How close the zoom gets: 1.15 = 15% closer, 2.0 = twice as close (1.05-3.0). 1.1-1.3 for emphasis; "
         "1.5-3.0 to show a detail, which shows a smaller part of the picture and softens footage that is not 4K"))
     zoom_x: float = Field(default=0.5, description=(
         "Where the zoom closes in, across the vertical frame: 0 = its left edge, 0.5 = the middle, 1 = its right edge"))
     zoom_y: float = Field(default=0.5, description="Where the zoom closes in, down the frame: 0 = top, 0.5 = the middle, 1 = bottom")
+    zooms: List[ZoomPoint] = Field(default_factory=list, description=(
+        "Only with zoom 'keys': zoom points along the shot, in order. The zoom moves smoothly from one point to the "
+        "next and stays as it is before the first and after the last. A quick move in on a word that is said from "
+        "12.40 to 12.90: (12.28, 1.0), (12.40, 1.25), (12.90, 1.25), (13.10, 1.0). Empty for every other zoom"))
     look: Look = Field(default="none", description="Colour look applied to this shot")
     volume: float = Field(default=1.0, description="Volume of the shot's own sound, 1.0 = unchanged (0-2)")
     levels: List[LevelPoint] = Field(default_factory=list, description=(
@@ -99,10 +122,15 @@ class Segment(BaseModel):
     def out_duration(self) -> float:
         return max(0.0, self.end - self.start) / (self.speed or 1.0)
 
-    def zoom_at(self, u: float) -> float:
-        """How far in the picture is when `u` (0..1) of the shot has played: 1 = not at all. A push-in
-        and a pull-out move at a steady pace to the eye, which is why the amount grows as a power."""
+    def zoom_at(self, u: float, t: Optional[float] = None) -> float:
+        """How far in the picture is when `u` (0..1) of the shot has played, which is second `t` of
+        the source clip: 1 = not at all. A push-in and a pull-out move at a steady pace to the eye,
+        which is why the amount grows as a power. With zoom points, `t` says where on their line."""
         u = min(1.0, max(0.0, u))
+        if self.zoom == "keys":
+            if not self.zooms:
+                return 1.0
+            return _on_curve(self.zooms, self.start + u * (self.end - self.start) if t is None else t)
         if self.zoom == "punch":
             return self.zoom_amount
         if self.zoom == "in":
@@ -116,6 +144,36 @@ class Segment(BaseModel):
         self.zoom_amount = round(min(ZOOM_MAX, max(ZOOM_MIN, ok(self.zoom_amount, ZOOM_DEFAULT))), 3)
         self.zoom_x = round(min(1.0, max(0.0, ok(self.zoom_x, 0.5))), 4)
         self.zoom_y = round(min(1.0, max(0.0, ok(self.zoom_y, 0.5))), 4)
+        self.tidy_zooms()
+
+    def tidy_zooms(self) -> None:
+        """Keep the zoom points in order, in range and inside the shot, as tidy_levels does for level
+        points: what fell outside the shot becomes one point on its edge, so the zoom that is seen
+        inside it does not change. A shot whose points never zoom in has no zoom; with points,
+        `zoom_amount` is the closest they get. timing.js (tidyZooms) does the same in the editor."""
+        if self.zoom != "keys":
+            self.zooms = []
+            return
+        pts = sorted((ZoomPoint(t=p.t, v=min(ZOOM_MAX, max(1.0, p.v))) for p in self.zooms if p.t == p.t and p.v == p.v),
+                     key=lambda p: p.t)
+        lo, hi = self.start, self.end
+        out = [p for p in pts if lo <= p.t <= hi]
+        if pts and pts[0].t < lo and not (out and out[0].t - lo < LEVEL_GAP):
+            out.insert(0, ZoomPoint(t=lo, v=_on_curve(pts, lo)))
+        if pts and pts[-1].t > hi and not (out and hi - out[-1].t < LEVEL_GAP):
+            out.append(ZoomPoint(t=hi, v=_on_curve(pts, hi)))
+        kept: List[ZoomPoint] = []
+        for p in out:
+            p.t, p.v = round(p.t, 3), round(p.v, 3)
+            if kept and p.t - kept[-1].t < LEVEL_GAP:
+                continue
+            kept.append(p)
+        kept = kept[:MAX_ZOOM_POINTS]
+        if not kept or max(p.v for p in kept) < 1.005:
+            self.zoom, self.zooms = "none", []
+            return
+        self.zooms = kept
+        self.zoom_amount = round(max(p.v for p in kept), 3)
 
     def level_at(self, t: float) -> float:
         """Level of the shot's own sound at second `t` of the source clip: `volume`, or the line
@@ -185,7 +243,7 @@ class Layer(BaseModel):
     reframe: Reframe = Field(default="auto", description=(
         "How the layer's picture is framed: as for a segment (a 9:16 window: auto / center / left / right), "
         "or 'fit': the whole picture in its own shape, which suits a small window of a horizontal shot"))
-    zoom: Zoom = Field(default="none", description="As for a segment; most layers: none")
+    zoom: PlainZoom = Field(default="none", description="none | punch | in | out, as for a segment (a layer has no zoom points); most layers: none")
     zoom_amount: float = Field(default=ZOOM_DEFAULT, description="As for a segment (1.05-3.0)")
     zoom_x: float = Field(default=0.5, description="As for a segment")
     zoom_y: float = Field(default=0.5, description="As for a segment")

@@ -167,10 +167,13 @@ const L = require(process.argv[1]).math, RC = require(process.argv[2]);
 const { sizes, plans, zooms } = JSON.parse(require("fs").readFileSync(0, "utf8"));
 console.log(JSON.stringify({
   looks: L.LOOKS, kinds: L.KINDS,
-  zooms: zooms.map(({ seg, base, focus, us }) => us.map((u) => {
-    const b = { x: base[0], y: base[1], w: base[2], h: base[3] }, z = L.zoomAt(seg, u);
-    return [z, L.zoomRect(b, L.zoomFocus(seg, b, focus && { x: focus[0], y: focus[1] }), seg.zoom_amount, z)];
-  })),
+  zooms: zooms.map(({ seg, base, focus, us }) => {
+    RC.tidyZooms(seg);   // what the editor does to the zoom points of a piece after every change
+    return { kind: seg.zoom, amount: seg.zoom_amount, points: seg.zooms.map((p) => [p.t, p.v]), at: us.map((u) => {
+      const b = { x: base[0], y: base[1], w: base[2], h: base[3] }, z = L.zoomAt(seg, u), t = seg.start + u * (seg.end - seg.start);
+      return [z, L.zoomRect(b, L.zoomFocus(seg, b, focus && { x: focus[0], y: focus[1] }), seg.zoom_amount, z), L.zoomAt(seg, 0.37, t)];
+    }) };
+  }),
   windows: sizes.map(([w, h, reframe]) => L.cropWindow(w, h, reframe)),
   follows: sizes.map(([w, h, reframe]) => L.followsSubject(w, h, reframe)),
   whole: sizes.map(([w, h, reframe]) => [L.showsWhole(w, h, reframe), L.fitHeight(w, h, 1080), L.fitHeight(w, h, 540)]),
@@ -197,8 +200,12 @@ def test_the_live_view_frames_and_cuts_like_the_renderer(tmp_path):
     zooms = []
     for _ in range(300):
         base = [round(rng.uniform(0, 0.6), 4), round(rng.uniform(0, 0.3), 4), round(rng.uniform(0.2, 0.4), 4), round(rng.uniform(0.4, 0.7), 4)]
+        kind = rng.choice(["none", "punch", "in", "out", "keys", "keys"])
+        # zoom points as they can arrive: out of order, too close together, outside the shot, closer than a zoom gets
+        points = [{"t": round(rng.uniform(0.2, 3.2), rng.choice([2, 3])), "v": round(rng.choice([1, 1, rng.uniform(0.6, 3.4), rng.uniform(1, 2)]), 3)}
+                  for _ in range(rng.choice([0, 1, 2, 4, 7, 30]))] if kind == "keys" or rng.random() < 0.1 else []
         zooms.append({
-            "seg": seg("c1", 0, 2, zoom=rng.choice(["none", "punch", "in", "out"]), zoom_amount=round(rng.uniform(1.05, 3.0), 3),
+            "seg": seg("c1", 1, 3, zoom=kind, zoom_amount=round(rng.uniform(1.05, 3.0), 3), zooms=points,
                        zoom_x=round(rng.choice([0, 1, 0.5, rng.random(), rng.random()]), 4), zoom_y=round(rng.choice([0, 1, 0.5, rng.random()]), 4)),
             "base": base, "us": [0, 1] + [round(rng.random(), 3) for _ in range(4)],
             # an item that is followed can be anywhere in the picture, also outside the 9:16 window
@@ -224,18 +231,26 @@ def test_the_live_view_frames_and_cuts_like_the_renderer(tmp_path):
         moving = crop_window(w, h, s, [(0.0, 0.2), (1.0, 0.8)])
         assert follows == (moving is not None and len(moving["x"]) > 1), (w, h, reframe)
 
-    moved = 0
+    moved = drawn = 0
     for case, got in zip(zooms, js["zooms"]):
         s = Segment.model_validate(case["seg"])
+        s.tidy_zoom()
+        # the zoom points are tidied the same way on both sides: the same kind of zoom is left, the same points, the same closest one
+        assert (got["kind"], got["points"]) == (s.zoom, [[p.t, p.v] for p in s.zooms]), case
+        assert got["amount"] == pytest.approx(s.zoom_amount, abs=1e-9)
+        drawn += s.zoom == "keys"
         bx, by, bw, bh = case["base"]
         focus = case["focus"] or (bx + s.zoom_x * bw, by + s.zoom_y * bh)
-        for u, (z, r) in zip(case["us"], got):
+        for u, (z, r, zt) in zip(case["us"], got["at"]):
             assert z == pytest.approx(s.zoom_at(u), abs=1e-9)
+            # with zoom points, the second of the footage says how close; without them it changes nothing
+            assert zt == pytest.approx(s.zoom_at(0.37, s.start + u * (s.end - s.start)), abs=1e-9)
+            assert zt == pytest.approx(z if s.zoom == "keys" else s.zoom_at(0.37), abs=1e-9)
             want = zoom_rect((bx, by, bw, bh), focus, s.zoom_amount, s.zoom_at(u))
             assert [r["x"], r["y"], r["w"], r["h"]] == pytest.approx(list(want), abs=1e-9), case
             assert r["x"] >= bx - 1e-9 and r["y"] >= by - 1e-9 and r["x"] + r["w"] <= bx + bw + 1e-9 and r["y"] + r["h"] <= by + bh + 1e-9
             moved += r["w"] < bw - 1e-6
-    assert moved > 600
+    assert moved > 600 and drawn > 60
 
     for case, layouts, slots in zip(plans, js["layouts"], js["slots"]):
         p = EditPlan.model_validate(case["plan"])

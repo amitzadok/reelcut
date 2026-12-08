@@ -93,6 +93,20 @@ def answer(system: str, texts: list, schema: str = "") -> dict:
         p["clean_voice"] = True
         told = "`clean_voice`" in system and "clean_voice" in schema and "even_voice" in schema
         return {"reply": "הפעלתי את הפחתת רעש הרקע." if told else "לא סופר לי על ניקוי קול.", "changed": True, "plan": p}
+    if "זום על המילה" in msg:
+        # a zoom on a word of the last piece of c1, drawn with zoom points: a quick move in, held for the word, and back
+        # out. A piece the creator drew zoom points on comes back with nothing said about its zoom (they stay).
+        # Said only when Claude was told about zoom points.
+        p = copy.deepcopy(current)
+        for s in p["segments"]:
+            if s.get("zoom") == "keys":
+                del s["zoom"], s["zooms"]
+        last = [s for s in p["segments"] if s["clip_id"] == "c1"][-1]
+        a = last["start"] + 0.4
+        last.update(zoom="keys", zooms=[{"t": round(a - 0.12, 2), "v": 1.0}, {"t": round(a, 2), "v": 1.5},
+                                        {"t": round(a + 0.4, 2), "v": 1.5}, {"t": round(a + 0.6, 2), "v": 1.0}])
+        told = '"keys"' in system and "`zooms`" in system and "ZoomPoint" in schema
+        return {"reply": "הוספתי זום על המילה." if told else "לא סופר לי על נקודות זום.", "changed": True, "plan": p}
     if "?" in msg.split("\n\n", 1)[1].split("\n")[0]:
         # longer than Claude is asked to write: the chat has to fold it
         return {"reply": "אפשר לחזק את הפתיחה: לקצר את השנייה הראשונה ולהוסיף קירוב. " + "עוד פרט שאפשר לשקול בהמשך העריכה. " * 8 +

@@ -5,6 +5,7 @@ way to tell what the 9:16 crop is looking at. The upright clip z.mp4 is for the 
 square also moves down the picture, a green square stands still, and a patch of fine stripes
 tells whether the zoom was cut from the picture at full size.
 """
+import math
 import subprocess
 import zipfile
 
@@ -197,6 +198,34 @@ def test_a_zoom_shows_what_the_plan_says(footage, index, tmp_path):
     s, frames = shot(index, tmp_path, "in2", zoom="in", zoom_amount=2.0, zoom_x=0.74, zoom_y=0.62)
     assert colour_xy(frames[0], "green") == pytest.approx((gx / ZW, gy / ZH), abs=0.006)
     assert colour_xy(frames[-1], "green") == pytest.approx((0.5, 0.5), abs=0.006)
+
+
+def test_zoom_points_move_the_picture_when_the_plan_says(footage, index, tmp_path):
+    gx, gy, _ = GREEN
+    plain = (gx / ZW, gy / ZH)        # where the green square is in the picture that is not zoomed
+    # a zoom on a "word" said from 0.75 to 1.2 of the clip: a quick move in before it, held for the word, and back out
+    pts = [{"t": 0.63, "v": 1.0}, {"t": 0.75, "v": 1.6}, {"t": 1.2, "v": 1.6}, {"t": 1.4, "v": 1.0}]
+    for name, speed, before, held, moving, after in (
+            ("word", 1.0, (0, 5, 9), (14, 20, 27), (11, 12, 30), (34, 44)),      # frame n shows second 0.3 + n/30 of the clip
+            ("fast", 1.5, (0, 4, 6), (10, 14, 18), (8, 20), (23, 29))):          # at this speed, second 0.3 + n/20
+        s, frames = shot(index, tmp_path, name, zoom="keys", zooms=pts, zoom_amount=1.6, zoom_x=0.74, zoom_y=0.62, speed=speed)
+        assert len(frames) == round(1.5 / speed * FPS)
+
+        def expected(n):
+            x, y, w, h = Framing(ZW, ZH, s).window(n / FPS * s.speed, n / (len(frames) - 1))
+            return ((gx - x) / w, (gy - y) / h)
+
+        for n in before + after:      # the whole picture until the move in begins, and again once it is back out
+            assert colour_xy(frames[n], "green") == pytest.approx(plain, abs=0.006), (name, n)
+        close = expected(held[1])     # all the way in, from the word's first frame to its last
+        assert math.dist(close, plain) > 0.1
+        for n in held:
+            assert expected(n) == pytest.approx(close, abs=1e-6)
+            assert colour_xy(frames[n], "green") == pytest.approx(close, abs=0.006), (name, n)
+        for n in moving:              # and on the way there, where the line between the points says
+            want = expected(n)
+            assert math.dist(want, plain) > 0.015 and math.dist(want, close) > 0.015, (name, n)
+            assert colour_xy(frames[n], "green") == pytest.approx(want, abs=0.012), (name, n, want)
 
 
 def test_a_zoom_follows_the_marked_item_across_and_down(footage, index, tmp_path):

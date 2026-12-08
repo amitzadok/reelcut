@@ -58,6 +58,12 @@ Editing tools (use with taste; restraint looks professional):
   bottom-right): aim them at the subject you see in the contact sheets, since a strong zoom on the middle can cut a
   face off. When the creator placed that point or the amount by hand, keep theirs unless they ask for a change.
   On a shot with reframe "track", the zoom follows the marked item by itself and the point is ignored.
+  "keys" is a zoom that changes during the shot, through the points in `zooms` (`t` = second of the source clip,
+  `v` = how close, 1 = not zoomed): use it when the creator asks for a zoom on a word or on a moment, with a
+  quick move in just before the word (about 0.12s), the same `v` at the word's start and end, and a move back out
+  after it (about 0.2s); take the word's times from the transcript. Zoom points the creator placed in the editor
+  come back exactly as they are, unless the creator asks to change the zoom of that shot; to take them away, say
+  zoom "none" on the shot (a shot that comes back with no `zoom` at all keeps its points).
 - `look`: one consistent look for the whole reel (or "none"); do not mix looks without a reason.
 - `volume`: lower (e.g. 0.3) for ambient sound under speech or music; 1.0 otherwise.
 - `levels`: points the creator drew on a shot's sound in the editor. Return them exactly as they are on
@@ -388,15 +394,20 @@ def _carry_zoom(plan: EditPlan, keep: EditPlan) -> None:
     """A revision that zooms a shot without saying how close or where keeps what the shot had on
     that footage, so the frame the creator placed by hand is not lost to a default."""
     for seg in plan.segments:
-        if seg.zoom == "none":
-            continue
+        said = seg.model_fields_set
         olds = [o for o in keep.segments if o.clip_id == seg.clip_id and o.zoom != "none" and o.start < seg.end and seg.start < o.end]
         if not olds:
             continue
         old = max(olds, key=lambda o: min(o.end, seg.end) - max(o.start, seg.start))
+        if "zoom" not in said and old.zoom == "keys":  # zoom points are the creator's own work: silence about the zoom keeps them
+            seg.zoom = "keys"
+        if seg.zoom == "none":
+            continue
         for field in ("zoom_amount", "zoom_x", "zoom_y"):
-            if field not in seg.model_fields_set:
+            if field not in said:
                 setattr(seg, field, getattr(old, field))
+        if seg.zoom == "keys" and "zooms" not in said:
+            seg.zooms = [p.model_copy() for o in olds if o.zoom == "keys" for p in o.zooms]
 
 
 def _carry_text_look(plan: EditPlan, keep: EditPlan) -> None:
@@ -583,7 +594,7 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
             if c["display_w"] / c["display_h"] <= 9 / 16 + 0.01:
                 seg.reframe = "auto"
             else:
-                seg.zoom = "none"
+                seg.zoom, seg.zooms = "none", []
         if snap and seg.keep_audio:
             snap_in = (seg.clip_id, round(seg.start, 2)) not in kept_in
             snap_out = (seg.clip_id, round(seg.end, 2)) not in kept_out

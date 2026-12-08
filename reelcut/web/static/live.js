@@ -83,9 +83,10 @@
     }
     return points[points.length - 1][1];
   }
-  // how far piece `s` is zoomed in when `u` (0..1) of it has played (plan.Segment.zoom_at)
-  function zoomAt(s, u) {
+  // how far piece `s` is zoomed in when `u` (0..1) of it has played, which is second `t` of its footage (plan.Segment.zoom_at)
+  function zoomAt(s, u, t) {
     const a = s.zoom_amount ?? 1.15;
+    if (s.zoom === "keys") return s.zooms && s.zooms.length ? RC.zoomOnCurve(s.zooms, t ?? s.start + clamp(u, 0, 1) * (s.end - s.start)) : 1;
     if (s.zoom === "punch") return a;
     if (s.zoom === "in") return Math.pow(a, clamp(u, 0, 1));
     if (s.zoom === "out") return Math.pow(a, 1 - clamp(u, 0, 1));
@@ -574,7 +575,7 @@ void main() {
       if (s.zoom === "none") return base;
       const pts = s.reframe === "track" ? pathOf(s, "focus") : null;
       const item = pts && pts.length ? { x: along(pts, tSrc), y: along(pts.map((q) => [q[0], q[2]]), tSrc) } : null;
-      return zoomRect(base, zoomFocus(s, base, item), s.zoom_amount ?? 1.15, zoomAt(s, u));
+      return zoomRect(base, zoomFocus(s, base, item), s.zoom_amount ?? 1.15, zoomAt(s, u, tSrc));
     }
     function askFraming() {
       clearTimeout(frameTimer);

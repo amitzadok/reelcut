@@ -31,7 +31,7 @@
   }
 
   // ------------------------------------------------------------------ level points (mirrors plan.py)
-  const LEVEL_GAP = 0.02, MAX_LEVEL_POINTS = 60;
+  const LEVEL_GAP = 0.02, MAX_LEVEL_POINTS = 60, MAX_ZOOM_POINTS = 24, ZOOM_MAX = 3;
   const r3 = (t) => Math.round(t * 1000) / 1000;
   function onLine(pts, t) {
     if (t <= pts[0].t) return pts[0].v;
@@ -61,6 +61,39 @@
       kept.push(p);
     }
     return kept.slice(0, MAX_LEVEL_POINTS);
+  }
+
+  /* The zoom at second t on the way through the zoom points `pts`, in order (plan._on_curve):
+     between two points it moves at a steady pace to the eye (the amount grows as a power), before
+     the first and after the last it stays. */
+  function zoomOnCurve(pts, t) {
+    if (t <= pts[0].t) return pts[0].v;
+    for (let k = 1; k < pts.length; k++) {
+      const a = pts[k - 1], b = pts[k];
+      if (t <= b.t) return b.t - a.t > 1e-9 ? a.v * Math.pow(b.v / a.v, (t - a.t) / (b.t - a.t)) : b.v;
+    }
+    return pts[pts.length - 1].v;
+  }
+  /* The zoom points of shot `s` in order, in range and inside the shot, as tidyLevels does for
+     level points; a shot whose points never zoom in has no zoom, and with points `zoom_amount` is
+     the closest they get (plan.Segment.tidy_zooms). Changes `s` and returns it. */
+  function tidyZooms(s) {
+    if (s.zoom !== "keys") { s.zooms = []; return s; }
+    const pts = (s.zooms || []).filter((p) => isFinite(p.t) && isFinite(p.v)).map((p) => ({ t: p.t, v: clamp(p.v, 1, ZOOM_MAX) })).sort((a, b) => a.t - b.t);
+    const lo = s.start, hi = s.end, out = pts.filter((p) => p.t >= lo && p.t <= hi);
+    if (pts.length && pts[0].t < lo && !(out.length && out[0].t - lo < LEVEL_GAP)) out.unshift({ t: lo, v: zoomOnCurve(pts, lo) });
+    if (pts.length && pts[pts.length - 1].t > hi && !(out.length && hi - out[out.length - 1].t < LEVEL_GAP)) out.push({ t: hi, v: zoomOnCurve(pts, hi) });
+    let kept = [];
+    for (const p of out) {
+      p.t = r3(p.t); p.v = r3(p.v);
+      if (kept.length && p.t - kept[kept.length - 1].t < LEVEL_GAP) continue;
+      kept.push(p);
+    }
+    kept = kept.slice(0, MAX_ZOOM_POINTS);
+    const top = kept.length ? Math.max(...kept.map((p) => p.v)) : 0;
+    if (top < 1.005) { s.zoom = "none"; s.zooms = []; return s; }
+    s.zooms = kept; s.zoom_amount = r3(top);
+    return s;
   }
 
   /* The music: how loud it is at second t of the reel, as a part of its own level (the line through
@@ -499,14 +532,15 @@
     put("speed", src.speed);
     if (how.srcWide && how.wide && (src.reframe !== "track" || how.item)) put("reframe", src.reframe);
     if (how.wide && dst.reframe === "fit") put("zoom", "none");   // shown whole: no zoom
-    else for (const k of ["zoom", "zoom_amount", "zoom_x", "zoom_y"]) put(k, src[k]);
+    // a zoom drawn with points belongs to its own footage, like a level drawn with points
+    else if (src.zoom !== "keys" && dst.zoom !== "keys") for (const k of ["zoom", "zoom_amount", "zoom_x", "zoom_y"]) put(k, src[k]);
     if (!how.last) { put("transition", src.transition); put("transition_duration", src.transition_duration); }
     // a level drawn with points belongs to its own footage: neither copied from it nor pasted over it
     if (how.sound && !(src.levels && src.levels.length) && !(dst.levels && dst.levels.length)) put("volume", src.volume);
     return changed;
   }
 
-  return { r2, clamp, outDur, transAt, timeline, totalDur, levelAt, tidyLevels, LEVEL_GAP, outputWords, captionEvents, captionShift, textBox, textLook, freeText,
+  return { r2, clamp, outDur, transAt, timeline, totalDur, levelAt, tidyLevels, LEVEL_GAP, zoomOnCurve, tidyZooms, ZOOM_MAX, MAX_ZOOM_POINTS, outputWords, captionEvents, captionShift, textBox, textLook, freeText,
     TEXT_Y, CAPTION_MARGIN, anchors, reattach, layerDur, layerWhole, fitLayer, LAYER_MIN,
     soundDur, soundLevelAt, tidySound, fitSound, SOUND_MIN, SOUND_FADE,
     isFiller, cleanSilences, musicLevelAt, tidyMusic, musicAt, loopBeats, nearest, hurtsSpeech, snapToBeats, pickPieces, pasteSettings };

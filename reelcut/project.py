@@ -139,7 +139,8 @@ class Project:
             return ""
         m = self.meta()
         d = plan.model_dump()
-        segs = [{k: v for k, v in s.items() if k not in ("reason", "role")} for s in d["segments"]]
+        # zoom points only where a shot has them, so the key of an edit without any stays what it was
+        segs = [{k: v for k, v in s.items() if k not in ("reason", "role") and not (k == "zooms" and not v)} for s in d["segments"]]
         words = [[w["word"], round(w["start"], 2)] for w in output_words(plan, self.index())] if plan.captions else []
         music = [Path(m["music"]).name, round(self.music_volume(), 2)] if m.get("music") and m.get("use_music", True) else None
         if music and (d["music_start"] or d["music_levels"]):  # only then, so the key of an edit that has neither stays what it was

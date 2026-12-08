@@ -110,6 +110,84 @@ def test_a_wide_shot_shown_whole_has_no_zoom_and_claude_knows_it(index):
     assert "fit" in field["enum"] and "No zoom" in field["description"]
 
 
+def zooms(s):
+    return [x for p in s.zooms for x in (p.t, p.v)]
+
+
+# a zoom on the word that is said from 1.05 to 1.5: a quick move in, held for the word, and back out
+WORD = [{"t": 0.93, "v": 1.0}, {"t": 1.05, "v": 1.25}, {"t": 1.5, "v": 1.25}, {"t": 1.7, "v": 1.0}]
+
+
+def test_zoom_points_draw_a_zoom_that_changes_along_a_shot(index):
+    s = make_plan([seg(start=0.4, end=3.2, zoom="keys", zooms=WORD)], []).segments[0]
+    s.tidy_zoom()
+    assert zooms(s) == pytest.approx([0.93, 1, 1.05, 1.25, 1.5, 1.25, 1.7, 1]) and s.zoom_amount == 1.25
+    # not zoomed before the word, closer for all of it, and back afterwards
+    assert [s.zoom_at(0, t) for t in (0.4, 0.93, 1.05, 1.3, 1.5, 1.7, 3.0)] == pytest.approx([1, 1, 1.25, 1.25, 1.25, 1, 1])
+    # between two points the zoom moves at a steady pace to the eye: halfway there in time is halfway there in size
+    assert s.zoom_at(0, 0.99) == pytest.approx(1.25 ** 0.5) and s.zoom_at(0, 1.6) == pytest.approx(1.25 ** 0.5)
+    # with no second given, the part of the shot that has played says where on the line
+    assert s.zoom_at((1.3 - 0.4) / 2.8) == pytest.approx(1.25) and s.zoom_at(0) == 1 and s.zoom_at(1) == 1
+
+    # the shot is trimmed into the word: a point on the new edge keeps what is seen inside it the same
+    s.start, s.end = 1.2, 1.6
+    before = [s.zoom_at(0, t) for t in (1.2, 1.4, 1.55, 1.6)]
+    s.tidy_zoom()
+    assert zooms(s) == pytest.approx([1.2, 1.25, 1.5, 1.25, 1.6, 1.25 ** 0.5], abs=1e-3)
+    assert [s.zoom_at(0, t) for t in (1.2, 1.4, 1.55, 1.6)] == pytest.approx(before, abs=1e-3)
+
+    # what a plan can bring: points out of order, on top of each other, out of range, far too many,
+    # points that never zoom in, and points on a shot whose zoom is not drawn with points
+    messy = make_plan([seg(start=1, end=4, zoom="keys", zooms=[{"t": 3, "v": 9}, {"t": 2, "v": 0.2}, {"t": 2.005, "v": 2}, {"t": 9, "v": 1.5}]),
+                       seg(start=0, end=6, zoom="keys", zooms=[{"t": k * 0.05, "v": 1.1} for k in range(100)]),
+                       seg(start=4.7, end=6.4, zoom="keys", zooms=[{"t": 5, "v": 1}, {"t": 6, "v": 1}]),
+                       seg(start=4.7, end=6.4, zoom="keys"),
+                       seg(start=0.4, end=3.2, zoom="punch", zoom_amount=1.4, zooms=WORD)], [])
+    clean = sanitize(messy, index, snap=False)
+    assert zooms(clean.segments[0]) == pytest.approx([2, 1, 3, 3, 4, 3 * 0.5 ** (1 / 6)], abs=1e-3) and clean.segments[0].zoom_amount == 3
+    assert len(clean.segments[1].zooms) == 24 and clean.segments[1].zoom_amount == 1.1
+    assert [(x.zoom, x.zooms) for x in clean.segments[2:4]] == [("none", [])] * 2
+    assert (clean.segments[4].zoom, clean.segments[4].zoom_amount, clean.segments[4].zooms) == ("punch", 1.4, [])
+    # a wide shot shown whole has no zoom, drawn with points or not
+    whole = sanitize(make_plan([seg(start=0.4, end=3.2, reframe="fit", zoom="keys", zooms=WORD)], []), index, snap=False)
+    assert (whole.segments[0].zoom, whole.segments[0].zooms) == ("none", [])
+
+
+def test_a_revision_keeps_the_zoom_points_the_creator_placed(index):
+    flat = [x for p in WORD for x in (p["t"], p["v"])]
+    mine = sanitize(make_plan([seg(start=0.4, end=3.2, zoom="keys", zooms=WORD, zoom_x=0.3), seg(start=4.7, end=6.4)], []), index, snap=False)
+    # Claude shortens the shot and says nothing about its zoom: the points stay, and so does where the zoom closes in
+    silent = sanitize(make_plan([seg(start=0.4, end=2.05), seg(start=4.7, end=6.0)], []), index, keep=mine)
+    assert silent.segments[0].zoom == "keys" and zooms(silent.segments[0]) == pytest.approx(flat)
+    assert (silent.segments[0].zoom_amount, silent.segments[0].zoom_x) == (1.25, 0.3) and silent.segments[1].zoom == "none"
+    # "keys" with no points is not an answer about the points either
+    named = sanitize(make_plan([seg(start=0.4, end=3.2, zoom="keys")], []), index, keep=mine)
+    assert zooms(named.segments[0]) == pytest.approx(flat)
+    # a shot that is cut into the word keeps the zoom that is seen in what is left of it
+    cut = sanitize(make_plan([seg(start=0.4, end=1.3)], []), index, keep=mine, snap=False)
+    assert zooms(cut.segments[0]) == pytest.approx([0.93, 1, 1.05, 1.25, 1.3, 1.25])
+    # new points replace the old ones
+    drawn = sanitize(make_plan([seg(start=0.4, end=3.2, zoom="keys", zooms=[{"t": 1.6, "v": 1}, {"t": 2.0, "v": 1.5}])], []), index, keep=mine)
+    assert zooms(drawn.segments[0]) == pytest.approx([1.6, 1, 2.0, 1.5]) and drawn.segments[0].zoom_amount == 1.5
+    # and a zoom that is named is the answer: a plain zoom has no points, and "none" takes the zoom away
+    plain = sanitize(make_plan([seg(start=0.4, end=3.2, zoom="punch")], []), index, keep=mine)
+    assert (plain.segments[0].zoom, plain.segments[0].zooms, plain.segments[0].zoom_amount) == ("punch", [], 1.25)
+    off = sanitize(make_plan([seg(start=0.4, end=3.2, zoom="none")], []), index, keep=mine)
+    assert (off.segments[0].zoom, off.segments[0].zooms) == ("none", [])
+
+
+def test_claude_is_told_about_zoom_points():
+    from reelcut.director import SYSTEM
+    from reelcut.plan import EditPlan
+
+    assert '"keys"' in SYSTEM and "`zooms`" in SYSTEM and "on a word" in SYSTEM and "exactly as they are" in SYSTEM
+    defs = EditPlan.model_json_schema()["$defs"]
+    field = defs["Segment"]["properties"]
+    assert "keys" in field["zoom"]["enum"] and "keys" in field["zoom"]["description"]
+    assert "12.40" in field["zooms"]["description"] and set(defs["ZoomPoint"]["properties"]) == {"t", "v"}
+    assert "keys" not in defs["Layer"]["properties"]["zoom"]["enum"]      # what is over the picture has no zoom points
+
+
 def layer(**kw) -> dict:
     return {"kind": "clip", "clip_id": "c2", "start": 1.0, "end": 3.0, "at": 0.0, **kw}
 

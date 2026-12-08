@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from reelcut.plan import EditPlan
+from reelcut.plan import EditPlan, ZoomPoint
 from reelcut.project import LABEL_FIRST, LABEL_REVIEW, Project, valid_name
 
 from conftest import make_plan
@@ -38,6 +38,13 @@ def test_render_key_follows_what_is_seen_and_heard(project):
     # and so does the voice clean-up, each switch by itself
     clean, even = key(lambda pl: setattr(pl, "clean_voice", True)), key(lambda pl: setattr(pl, "even_voice", True))
     assert len({base, clean, even}) == 3
+    # zoom points are part of the picture; a shot that has none leaves no trace of them in the key
+    def points(pl, v=1.3):
+        s = pl.segments[0]
+        s.zoom, s.zooms = "keys", [ZoomPoint(t=s.start, v=1.0), ZoomPoint(t=s.start + 0.5, v=v)]
+
+    assert len({base, key(points), key(lambda pl: points(pl, 1.4))}) == 3
+    assert key(lambda pl: setattr(pl.segments[0], "zooms", [])) == base
 
 
 def test_render_key_sees_style_words_music_and_targets(project):

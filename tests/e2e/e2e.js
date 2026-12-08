@@ -1247,6 +1247,194 @@ const NAME = 'boker-bayam';
     check('with the voice clean-up off, the edit and the live view are what they were', (await project()).render_key === key0 && JSON.stringify(await sources()) === JSON.stringify(src0));
   }
 
+  // ---------------------------------------------------------------- zoom points: a zoom that changes along a piece, and a zoom on a word
+  {
+    const piece = (i) => page.evaluate((i) => { const s = S.plan.segments[i]; return { zoom: s.zoom, amount: s.zoom_amount, x: s.zoom_x, zooms: s.zooms, start: s.start, end: s.end }; }, i);
+    // second of the reel that shows second t of the footage of piece i
+    const reelAt = (i, t) => page.evaluate(([i, t]) => { const s = S.plan.segments[i]; return RC.timeline(S.plan)[i].start + (t - s.start) / (s.speed || 1); }, [i, t]);
+    // how much of the piece's 9:16 window is on screen at second t of its footage: 1 = all of it (no zoom), 0.8 = 125% closer
+    const part = async (i, t) => { await seek(await reelAt(i, t)); return page.evaluate(() => { const d = S.live.debug(); return d.shown.w / d.window.w; }); };
+    const lane = () => page.evaluate(() => ({ lanes: document.querySelectorAll('.track.h-zoom').length, drawn: document.querySelectorAll('.zclip:not(.plain)').length,
+      dots: document.querySelectorAll('.zclip .zpt').length, h: document.querySelector('#tl').clientHeight }));
+    const pick = async (i) => { await page.locator('.tclip').nth(i).click(); await tool('look'); await page.waitForSelector('#zoompts'); };
+    const dot = async (k) => { const b = await page.locator('.zclip:not(.plain) .zpt').nth(k).boundingBox(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; };
+    await page.keyboard.press('Escape');
+    await view('live');
+    // the first piece that has words said in it, and the last piece of the same file (Claude's zoom goes there)
+    const [i, j] = await page.evaluate(() => { const i = S.plan.segments.findIndex((s) => s.reframe !== 'fit' && wordsOf(s).length > 2); return [i, S.plan.segments.map((s) => s.clip_id).lastIndexOf(S.plan.segments[i].clip_id)]; });
+    await saved();
+    const was = [await piece(i), await piece(j)], keyWas = (await project()).render_key;
+    // no zoom on the piece yet; when there is one it closes in on the left of the picture, where a zoomed picture is easy to tell from a plain one
+    await page.evaluate((i) => edit((pl) => { pl.segments[i].zoom = 'none'; pl.segments[i].zoom_x = 0.15; }), i);
+    await saved();
+    const key0 = (await project()).render_key, lane0 = await lane();
+    check('there is no zoom lane while no piece has zoom points', i >= 0 && j > i && lane0.lanes === 0, JSON.stringify([i, j, lane0]));
+    await pick(i);
+    const w = await page.evaluate((i) => wordsOf(S.plan.segments[i])[1], i);
+    const chips = await page.locator('#zwords .chip').allInnerTexts();
+    check('the look tool offers the words said in the piece, for a zoom on one of them', chips.length > 2 && chips[1] === w.word && (await page.locator('#zwords .chip.on').count()) === 0, JSON.stringify(chips));
+
+    // ---- a zoom on a word
+    await page.locator('#zwords .chip').nth(1).click();
+    await page.waitForSelector('#zwords .chip.on');
+    let s = await piece(i);
+    const flat = (z) => z.map((q) => `${q.t}:${q.v}`).join(' ');
+    const r2 = (x) => Math.round(x * 100) / 100;
+    const word = `${r2(w.start - 0.12)}:1 ${r2(w.start)}:1.25 ${r2(w.end)}:1.25 ${r2(w.end + 0.2)}:1`;
+    check('a click on a word draws the zoom with points: in just before the word, held for it, and back out',
+      s.zoom === 'keys' && s.amount === 1.25 && flat(s.zooms) === `${s.start}:1 ${word} ${s.end}:1`, flat(s.zooms));
+    const lane1 = await lane();
+    check('the zoom lane appears in the timeline, with the line of the piece and a dot for every point',
+      lane1.lanes === 1 && lane1.drawn === 1 && lane1.dots === s.zooms.length && lane1.h > lane0.h + 30, JSON.stringify([lane0, lane1]));
+    check('the word is marked, and the zoom is named "points"', (await page.locator('#zwords .chip.on').innerText()) === w.word
+      && (await page.locator('.tbody .segc button.on:has-text("נקודות")').count()) === 1 && (await page.locator('#zptsrow').innerText()).includes(`${s.zooms.length} נקודות זום`));
+    const mid = (w.start + w.end) / 2;
+    const seen = [await part(i, w.start - 0.3), await part(i, w.start - 0.06), await part(i, mid), await part(i, w.end + 0.1), await part(i, w.end + 0.4)];
+    check('the live view is not zoomed before the word, moves in, holds 125% for the word, and moves back out',
+      Math.abs(seen[0] - 1) < 0.004 && Math.abs(seen[1] - 1 / Math.sqrt(1.25)) < 0.012 && Math.abs(seen[2] - 0.8) < 0.004 && Math.abs(seen[3] - 1 / Math.sqrt(1.25)) < 0.012
+      && Math.abs(seen[4] - 1) < 0.004, JSON.stringify(seen));
+    await saved();
+    let pr = await project();
+    check('the points are saved with the edit, and a video made before them is no longer up to date',
+      pr.plan.segments[i].zoom === 'keys' && flat(pr.plan.segments[i].zooms) === flat(s.zooms) && pr.render_key !== key0);
+    await shot('13e-zoom-word');
+
+    // ---- a point is dragged: the picture answers while it moves
+    await seek(await reelAt(i, mid));
+    const want = await page.evaluate(() => Math.exp(Math.log(1.25) + 10 / ((laneH('zoom') - 3) / Math.log(zoomTop(S.plan)))));
+    let d = await dot(2);                                  // the point on the word's first moment
+    await page.mouse.move(d.x, d.y);
+    await page.mouse.down();
+    await page.mouse.move(d.x, d.y - 10, { steps: 5 });
+    const held = await page.evaluate((i) => { const q = S.live.debug(); return { part: q.shown.w / q.window.w, tip: (document.querySelector('.lptip') || {}).textContent || '', v: S.plan.segments[i].zooms[2].v }; }, i);
+    await page.mouse.up();
+    const dragged = await piece(i);
+    check('dragging a point up brings the picture closer there, and the picture answers while it is held',
+      Math.abs(dragged.zooms[2].v - want) < 0.02 && dragged.zooms[2].t === s.zooms[2].t && dragged.amount === dragged.zooms[2].v && held.tip.includes('%')
+      && Math.abs(held.part - 1 / Math.sqrt(held.v * 1.25)) < 0.006, JSON.stringify([want, dragged.zooms[2], held]));
+    await page.keyboard.press('Control+KeyZ');
+    check('one ⌘Z puts the point back', flat((await piece(i)).zooms) === flat(s.zooms));
+    // a double click on the line adds a point where the line is, and a double click on a point removes it
+    const blk = await page.locator('.zclip:not(.plain)').first().boundingBox();
+    await page.mouse.dblclick(blk.x + blk.width * 0.85, blk.y + blk.height / 2);
+    await page.waitForTimeout(200);
+    const added = await piece(i), tNew = r2(s.start + 0.85 * (s.end - s.start));
+    const kNew = added.zooms.findIndex((q) => Math.abs(q.t - tNew) < 0.04);
+    check('a double click on the line adds a point on it', added.zooms.length === s.zooms.length + 1 && kNew >= 0 && added.zooms[kNew].v === 1, flat(added.zooms));
+    d = await dot(kNew);
+    await page.mouse.dblclick(d.x, d.y);
+    await page.waitForTimeout(200);
+    check('a double click on a point removes it', flat((await piece(i)).zooms) === flat(s.zooms), flat((await piece(i)).zooms));
+    // a point where the playhead stands
+    const tHead = r2(w.end + 0.6);
+    await seek(await reelAt(i, tHead));
+    await page.click('#zpt-add');
+    await page.waitForTimeout(200);
+    const atHead = await piece(i);
+    check('the button puts a point where the playhead stands', atHead.zooms.length === s.zooms.length + 1 && atHead.zooms.some((q) => Math.abs(q.t - tHead) < 0.011 && q.v === 1), flat(atHead.zooms));
+    await page.click('#zpt-add');
+    check('and says so when a point is already there', (await toastText()).includes('כבר יש נקודת זום') && (await piece(i)).zooms.length === atHead.zooms.length);
+    await page.keyboard.press('Control+KeyZ');
+
+    // ---- the piece is cut inside the word: both halves keep the zoom that was seen
+    const n0 = await clips();
+    await seek(await reelAt(i, mid));
+    await page.evaluate(() => document.activeElement.blur());
+    await page.keyboard.press('KeyS');
+    await page.waitForTimeout(200);
+    const [a, b] = [await piece(i), await piece(i + 1)];
+    check('a piece cut inside the word becomes two pieces with zoom points, joined at the cut',
+      (await clips()) === n0 + 1 && a.zoom === 'keys' && b.zoom === 'keys' && a.zooms[a.zooms.length - 1].v === 1.25 && Math.abs(a.zooms[a.zooms.length - 1].t - a.end) < 0.011
+      && b.zooms[0].v === 1.25 && Math.abs(b.zooms[0].t - b.start) < 0.011 && (await lane()).drawn === 2, `${flat(a.zooms)} | ${flat(b.zooms)}`);
+    const cutSeen = [await part(i, w.start - 0.3), await part(i, mid - 0.05), await part(i + 1, mid + 0.05), await part(i + 1, w.end + 0.4)];
+    check('and the picture is as close as it was on both sides of the cut', Math.abs(cutSeen[0] - 1) < 0.004 && Math.abs(cutSeen[1] - 0.8) < 0.004 && Math.abs(cutSeen[2] - 0.8) < 0.004 && Math.abs(cutSeen[3] - 1) < 0.004, JSON.stringify(cutSeen));
+    await page.keyboard.press('Control+KeyZ');
+    check('one ⌘Z joins them again', (await clips()) === n0 && flat((await piece(i)).zooms) === flat(s.zooms));
+
+    // ---- a plain zoom takes the points away, and they are one ⌘Z away
+    await pick(i);
+    await page.click('.tbody .segc button:has-text("קירוב")');
+    await page.waitForTimeout(200);
+    const plain = await piece(i), lane2 = await lane();
+    check('choosing a plain zoom removes the points and the lane, and keeps how close it was', plain.zoom === 'punch' && plain.zooms.length === 0 && plain.amount === 1.25 && lane2.lanes === 0 && lane2.h === lane0.h, JSON.stringify([plain, lane2]));
+    await page.keyboard.press('Control+KeyZ');
+    check('⌘Z brings the points back', flat((await piece(i)).zooms) === flat(s.zooms) && (await lane()).lanes === 1);
+
+    // ---- how close: the slider moves the whole drawing, and keeps its shape
+    await pick(i);
+    const zs = await page.locator('#zoomamt').boundingBox();
+    const zAt = (v) => zs.x + zs.width * (1 - (v - 1.05) / 1.95);
+    await page.mouse.move(zAt(1.25), zs.y + zs.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(zAt(1.5), zs.y + zs.height / 2, { steps: 4 });
+    await page.mouse.move(zAt(1.8), zs.y + zs.height / 2, { steps: 4 });
+    await page.mouse.up();
+    const closer = await piece(i), big = closer.amount;
+    check('the amount slider brings every point closer in proportion, and leaves them where they are in time',
+      big > 1.65 && big < 1.95 && closer.zooms.map((q) => q.t).join() === s.zooms.map((q) => q.t).join()
+      && closer.zooms.every((q, k) => q.v === (s.zooms[k].v > 1 ? big : 1)), flat(closer.zooms));
+    await page.focus('#zoomamt');
+    await page.keyboard.press('Control+KeyZ');
+    check('one ⌘Z brings the drawing back', flat((await piece(i)).zooms) === flat(s.zooms));
+    await page.keyboard.press('Control+Shift+KeyZ');
+    check('and ⌘⇧Z brings the closer one again', flat((await piece(i)).zooms) === flat(closer.zooms));
+    await page.evaluate(() => document.activeElement.blur());
+
+    // ---- Claude knows zoom points: it draws a zoom on a word of another piece, and the creator's points stay as they are
+    await tool('chat');
+    await page.fill('.composer textarea', 'תעשה זום על המילה החשובה בקטע האחרון');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.msg.ai:has-text("זום על המילה")', { timeout: 60000 });
+    await page.waitForFunction((j) => S.plan.segments[j] && S.plan.segments[j].zoom === 'keys', j, { timeout: 20000 });
+    const [mine, theirs] = [await piece(i), await piece(j)];
+    const t0 = theirs.start + 0.4;
+    check('Claude, told about zoom points, draws a zoom on a word with them',
+      (await page.locator('.msg.ai').last().innerText()).includes('הוספתי זום על המילה') && theirs.amount === 1.5
+      && flat(theirs.zooms) === `${r2(t0 - 0.12)}:1 ${r2(t0)}:1.5 ${r2(t0 + 0.4)}:1.5 ${r2(t0 + 0.6)}:1`, flat(theirs.zooms));
+    check('and the points the creator drew are still there, though Claude said nothing about them', mine.zoom === 'keys' && flat(mine.zooms) === flat(closer.zooms) && (await lane()).drawn === 2, flat(mine.zooms));
+
+    // ---- the video is made with the same zoom the live view shows
+    await page.evaluate(() => doRender(true));
+    await idle();
+    pr = await project();
+    const url = `${pr.outputs.preview.url}?v=${pr.outputs.preview.mtime}`;
+    await view('live');
+    const tw = await reelAt(i, mid), tb = await reelAt(i, w.start - 0.3), tc = await reelAt(j, t0 + 0.2);
+    await seek(tw);
+    const wordLive = await liveColours(), wordFile = await fileColours(url, tw);
+    await seek(tb);
+    const beforeLive = await liveColours(), beforeFile = await fileColours(url, tb);
+    await seek(tc);
+    const claudeLive = await liveColours(), claudeFile = await fileColours(url, tc);
+    check('the rendered video is fresh, and at the word its picture is the zoomed picture of the live view', pr.outputs.preview.key === pr.render_key && apart(wordLive, wordFile) < 8,
+      `${apart(wordLive, wordFile).toFixed(1)} levels apart`);
+    check('before the word both show the picture that is not zoomed', apart(beforeLive, beforeFile) < 8, `${apart(beforeLive, beforeFile).toFixed(1)} levels apart`);
+    check('and so on the word Claude zoomed on', apart(claudeLive, claudeFile) < 12, `${apart(claudeLive, claudeFile).toFixed(1)} levels apart`);
+    await shot('13f-zoom-lane');
+
+    // ---- the points are removed: the lane goes, and the edit is what it was
+    await pick(j);
+    await page.click('#zpts-clear');
+    await pick(i);
+    await page.click('#zpts-clear');
+    await page.waitForFunction(() => !document.querySelector('.track.h-zoom'));
+    await seek(tw);
+    const offLive = await liveColours();
+    await seek(tc);
+    const offClaude = await liveColours();
+    check('without the points the live picture is no longer the zoomed picture of that video', apart(offLive, wordFile) > 2 * apart(wordLive, wordFile) && apart(offClaude, claudeFile) > 2 * apart(claudeLive, claudeFile),
+      `${apart(offLive, wordFile).toFixed(1)} and ${apart(offClaude, claudeFile).toFixed(1)} levels apart`);
+    await saved();
+    const lane3 = await lane();
+    pr = await project();
+    check('with the zoom points removed the lane is gone, and the pieces have no zoom', lane3.lanes === 0 && lane3.h === lane0.h
+      && [i, j].every((k) => pr.plan.segments[k].zoom === 'none' && pr.plan.segments[k].zooms.length === 0), JSON.stringify(lane3));
+    // all that is left of them is how close they were; with that put back, the edit is the edit from before the points
+    await page.evaluate(([i, j, was]) => edit((pl) => [i, j].forEach((k, n) => Object.assign(pl.segments[k], { zoom: was[n].zoom, zoom_amount: was[n].amount, zoom_x: was[n].x, zooms: was[n].zooms }))), [i, j, was]);
+    await saved();
+    check('and nothing else of them is left in the edit', (await project()).render_key === keyWas);
+  }
+
   // ---------------------------------------------------------------- post: CSV import, learning, export
   await tool('post');
   await page.setInputFiles('#csvfile', `${MEDIA}/posts.csv`);
