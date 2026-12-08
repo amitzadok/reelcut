@@ -193,6 +193,20 @@
       });
     return out;
   }
+  /* Which audio element of its file plays each sound (an effect, a voice-over): sounds of one file that are
+     heard together, or right after one another, get different ones; the rest share. */
+  function soundSlots(pl) {
+    const out = [], free = {};   // free[file][slot]: when that element is done with its last sound
+    (pl.sounds || []).map((x, k) => [x, k]).sort((a, b) => a[0].at - b[0].at)
+      .forEach(([x, k]) => {
+        const f = (free[x.file] = free[x.file] || []);
+        let n = f.findIndex((t) => t + 0.6 <= x.at);
+        if (n < 0) n = f.length;
+        f[n] = x.at + RC.soundDur(x);
+        out[k] = n;
+      });
+    return out;
+  }
   // one element per raw clip, and a second one where two neighbouring pieces come from the same clip
   function slots(pl) {
     const out = [];
@@ -200,7 +214,7 @@
     return out;
   }
   const math = { cropWindow, followsSubject, showsWhole, fitHeight, blur5, backdrop, BACK_W, BACK_H, along, zoomAt, zoomRect, zoomFocus, stretch, layout, fades, duck, pose, slots,
-    layerBox, boxOf, layerSpan, layerAlpha, layerSeg, layerSlots, cornerAlpha, cornerRadius, FPS, KINDS, LOOKS };
+    layerBox, boxOf, layerSpan, layerAlpha, layerSeg, layerSlots, soundSlots, cornerAlpha, cornerRadius, FPS, KINDS, LOOKS };
 
   // ================================================================== the shader
   const VERT = "attribute vec2 pos; varying vec2 v; void main() { v = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5); gl_Position = vec4(pos, 0.0, 1.0); }";
@@ -339,6 +353,10 @@ void main() {
     let events = [], evShown = -2, ovEls = [], k = 1;
     const pool = new Map();   // "clip#slot" -> {el, tex, texT, gain, ...}
     let mus = null;           // the music: {el, gain, src}
+    // effects and voice-over: the sounds of the plan, the project's sound files (name -> {url, duration}), which element plays each
+    let sounds = [], sinfo = {}, sslot = [];
+    const spool = new Map();  // "file#slot" -> {el, gain, bus, ...}
+    let hushed = false;       // nothing is heard (a voice-over is being recorded over the picture)
     let ac, master = null, voice = null, analyser = null, abuf = null, duckNow = 1;
     const frames = new Map(); // how a piece is framed: key -> {done, points, focus} (null while the server works)
     let frameTimer = 0, frameBusy = 0;
@@ -399,11 +417,13 @@ void main() {
     function fit() { k = (el.clientWidth || 270) / W; txt.style.transform = `scale(${k})`; }
 
     // ---------------------------------------------------------------- media elements
+    // isMusic: true for the music (it loops), "sound" for an effect or a voice-over, nothing for footage
     function media(key, src, isMusic) {
       const m = doc.createElement(isMusic ? "audio" : "video");
       m.preload = "auto"; m.playsInline = true; m.setAttribute("playsinline", ""); m.disableRemotePlayback = true;
-      if (isMusic) m.loop = true;
-      const e = { key, el: m, src, tex: null, texT: -1e9, gain: null, primed: false, aim: null, pre: -1, live: false, failed: false, isMusic: !!isMusic, used: 0 };
+      if (isMusic === true) m.loop = true;
+      const e = { key, el: m, src, tex: null, texT: -1e9, gain: null, primed: false, aim: null, pre: -1, live: false, failed: false, isMusic: isMusic === true, used: 0,
+        bus: isMusic ? "master" : "voice" };
       const again = () => { if (dead) return; if (!playing && e.aim != null) aim(e, e.aim); queueDraw(); setTimeout(queueDraw, 70); };
       m.addEventListener("loadedmetadata", again);
       m.addEventListener("loadeddata", again);
@@ -431,6 +451,22 @@ void main() {
         }
         e = media(key, src, false);
         pool.set(key, e);
+      }
+      e.used = performance.now();
+      return e;
+    }
+    const soundKey = (q) => `${sounds[q].file}#${sslot[q] || 0}`;
+    // the element that plays sound q (made when first needed), or null when its file is not known
+    function soundElem(q) {
+      const src = (sinfo[sounds[q].file] || {}).url;
+      if (!src) return null;
+      const key = soundKey(q);
+      let e = spool.get(key);
+      if (e && e.src !== src) { drop(e); spool.delete(key); e = null; }
+      if (!e) {
+        if (spool.size >= 24) { const old = [...spool.values()].sort((x, y) => x.used - y.used)[0]; drop(old); spool.delete(old.key); }
+        e = media(key, src, "sound");
+        spool.set(key, e);
       }
       e.used = performance.now();
       return e;
@@ -469,6 +505,7 @@ void main() {
         analyser = ac.createAnalyser(); analyser.fftSize = 1024; voice.connect(analyser);
         abuf = new Float32Array(analyser.fftSize);
         for (const e of pool.values()) wire(e);
+        for (const e of spool.values()) wire(e);
         if (mus) wire(mus);
       } catch { ac = null; }
       return ac;
@@ -479,8 +516,15 @@ void main() {
       try {
         const node = ac.createMediaElementSource(e.el);
         e.gain = ac.createGain(); e.gain.gain.value = 0; e.level = 0;
-        node.connect(e.gain); e.gain.connect(e.isMusic ? master : voice);
+        node.connect(e.gain); e.gain.connect(e.bus === "master" ? master : voice);
       } catch { e.gain = null; }
+    }
+    /* Where a sound goes: an effect straight out, like the music; a voice-over with what is said in the
+       pieces, so that the music hears it and goes quieter under it (as the renderer's mix does). */
+    function route(e, bus) {
+      if (e.bus === bus) return;
+      e.bus = bus;
+      if (e.gain) { try { e.gain.disconnect(); e.gain.connect(bus === "master" ? master : voice); } catch {} }
     }
     function level(e, v) {
       v = Math.max(0, v);
@@ -489,7 +533,7 @@ void main() {
     }
     // Safari lets an element start by itself only after it was started once inside a click
     function prime() {
-      const all = [...pool.values()].concat(mus ? [mus] : []);
+      const all = [...pool.values(), ...spool.values()].concat(mus ? [mus] : []);
       for (const e of all) {
         wire(e);
         if (e.hushed) { e.hushed = false; e.primed = false; if (e.gain) e.el.muted = false; }
@@ -856,6 +900,7 @@ void main() {
       }
       for (const e of pool.values()) if (!need.has(e)) { e.live = false; e.aim = null; e.pre = -1; if (!e.el.paused) e.el.pause(); }
       if (mus && !mus.el.paused) mus.el.pause();
+      for (const e of spool.values()) { e.live = false; e.pre = -1; if (!e.el.paused) e.el.pause(); }
       queueDraw();
     }
 
@@ -932,14 +977,37 @@ void main() {
         const on = !m.paused && m.currentTime >= L.start - 0.005;
         live.set(x, on && heard ? (L.volume ?? 1) * layerAlpha(L, T - sp.start, sp.end - sp.start) : 0);
       }
-      const fd = fades(pl, total, T), own = master ? 1 : fd.sound;   // without Web Audio every element carries the fade itself
+      const fd = fades(pl, total, T), out = hushed ? 0 : fd.sound, own = master ? 1 : out;   // without Web Audio every element carries the fade itself
       for (const x of pool.values()) {
         if (live.has(x)) level(x, live.get(x) * own);
         else if (x.live) { x.live = false; x.pre = -1; level(x, 0); if (!x.el.paused) x.el.pause(); }
         else level(x, 0);
       }
-      if (master) master.gain.setTargetAtTime(fd.sound, ac.currentTime, 0.01);
-      tickMusic(fd.sound);
+      // effects and voice-over: each follows the clock from its own moment, and is on its mark before it
+      const heard = new Map();
+      for (let q = 0; q < sounds.length; q++) {
+        const x = sounds[q], st = x.at, en = Math.min(st + RC.soundDur(x), total);
+        if (T >= en || st - T > 4) continue;
+        const e2 = soundElem(q);
+        if (!e2 || e2.failed || heard.has(e2)) continue;   // an element plays one sound at a time: the earlier one
+        route(e2, x.kind === "voice" ? "voice" : "master");
+        const id = "S" + q, m = e2.el;
+        if (T < st) { lead(e2, id, x.start, 1, st - T); heard.set(e2, 0); continue; }
+        const wantq = x.start + (T - st);
+        e2.live = true; e2.aim = null;
+        if (m.readyState >= 2 && !m.seeking && !m.ended) {
+          if (m.paused && e2.pre !== id && Math.abs(m.currentTime - wantq) > 0.04) m.currentTime = clamp(wantq, 0, isFinite(m.duration) ? m.duration : wantq);
+          else follow(e2, wantq, 1);
+        }
+        e2.pre = id;
+        heard.set(e2, !m.paused ? RC.soundLevelAt(x, T - st) : 0);
+      }
+      for (const x of spool.values()) {
+        if (heard.has(x)) level(x, heard.get(x) * own);
+        else { x.live = false; x.pre = -1; level(x, 0); if (!x.el.paused) x.el.pause(); }
+      }
+      if (master) master.gain.setTargetAtTime(out, ac.currentTime, 0.01);
+      tickMusic(out);
 
       if (stuck) { if (!waitSince) waitSince = now; } else waitSince = 0;
       const w = !!waitSince && now - waitSince > 350;
@@ -1026,8 +1094,10 @@ void main() {
       // every element is made now, inside the click, so that it may start by itself later (see prime)
       for (const q of lorder.filter((q) => spans[q].end > T).slice(0, 3)) layerElem(q);
       for (let i = layout(pl, tl, T).a; i < pl.segments.length && pool.size < 10; i++) elemFor(i);
+      sounds.map((x, q) => q).filter((q) => sounds[q].at + RC.soundDur(sounds[q]) > T).sort((a, b) => sounds[a].at - sounds[b].at).slice(0, 12).forEach(soundElem);
       prime();
       for (const e of pool.values()) e.pre = -1;
+      for (const e of spool.values()) e.pre = -1;
       jump = true;
       playing = true; waiting = false; waitSince = 0; lastNow = performance.now(); duckNow = 1;
       state();
@@ -1039,17 +1109,19 @@ void main() {
       cancelAnimationFrame(raf); raf = 0;
       for (const e of pool.values()) { e.live = false; e.pre = -1; level(e, 0); if (!e.el.paused) e.el.pause(); }
       if (mus) { mus.live = false; level(mus, 0); if (!mus.el.paused) mus.el.pause(); }
+      for (const e of spool.values()) { e.live = false; e.pre = -1; level(e, 0); if (!e.el.paused) e.el.pause(); }
       if (!atEnd) cue();
       state();
     }
     function seek(t) {
       T = clamp(t, 0, total);
-      if (playing) { jump = true; for (const e of pool.values()) e.pre = -1; }
+      if (playing) { jump = true; for (const e of pool.values()) e.pre = -1; for (const e of spool.values()) e.pre = -1; }
       else cue();
       drawTexts();
     }
     /* d: {plan, clips (the words), info (display size of every clip), style, targets, music: {on, volume},
-           images: {name: {w, h, url}} (the uploaded images a layer can show)} */
+           images: {name: {w, h, url}} (the uploaded images a layer can show),
+           sounds: {name: {url, duration}} (the project's sound files, for the plan's effects and voice-over)} */
     function setEdit(d) {
       pl = d.plan; clips = d.clips || {}; info = d.info || {}; style = d.style; targets = d.targets || {};
       music = d.music || { on: false, volume: 0.35 };
@@ -1060,6 +1132,9 @@ void main() {
       lsegs = layers.map((L) => (L.kind === "image" ? null : layerSeg(L)));
       spans = layers.map((L) => layerSpan(L, total));
       lorder = layers.map((L, q) => q).filter((q) => spans[q] && layers[q].kind !== "image").sort((x, y) => spans[x].start - spans[y].start);
+      sounds = (pl && pl.sounds) || []; sinfo = d.sounds || {}; sslot = pl ? soundSlots(pl) : [];
+      const inUse = new Set(sounds.map((x, q) => soundKey(q)));
+      for (const [key, e] of spool) if (!inUse.has(key)) { drop(e); spool.delete(key); }
       T = clamp(T, 0, total);
       buildTexts();
       askFraming();
@@ -1084,6 +1159,8 @@ void main() {
       for (const p of pics.values()) if (p.tex && gl) gl.deleteTexture(p.tex);
       pics.clear();
       if (mus) drop(mus);
+      for (const e of spool.values()) drop(e);
+      spool.clear();
       poolEl.remove(); el.remove();
       if (ac) ac.close().catch(() => {});
     }
@@ -1103,6 +1180,9 @@ void main() {
         time: T, total, playing, waiting, webgl: !!gl, looks: lutOk, layout: lay,
         elements: [...pool.values()].map((e) => ({ key: e.key, t: e.el.currentTime, paused: e.el.paused, ready: e.el.readyState, level: e.level ?? 0, rate: e.el.playbackRate, failed: e.failed })),
         music: mus ? { t: mus.el.currentTime, paused: mus.el.paused, level: mus.level ?? 0, duck: duckNow } : null,
+        // every effect and voice-over of the plan: where its element is, how loud, and where it goes ("voice": the music ducks under it)
+        sounds: sounds.map((x, q) => { const e = spool.get(soundKey(q)); return e ? { t: e.el.currentTime, paused: e.el.paused, ready: e.el.readyState, level: e.level ?? 0, bus: e.bus } : null; }),
+        hushed,
         audio: ac ? ac.state : "none",
         caption: evShown >= 0 ? { words: events[evShown].words, hi: events[evShown].hi, dir: capEl.dir, shift: events[evShown].shift || 0 } : null,
         texts: ovEls.filter((o) => !o.el.hidden).map((o) => o.o.text),
@@ -1119,6 +1199,8 @@ void main() {
     }
     fit();
     return { el, play, pause: () => pause(false), toggle: () => (playing ? pause(false) : play()), seek, setEdit, setSources, destroy, pixels, debug, textRect, redraw: queueDraw,
+      // hush(true): the picture plays on and nothing is heard, while a voice-over is recorded over it
+      hush: (on) => { hushed = !!on; if (master && ac) master.gain.setTargetAtTime(hushed ? 0 : fades(pl, total, T).sound, ac.currentTime, 0.01); },
       get time() { return T; }, get playing() { return playing; }, get waiting() { return waiting; }, get total() { return total; } };
   }
 

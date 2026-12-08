@@ -9,6 +9,9 @@ transition's duration, so the reel gets shorter by that much.
 
 A `Layer` is shown over the main picture while the segments (and their sound) go on underneath:
 footage over speech, a picture inside the picture, a logo. Its `at` is on the output timeline.
+
+A `Sound` is heard on top of the reel's own sound: an effect, or a voice-over the creator recorded.
+Its `at` is on the output timeline as well.
 """
 from __future__ import annotations
 
@@ -242,6 +245,59 @@ class Layer(BaseModel):
             self.keep_audio, self.start, self.look = False, 0.0, "none"
 
 
+MAX_SOUNDS = 40
+SOUND_MIN = 0.1   # a sound is heard for at least this long, seconds
+SOUND_FADE = 3.0  # the longest fade in or out of a sound, seconds
+
+
+class Sound(BaseModel):
+    file: str = Field(description="Name of a sound of this project, from the list of uploaded sounds")
+    kind: Literal["effect", "voice"] = Field(default="effect", description=(
+        "effect: a short sound on a moment (a whoosh on a cut, a click, a ding). "
+        "voice: a voice-over the creator recorded; the music goes quieter under it, as it does under speech"))
+    at: float = Field(default=0.0, description=(
+        "Output-timeline second at which the sound starts. Keep it as it is on sounds already in the plan"))
+    over_clip: Optional[str] = Field(default=None, description=(
+        "For a sound you add: the clip id of the footage (a segment's clip) that is on screen when the sound starts. "
+        "Together with `over_time` it replaces `at`, which is then worked out for you"))
+    over_time: Optional[float] = Field(default=None, description=(
+        "For a sound you add: the second in `over_clip` (source time, from the transcript) at which the sound starts"))
+    start: float = Field(default=0.0, description="In-point in the sound file, seconds (0 = from its beginning)")
+    end: float = Field(default=600.0, description=(
+        "Out-point in the sound file, seconds. Larger than the file's length = to its end"))
+    volume: float = Field(default=1.0, description="How loud it is, 1.0 = as loud as the file (0-2)")
+    fade: float = Field(default=0.0, description="Seconds it takes to fade in and to fade out; 0 = it starts and stops at once (0-3)")
+
+    def out_duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+    def level_at(self, t: float) -> float:
+        """How loud the sound is `t` seconds after it started: its volume, less inside its fades."""
+        d, f = self.out_duration(), min(self.fade, self.out_duration() / 2)
+        if t < 0 or t >= d:
+            return 0.0
+        return self.volume * (1.0 if f <= 1e-6 else max(0.0, min(1.0, t / f, (d - t) / f)))
+
+    def tidy(self, length: Optional[float] = None) -> None:
+        """Values in range; `length`: how long the file is, when known. timing.js (tidySound) does the same."""
+        ok = lambda v, d: v if isinstance(v, (int, float)) and v == v else d  # noqa: E731
+        top = length if length and length > 0 else 3600.0
+        self.start = round(min(max(0.0, ok(self.start, 0.0)), max(0.0, top - SOUND_MIN)), 3)
+        self.end = round(min(max(self.start + SOUND_MIN, ok(self.end, top)), max(top, self.start + SOUND_MIN)), 3)
+        self.at = round(max(0.0, ok(self.at, 0.0)), 3)
+        self.volume = round(min(2.0, max(0.0, ok(self.volume, 1.0))), 3)
+        self.fade = round(min(SOUND_FADE, max(0.0, ok(self.fade, 0.0))), 2)
+
+    def fit(self, total: float) -> bool:
+        """Keep the sound inside a reel of `total` seconds: it starts in it and stops with it at the
+        latest. False when nothing of it is left to hear. timing.js (fitSound) does the same."""
+        if self.at > total - SOUND_MIN + 1e-6:
+            return False
+        if self.at + self.out_duration() > total + 1e-6:
+            self.end = round(self.start + (total - self.at), 3)
+        return self.out_duration() >= SOUND_MIN - 1e-6
+
+
 TEXT_SCALE = (0.4, 3.0)   # how far a text's letters can be made smaller or larger than its style's
 TEXT_EDGE = (0.02, 0.98)  # the middle of a text placed by hand stays inside the frame
 HEX_COLOUR = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -292,6 +348,9 @@ class EditPlan(BaseModel):
     layers: List[Layer] = Field(default_factory=list, description=(
         "What is shown OVER the main picture while the segments and their sound go on underneath: "
         "B-roll over speech, a picture inside the picture, a logo. Empty for a reel that needs none"))
+    sounds: List[Sound] = Field(default_factory=list, description=(
+        "Sounds heard on top of the reel's own sound: effects and voice-over, from the sound files the creator "
+        "uploaded or recorded in the editor. Empty for a reel that has none"))
     captions: bool = Field(description="Burn word-by-word subtitles of the speech")
     music_mood: Optional[str] = Field(
         description="Suggested music mood, or null if the reel should rely on its own sound")

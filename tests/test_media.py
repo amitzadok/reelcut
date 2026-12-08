@@ -450,6 +450,37 @@ def test_the_song_starts_where_the_creator_chose_and_follows_its_level_points(fo
     assert high_drawn(2.6) < 0.02 * high(0.8)
 
 
+def test_effects_and_voice_over_are_heard_where_the_plan_puts_them(footage, index, tmp_path):
+    """A silent piece of 5 seconds. The effect is a 2500 Hz tone, the voice-over a 600 Hz one, the music a 1000 Hz one."""
+    proj = tmp_path / "proj"
+    (proj / "sounds").mkdir(parents=True)
+    ff("-f", "lavfi", "-i", "sine=frequency=2500:duration=1", str(proj / "sounds" / "ding.wav"))
+    ff("-f", "lavfi", "-i", "sine=frequency=600:duration=3", str(proj / "sounds" / "voice.wav"))
+    music = tmp_path / "music.wav"
+    ff("-f", "lavfi", "-i", "sine=frequency=1000:duration=6", str(music))
+    sounds = [{"file": "ding.wav", "at": 0.5, "start": 0.2, "end": 0.6},                        # 0.4 seconds of it, from 0.5
+              {"file": "ding.wav", "at": 2.8, "end": 0.4, "volume": 0.25},
+              {"file": "voice.wav", "kind": "voice", "at": 1.2, "end": 1.0, "fade": 0.4},
+              {"file": "ding.wav", "at": 3.2, "end": 9.0},                                      # longer than its file: to the file's end
+              {"file": "gone.wav", "at": 0.1, "end": 1.0}]                                      # the file is missing: left out
+    plan = make_plan([seg("c1", 0.0, 5.0, keep_audio=False)], [], captions=False, sounds=sounds)
+    lines = []
+    out = render(plan, index, proj, tmp_path / "sounds.mp4", preview=True, log=lines.append)
+    assert any("gone.wav" in line for line in lines)
+    ding, voice = tone_over_time(out, 2500), tone_over_time(out, 600)
+    assert ding(0.6) > 30 * ding(0.3) and ding(0.7) > 30 * ding(1.0)                           # from 0.5 to 0.9, and only then
+    assert ding(2.9) / ding(0.6) == pytest.approx(0.25, abs=0.03)                               # a quarter as loud
+    assert ding(3.9) == pytest.approx(ding(0.6), rel=0.05) and ding(4.4) < ding(0.6) / 30      # one second of it: all the file has
+    # the voice comes up over 0.4 seconds, is all there in the middle, and is gone after its second
+    assert voice(1.7) > 30 * voice(0.9) and voice(2.4) < voice(1.7) / 30
+    assert voice(1.2) / voice(1.7) == pytest.approx(0.125, abs=0.06) and voice(2.1) / voice(1.7) == pytest.approx(0.125, abs=0.06)
+    # with music: it goes quieter under the voice, as under speech, and stays as it is under an effect
+    out = render(plan, index, proj, tmp_path / "sounds_music.mp4", music=music, preview=True, log=lambda line: None, music_volume=0.5)
+    song = tone_over_time(out, 1000)
+    assert song(1.8) < 0.6 * song(1.0) and song(0.7) == pytest.approx(song(0.3), rel=0.08)
+    assert tone_over_time(out, 2500)(0.6) > 30 * tone_over_time(out, 2500)(0.3)
+
+
 def loudness_over_time(path, win=0.1):
     """RMS of a finished video's sound in windows of `win` seconds, and its loudness in LUFS."""
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "s16le", "-ac", "1", "-ar", "48000", "-"],

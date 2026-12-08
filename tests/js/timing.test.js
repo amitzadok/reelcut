@@ -259,6 +259,37 @@ const tests = {
     assert.deepEqual([cut.music_start, cut.music_levels], [0, [{ t: 0, v: 1 }, { t: 2, v: 0.5 }]]);
   },
 
+  "effects and voice-over stay on the picture they start over"() {
+    // shot A is 0-2 of the reel, shot B 2-5. A whoosh on the cut into B, a ding inside A, a voice-over across both
+    const a = seg("c1", 0, 2), b = seg("c2", 1, 4);
+    const snd = (file, at, end, extra) => Object.assign({ file, kind: "effect", at, start: 0, end, volume: 1, fade: 0 }, extra);
+    const whoosh = snd("whoosh.m4a", 2, 0.6), ding = snd("ding.m4a", 0.5, 0.4), voice = snd("voice.m4a", 1, 3.5, { kind: "voice" });
+    const pl = Object.assign(plan([a, b]), { sounds: [whoosh, ding, voice] });
+    const an = RC.anchors(pl);
+    a.start = 0.3;                                             // A loses its first 0.3 seconds
+    RC.reattach(pl, an);
+    assert.deepEqual(pl.sounds.map((x) => x.at), [1.7, 0.2, 0.7]);
+    const an2 = RC.anchors(pl);
+    pl.segments = [b, a];                                      // the shots change places: the whoosh goes with B's first frame
+    RC.reattach(pl, an2);
+    assert.deepEqual([whoosh.at, ding.at], [0, 3.2]);
+    assert.equal(voice.at, 3.7);                               // the voice starts over A, and stops with the reel
+    near(RC.soundDur(voice), 1, "what is left of the voice");
+    // deleting A takes the ding with it (it lived on A); the voice, which ran on over B, is not anybody's
+    const an3 = RC.anchors(pl);
+    pl.segments = [b];
+    RC.reattach(pl, an3, { dropOrphans: true });
+    assert.deepEqual(pl.sounds.map((x) => x.file), ["whoosh.m4a"]);
+    assert.equal(an3.goneSounds, 2);                           // the ding with its piece, the voice because the reel ends before it starts
+    // how loud a sound is along the way, and its values put right
+    const fade = RC.tidySound({ file: "v.m4a", at: -1, start: NaN, end: 99, volume: 5, fade: 9 }, 4);
+    assert.deepEqual([fade.at, fade.start, fade.end, fade.volume, fade.fade], [0, 0, 4, 2, 3]);
+    assert.deepEqual([0, 1, 2, 3, 4].map((t) => RC.soundLevelAt(fade, t)), [0, 1, 2, 1, 0]);   // a fade is never longer than half the sound
+    assert.equal(RC.fitSound(fade, 2.5), true);
+    assert.equal(fade.end, 2.5);
+    assert.equal(RC.fitSound({ at: 2.45, start: 0, end: 1 }, 2.5), false);
+  },
+
   "cuts move to the beat, but never into a word"() {
     const beats = RC.loopBeats({ duration: 8, beats: Array.from({ length: 16 }, (_, k) => 0.25 + k * 0.5) }, 8);
     // cut 1 at 2.1 (silent b-roll): moves to 2.25. cut 2 after speech that ends at 2.0 in the clip:

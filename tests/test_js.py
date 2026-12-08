@@ -21,8 +21,10 @@ from conftest import NODE, ROOT, make_index, needs_ffmpeg, needs_node, seg
 TIMING = ROOT / "reelcut" / "web" / "static" / "timing.js"
 LIVE = ROOT / "reelcut" / "web" / "static" / "live.js"
 PROBES = [-0.2, 0.0, 0.13, 0.5, 0.77, 1.0, 1.3]   # moments of a shot (0 = its in-point, 1 = its out-point) where levels are compared
+SOUND_LEN = {"a.m4a": 2.5, "b.m4a": 0}             # how long the project's sound files are (0: not known)
+SOUND_PROBES = [0, 0.05, 0.3, 1.1, 2.7]            # seconds into a sound where its level is compared
 SCRIPT = """
-const RC = require(process.argv[1]), PROBES = %s;
+const RC = require(process.argv[1]), PROBES = %s, SOUND_LEN = %s, SOUND_PROBES = %s;
 const cases = JSON.parse(require("fs").readFileSync(0, "utf8"));
 console.log(JSON.stringify(cases.map(({ plan, clips, styles }) => ({
   timeline: RC.timeline(plan).map((x) => [x.start, x.dur]),
@@ -33,9 +35,12 @@ console.log(JSON.stringify(cases.map(({ plan, clips, styles }) => ({
   texts: plan.overlays.map((o) => [RC.textLook(o, "#12AB34"), RC.textBox(o)]),
   music: (() => { const p = JSON.parse(JSON.stringify(plan)); RC.tidyMusic(p, RC.totalDur(p));
     return [p.music_start, p.music_levels, [0, 0.4, 1.7, 3.3, 8, 30].map((t) => [RC.musicLevelAt(p, t), RC.musicAt(p, t, 7.3)])]; })(),
+  sounds: (() => { const total = RC.totalDur(plan);
+    return (plan.sounds || []).map((x) => { const s = RC.tidySound({ ...x }, SOUND_LEN[x.file]), ok = RC.fitSound(s, total);
+      return [ok, s.at, s.start, s.end, s.volume, s.fade, SOUND_PROBES.map((t) => RC.soundLevelAt(s, t))]; }); })(),
   levels: plan.segments.map((s) => { const tidy = { ...s, levels: RC.tidyLevels(s) }; return [tidy.levels, PROBES.map((u) => RC.levelAt(tidy, s.start + u * (s.end - s.start)))]; }),
 }))));
-""" % json.dumps(PROBES)
+""" % (json.dumps(PROBES), json.dumps(SOUND_LEN), json.dumps(SOUND_PROBES))
 # subtitle styles that lay the same words out differently: lines of one word and of many, big and small
 # letters, at the bottom, at the top and in the middle of the frame
 STYLES = [{}, {"max_words": 1, "size": 112, "punct": True, "lead": 0.12, "position": "top", "box": True},
@@ -68,9 +73,13 @@ def random_plan(rng: random.Random, index: dict) -> EditPlan:
                              box=rng.choice([None, "none", "#102030"]))
     # the music: where the song starts, and level points as the editor leaves them or as a careless revision might
     music = [{"t": round(rng.uniform(-1, 14), 2), "v": round(rng.uniform(-0.2, 2.3), 2)} for _ in range(rng.choice([0, 0, 2, 3, 6]))]
+    # effects and voice-over, as the editor leaves them or as a careless revision might
+    sounds = [{"file": rng.choice(list(SOUND_LEN)), "kind": rng.choice(["effect", "voice"]), "at": round(rng.uniform(-1, 12), 2),
+               "start": round(rng.uniform(-0.5, 3), 2), "end": round(rng.uniform(0, 9), 2), "volume": round(rng.uniform(-0.3, 2.5), 2),
+               "fade": round(rng.uniform(-0.5, 4), 2)} for _ in range(rng.choice([0, 0, 1, 3]))]
     return EditPlan.model_validate({"title": "", "concept": "", "segments": segs, "overlays": texts, "captions": True,
                                     "music_mood": None, "ig_caption": "", "hashtags": [], "cover_time": 0, "notes": "",
-                                    "music_start": rng.choice([0, 0, 3.25, 11.4, -2]), "music_levels": music})
+                                    "music_start": rng.choice([0, 0, 3.25, 11.4, -2]), "music_levels": music, "sounds": sounds})
 
 
 @needs_node
@@ -88,7 +97,7 @@ def test_python_and_javascript_agree_on_timing(tmp_path):
     assert out.returncode == 0, out.stderr
     results = json.loads(out.stdout)
     assert len(results) == len(plans)
-    spoken = shown = moved = drawn = placed = tuned = 0
+    spoken = shown = moved = drawn = placed = tuned = heard = 0
     for p, js in zip(plans, results):
         # an on-screen text looks the same in both, and takes the same room in the frame
         for o, (js_look, js_box) in zip(p.overlays, js["texts"]):
@@ -105,6 +114,17 @@ def test_python_and_javascript_agree_on_timing(tmp_path):
         assert [a for a, _ in js_probes] == pytest.approx([q.music_level_at(t) for t in (0, 0.4, 1.7, 3.3, 8, 30)], abs=3e-3)
         assert [b for _, b in js_probes] == pytest.approx([(t + q.music_start) % 7.3 for t in (0, 0.4, 1.7, 3.3, 8, 30)], abs=1e-9)
         tuned += len(q.music_levels)
+        # effects and voice-over: the same values after tidying, the same part of each left inside the reel, the same level along it
+        assert len(js["sounds"]) == len(p.sounds)
+        for x, (js_ok, *js_values, js_levels) in zip(p.sounds, js["sounds"]):
+            x = x.model_copy()
+            x.tidy(SOUND_LEN[x.file] or None)
+            ok = x.fit(p.duration())
+            assert js_ok == ok
+            assert js_values == pytest.approx([x.at, x.start, x.end, x.volume, x.fade], abs=1.5e-3)
+            assert js_levels == pytest.approx([x.level_at(t) for t in SOUND_PROBES], abs=3e-3)
+            assert not ok or (0 <= x.at and x.at + x.out_duration() <= p.duration() + 6e-4 and 0 <= x.volume <= 2)
+            heard += ok
         assert [v for row in js["timeline"] for v in row] == pytest.approx([v for row in p.timeline() for v in row], abs=1e-9)
         assert js["transitions"] == pytest.approx([p.transition_at(i) for i in range(len(p.segments))], abs=1e-9)
         assert js["total"] == pytest.approx(p.duration(), abs=1e-9)
@@ -132,7 +152,7 @@ def test_python_and_javascript_agree_on_timing(tmp_path):
             assert js_levels == pytest.approx([s.level_at(s.start + u * (s.end - s.start)) for u in PROBES], abs=3e-3)
             drawn += len(s.levels)
     assert spoken > 300      # the comparison really covered words, not only empty lists
-    assert shown > 900 and moved > 100 and drawn > 300 and placed > 100 and tuned > 200
+    assert shown > 900 and moved > 100 and drawn > 300 and placed > 100 and tuned > 200 and heard > 100
 
 
 @needs_node

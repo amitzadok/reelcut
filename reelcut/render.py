@@ -737,6 +737,34 @@ def _layer_graph(layers: List[dict], first_input: int, matrix: str = "bt709") ->
     return inputs, ";".join(vf), ";".join(af), heard
 
 
+def _sound_graph(plan: EditPlan, proj: Path, first_input: int, total: float,
+                 log: Callable[[str], None] = print) -> Tuple[List[str], str, List[str], List[str]]:
+    """The effects and voice-over of the plan, for the final mix. Returns (inputs, graph, voice labels,
+    effect labels): every sound is cut from its file, set to its level and its fades (plan.Sound.level_at)
+    and delayed to its moment. A voice joins the speech, so the music goes quieter under it; an effect
+    is mixed in after that, and the music stays as it is under it."""
+    inputs, af, voices, effects = [], [], [], []
+    n = first_input
+    for k, s in enumerate(plan.sounds):
+        f = proj / "sounds" / Path(s.file).name
+        if not f.is_file():
+            log(f"sound {s.file}: the file is missing, left out")
+            continue
+        d = min(s.out_duration(), total - s.at, media.sound_length(f) - s.start)
+        if d < 0.02 or s.volume <= 0:
+            continue
+        inputs += ["-i", str(f)]
+        chain = (f"[{n}:a]atrim=start={s.start:.3f}:end={s.start + d:.3f},asetpts=PTS-STARTPTS,aresample=48000,"
+                 f"aformat=channel_layouts=stereo,volume={s.volume:.3f}")
+        fade = min(s.fade, d / 2)
+        if fade > 1e-3:
+            chain += f",afade=t=in:st=0:d={fade:.3f},afade=t=out:st={d - fade:.3f}:d={fade:.3f}"
+        af.append(f"{chain},adelay=delays={int(round(s.at * 48000))}S:all=1[snd{k}]")
+        (voices if s.kind == "voice" else effects).append(f"snd{k}")
+        n += 1
+    return inputs, ";".join(af), voices, effects
+
+
 LOUDNESS = -14.0  # LUFS: how loud the finished reel is, the level Instagram plays at
 CEILING = -1.5    # dBFS: no peak goes above this
 
@@ -838,21 +866,27 @@ def render(
     matrix = "bt709" if any(it["file"].suffix == ".png" for it in layers) and media.probe(body).space == "bt709" else "bt601"
     lay_in, lay_v, lay_a, heard = _layer_graph(layers, 2 if music else 1, matrix)
     inputs += lay_in
+    # effects and voice-over: a voice is part of what is said (the music ducks under it), an effect is not
+    snd_in, snd_a, voices, effects = _sound_graph(plan, proj, (2 if music else 1) + lay_in.count("-i"), total, log)
+    inputs += snd_in
+    labels = lambda names: "".join(f"[{x}]" for x in names)  # noqa: E731
+    head = [g for g in (lay_a, snd_a) if g]
     spoken = "[0:a]"
-    if heard:
+    if heard or voices:
         spoken = "[said]"
-        lay_a += f";[0:a]{''.join(f'[{x}]' for x in heard)}amix=inputs={len(heard) + 1}:duration=first:normalize=0[said];"
-    else:
-        lay_a = ""
+        head.append(f"[0:a]{labels(heard + voices)}amix=inputs={len(heard) + len(voices) + 1}:duration=first:normalize=0[said]")
+    head = "".join(g + ";" for g in head)
     if music:
         mix = (
-            f"{lay_a}{spoken}asplit=2[voice][key];"
+            f"{head}{spoken}asplit=2[voice][key];"
             f"[1:a]{_music_from(plan, music)}aresample=48000,aformat=channel_layouts=stereo,volume={music_volume:.3f},{_music_line(plan)}afade=t=out:st={max(0, total - 1.5):.2f}:d=1.5[m];"
             "[m][key]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400[duck];"
-            f"[voice][duck]amix=inputs=2:duration=first:normalize=0{achain}"
+            f"[voice][duck]{labels(effects)}amix=inputs={2 + len(effects)}:duration=first:normalize=0{achain}"
         )
+    elif effects:
+        mix = f"{head}{spoken}{labels(effects)}amix=inputs={1 + len(effects)}:duration=first:normalize=0{achain}"
     else:
-        mix = f"{lay_a}{spoken}anull{achain}"
+        mix = f"{head}{spoken}anull{achain}"
     gain = _loudness_gain(inputs, mix, total, tmp)
     cmd = ["ffmpeg", "-y", "-v", "error", *inputs]
     fc = f"{lay_v};[pic]{vchain}[v];{mix},volume={gain:.2f}dB,{_limiter()}[a]"

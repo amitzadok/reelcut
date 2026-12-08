@@ -1,6 +1,8 @@
-"""The local web app, through its HTTP API (no browser, no ffmpeg; Claude is replaced by fixed answers)."""
+"""The local web app, through its HTTP API (no browser; ffmpeg only for the uploaded sounds; Claude is
+replaced by fixed answers)."""
 import time
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -9,7 +11,7 @@ from reelcut.plan import Revision
 from reelcut.project import LABEL_FIRST
 from reelcut.web import server
 
-from conftest import make_plan, seg
+from conftest import make_plan, needs_ffmpeg, seg
 
 API = "/api/projects/demo"
 
@@ -303,6 +305,51 @@ def test_images_for_layers_and_the_brand_kit(client, project, home):
     r = client.post(API + "/images/brand", json={"file": "sticker.png"}).json()
     assert r["name"] == "sticker.png" and r["images"]["sticker.png"]["w"] == 64
     assert client.post(API + "/images/brand", json={"file": "missing.png"}).status_code == 404
+
+
+def wav(seconds: float, hz: float = 440.0, rate: int = 16000) -> bytes:
+    import io
+    import wave
+
+    data = (np.sin(2 * np.pi * hz * np.arange(int(seconds * rate)) / rate) * 0.5 * 32767).astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(data.tobytes())
+    return buf.getvalue()
+
+
+@needs_ffmpeg
+def test_sounds_for_effects_and_voice_over(client, project):
+    """An uploaded sound is kept as AAC, whatever came in, and only a sound of the project can be in its plan."""
+    assert client.get(API).json()["sounds"] == {}
+    r = client.post(API + "/sounds", files={"file": ("my whoosh!.wav", wav(0.8), "audio/wav")}).json()
+    assert r["name"] == "my_whoosh.m4a"
+    info = r["sounds"]["my_whoosh.m4a"]
+    assert info["url"] == "/files/demo/sounds/my_whoosh.m4a" and abs(info["duration"] - 0.8) < 0.06
+    assert client.get(info["url"]).status_code == 200
+    # the same name again is kept beside the first
+    assert client.post(API + "/sounds", files={"file": ("my whoosh!.wav", wav(0.5), "audio/wav")}).json()["name"] == "my_whoosh_1.m4a"
+    # what is not a sound is refused, and leaves nothing behind
+    assert client.post(API + "/sounds", files={"file": ("notes.wav", b"hello", "audio/wav")}).status_code == 400
+    assert client.post(API + "/sounds", files={"file": ("pic.png", png(10, 10), "image/png")}).status_code == 400
+    assert sorted(client.get(API).json()["sounds"]) == ["my_whoosh.m4a", "my_whoosh_1.m4a"]
+    assert not list((project.dir / "work" / "incoming").iterdir()) and len(list((project.dir / "sounds").iterdir())) == 2
+    # its waveform, for the timeline
+    pk = client.get(API + "/sound-peaks/my_whoosh.m4a").json()
+    assert pk["per_sec"] == 50 and 35 <= len(pk["peaks"]) <= 46 and max(pk["peaks"]) > 200
+    assert client.get(API + "/sound-peaks/nope.m4a").status_code == 404
+    # a plan carries only sounds of this project, none longer than its file; a sound changes what a render would give
+    key = client.get(API).json()["render_key"]
+    pl = project.plan().model_dump()
+    pl["sounds"] = [{"file": "my_whoosh.m4a", "at": 1.0, "end": 60}, {"file": "nope.m4a", "at": 1.0}]
+    assert client.put(API + "/plan", json=pl).json()["render_key"] != key
+    saved = client.get(API).json()["plan"]["sounds"]
+    assert [(x["file"], x["at"], x["kind"]) for x in saved] == [("my_whoosh.m4a", 1.0, "effect")] and abs(saved[0]["end"] - 0.8) < 0.06
+    pl["sounds"] = []
+    assert client.put(API + "/plan", json=pl).json()["render_key"] == key
 
 
 # ------------------------------------------------------------------ brand kit and profile

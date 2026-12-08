@@ -232,6 +232,35 @@
     return layerDur(L) >= LAYER_MIN - 1e-6;
   }
 
+  // ------------------------------------------------------------------ sounds on top of the reel: effects and voice-over
+  const SOUND_MIN = 0.1, SOUND_FADE = 3;   // plan.SOUND_MIN, plan.SOUND_FADE
+  // how long a sound is heard (plan.Sound.out_duration)
+  const soundDur = (s) => Math.max(0, s.end - s.start);
+  // how loud sound s is t seconds after it started: its volume, less inside its fades (plan.Sound.level_at)
+  function soundLevelAt(s, t) {
+    const d = soundDur(s), f = Math.min(s.fade || 0, d / 2);
+    if (t < 0 || t >= d) return 0;
+    return (s.volume ?? 1) * (f <= 1e-6 ? 1 : clamp(Math.min(t / f, (d - t) / f), 0, 1));
+  }
+  // its values in range; `length`: how long its file is, when known (plan.Sound.tidy)
+  function tidySound(s, length) {
+    const ok = (v, d) => (typeof v === "number" && isFinite(v) ? v : d);
+    const top = length > 0 ? length : 3600;
+    s.start = r3(Math.min(Math.max(0, ok(s.start, 0)), Math.max(0, top - SOUND_MIN)));
+    s.end = r3(Math.min(Math.max(s.start + SOUND_MIN, ok(s.end, top)), Math.max(top, s.start + SOUND_MIN)));
+    s.at = r3(Math.max(0, ok(s.at, 0)));
+    s.volume = r3(clamp(ok(s.volume, 1), 0, 2));
+    s.fade = r2(clamp(ok(s.fade, 0), 0, SOUND_FADE));
+    return s;
+  }
+  /* Keep a sound inside a reel of `total` seconds: it starts in it and stops with it at the latest.
+     Returns false when nothing of it is left to hear (plan.Sound.fit). */
+  function fitSound(s, total) {
+    if (s.at > total - SOUND_MIN + 1e-6) return false;
+    if (s.at + soundDur(s) > total + 1e-6) s.end = r3(s.start + (total - s.at));
+    return soundDur(s) >= SOUND_MIN - 1e-6;
+  }
+
   function anchors(pl) {
     const tl = timeline(pl);
     return {
@@ -241,6 +270,13 @@
         const len = layerDur(L), shotEnd = tl[a.i].start + tl[a.i].dur, total = totalDur(pl);
         return Object.assign(a, { L, len, inside: Math.min(L.at + len, shotEnd) - L.at >= 0.6 * len,
           always: L.kind === "image" && L.at <= 0.05 && L.at + len >= total - 0.05 });  // an image over the whole reel (a logo)
+      }),
+      // a sound belongs to the picture it starts over
+      sounds: (pl.sounds || []).map((x) => {
+        const a = anchorAt(pl, tl, x.at);
+        if (!a) return null;
+        const len = soundDur(x), shotEnd = tl[a.i].start + tl[a.i].dur;
+        return Object.assign(a, { x, len, inside: Math.min(x.at + len, shotEnd) - x.at >= 0.6 * len });   // mostly on this one shot
       }),
       cover: anchorAt(pl, tl, pl.cover_time || 0),
       // the music's level points belong to the picture they were drawn under; one on the reel's last moment stays there
@@ -267,9 +303,9 @@
     }
     return { i, t: tl[i].start + clamp((a.src - s.start) / (s.speed || 1), 0, tl[i].dur) };
   }
-  /* Put every text, every layer and the cover frame back on its picture. Returns how many texts were
-     removed (only with opts.dropOrphans: a text that lived on a deleted shot goes with it); how many
-     layers went the same way is left in an.goneLayers. */
+  /* Put every text, every layer, every sound and the cover frame back on its picture. Returns how many
+     texts were removed (only with opts.dropOrphans: a text that lived on a deleted shot goes with it); how
+     many layers and sounds went the same way is left in an.goneLayers and an.goneSounds. */
   function reattach(pl, an, opts) {
     const tl = timeline(pl), total = totalDur(pl), keep = [];
     let dropped = 0;
@@ -299,6 +335,17 @@
         if (a && !p && opts && opts.dropOrphans && a.inside) { an.goneLayers++; return false; }
         if (p) L.at = r3(a.inside ? Math.max(tl[p.i].start, Math.min(p.t, tl[p.i].start + tl[p.i].dur - Math.min(a.len, tl[p.i].dur))) : p.t);
         if (!fitLayer(L, total)) { an.goneLayers++; return false; }
+        return true;
+      });
+    }
+    // a sound stays on the picture it starts over; an effect whose piece was deleted goes with it
+    an.goneSounds = 0;
+    if (pl.sounds && an.sounds) {
+      pl.sounds = pl.sounds.filter((x) => {
+        const a = an.sounds.find((q) => q && q.x === x), p = a ? place(pl, tl, a) : null;
+        if (a && !p && opts && opts.dropOrphans && a.inside) { an.goneSounds++; return false; }
+        if (p) x.at = r3(p.t);
+        if (!fitSound(x, total)) { an.goneSounds++; return false; }
         return true;
       });
     }
@@ -461,5 +508,6 @@
 
   return { r2, clamp, outDur, transAt, timeline, totalDur, levelAt, tidyLevels, LEVEL_GAP, outputWords, captionEvents, captionShift, textBox, textLook, freeText,
     TEXT_Y, CAPTION_MARGIN, anchors, reattach, layerDur, layerWhole, fitLayer, LAYER_MIN,
+    soundDur, soundLevelAt, tidySound, fitSound, SOUND_MIN, SOUND_FADE,
     isFiller, cleanSilences, musicLevelAt, tidyMusic, musicAt, loopBeats, nearest, hurtsSpeech, snapToBeats, pickPieces, pasteSettings };
 });

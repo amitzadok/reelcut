@@ -235,6 +235,62 @@ def test_claude_is_told_about_the_music():
     assert fields["music_start"]["description"] and fields["music_levels"]["description"]
 
 
+SOUNDS = {"whoosh.m4a": 0.8, "voice.m4a": 12.0}   # the sounds of the project, and how long each is
+
+
+def test_sounds_are_put_on_their_moment_and_kept_inside_the_reel(index):
+    # a plan from before there were sounds
+    assert make_plan().sounds == []
+    plan = sanitize(make_plan(sounds=[
+        {"file": "whoosh.m4a", "over_clip": "c2", "over_time": 1.0},                       # Claude's: on the cut into the second shot
+        {"file": "voice.m4a", "kind": "voice", "at": 1.0, "start": 2.0, "end": 60, "volume": 7, "fade": 9},
+        {"file": "other.m4a", "at": 1.0},                                                    # not a sound of this project
+        {"file": "whoosh.m4a", "at": 4.9},                                                   # it would begin as the reel ends
+        {"file": "../../etc/whoosh.m4a", "at": 0.5, "start": float("nan"), "end": 0.3},
+    ]), index, snap=False, sounds=SOUNDS)
+    assert plan.duration() == pytest.approx(4.95)
+    got = [(s.file, s.kind, s.at, s.start, s.end, s.volume, s.fade, s.over_clip) for s in plan.sounds]
+    assert got == [("whoosh.m4a", "effect", 1.65, 0.0, 0.8, 1.0, 0.0, None),               # as long as its file
+                   ("voice.m4a", "voice", 1.0, 2.0, 5.95, 2.0, 3.0, None),                 # it stops with the reel
+                   ("whoosh.m4a", "effect", 0.5, 0.0, 0.3, 1.0, 0.0, None)]
+    # how loud a sound is along the way: its volume, with a fade at both ends (never longer than half of it)
+    v = plan.sounds[1]
+    assert v.out_duration() == pytest.approx(3.95)
+    assert [v.level_at(t) for t in (-0.1, 0.0, 3.95)] == [0.0, 0.0, 0.0]
+    assert v.level_at(3.95 / 4) == pytest.approx(1.0) and v.level_at(3.95 / 2) == pytest.approx(2.0) and v.level_at(3.95 * 0.75) == pytest.approx(1.0)
+    assert plan.sounds[0].level_at(0.0) == 1.0 and plan.sounds[0].level_at(0.79) == 1.0 and plan.sounds[0].level_at(0.8) == 0.0
+    # without the list of the project's sounds nothing is checked against it (the renderer skips a missing file)
+    assert len(sanitize(make_plan(sounds=[{"file": "other.m4a", "at": 1.0, "end": 2.0}]), index, snap=False).sounds) == 1
+
+
+def test_a_revision_keeps_the_sounds_and_leaves_them_on_their_picture(index):
+    at = lambda p: [(s.at, s.volume) for s in p.sounds]  # noqa: E731
+    mine = sanitize(make_plan(sounds=[{"file": "whoosh.m4a", "at": 1.65}, {"file": "whoosh.m4a", "at": 3.6, "volume": 0.5}]),
+                    index, snap=False, sounds=SOUNDS)
+    # Claude takes half a second off the first shot and says nothing about the sounds: each stays on its picture
+    shorter = [seg("c1", 0.4, 1.55, role="hook"), seg("c2", 1.0, 3.0, role="broll", keep_audio=False, transition="fade", transition_duration=0.4),
+               seg("c1", 4.7, 6.4, role="payoff")]
+    silent = sanitize(make_plan(shorter), index, snap=False, keep=mine, sounds=SOUNDS)
+    assert at(silent) == [(1.15, 1.0), (3.1, 0.5)]
+    # the same when it returns them as they were
+    echo = sanitize(make_plan(shorter, sounds=[s.model_dump() for s in mine.sounds]), index, snap=False, keep=mine, sounds=SOUNDS)
+    assert at(echo) == at(silent)
+    # one it moved stays where it put it; an empty list removes them
+    moved = sanitize(make_plan(shorter, sounds=[{"file": "whoosh.m4a", "at": 2.0}]), index, snap=False, keep=mine, sounds=SOUNDS)
+    assert at(moved) == [(2.0, 1.0)]
+    assert sanitize(make_plan(shorter, sounds=[]), index, snap=False, keep=mine, sounds=SOUNDS).sounds == []
+
+
+def test_claude_is_told_about_sounds():
+    from reelcut.director import SYSTEM, _brief_text
+    from reelcut.plan import Sound
+
+    assert "`sounds`" in SYSTEM and "list of uploaded sounds" in SYSTEM and "cannot hear them" in SYSTEM
+    assert all(f.get("description") for f in Sound.model_json_schema()["properties"].values())
+    assert "Uploaded sounds" in _brief_text("רעיון", None, None, SOUNDS) and "whoosh.m4a (0.8s)" in _brief_text("רעיון", None, None, SOUNDS)
+    assert "Uploaded sounds" not in _brief_text("רעיון", None)
+
+
 def test_sanitize_moves_cuts_out_of_words(index):
     p = sanitize(make_plan([seg(start=0.7, end=1.3)], []), index)  # both cuts are inside a word
     assert p.segments[0].start == pytest.approx(0.45)   # before "שלום" (0.5)
@@ -296,3 +352,12 @@ def test_a_new_opening_takes_the_layers_of_the_old_one_with_it(index):
     shift = 1.0 - 1.65
     assert [(x.kind, round(x.at, 2)) for x in new.layers] == [("clip", round(3.5 + shift, 2)), ("image", 0.0)]
     assert new.layers[1].out_duration() == pytest.approx(new.duration())
+
+
+def test_a_new_opening_takes_its_effects_with_it(index):
+    plan = sanitize(make_plan(sounds=[{"file": "whoosh.m4a", "at": 0.3, "end": 0.5}, {"file": "whoosh.m4a", "at": 3.5, "end": 0.5},
+                                      {"file": "voice.m4a", "kind": "voice", "at": 0.2, "end": 4.0}]), index, snap=False)
+    option = HookOption.model_validate({"title": "שאלה", "why": "סקרנות", "segments": [seg("c2", 0.0, 1.0, role="hook", keep_audio=False)], "overlay": None})
+    new = apply_hook(plan, option, index)
+    # the effect of the old opening is gone, the one after it moved along, the voice that runs on past the opening stays
+    assert [(s.file, round(s.at, 2)) for s in new.sounds] == [("whoosh.m4a", round(3.5 + 1.0 - 1.65, 2)), ("voice.m4a", 0.2)]

@@ -4,12 +4,12 @@ from __future__ import annotations
 import base64
 import json
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import anthropic
 
 from .analyze import index_as_text
-from .plan import LAYER_MIN, MAX_LAYERS, EditPlan, HookOption, HookOptions, Revision, TextOverlay
+from .plan import LAYER_MIN, MAX_LAYERS, MAX_SOUNDS, EditPlan, HookOption, HookOptions, Revision, TextOverlay
 
 MODEL = "claude-opus-5-5"
 MAX_IMAGES = 90  # API allows up to 100 images per request
@@ -93,6 +93,12 @@ Editing tools (use with taste; restraint looks professional):
   `v` = 0-2 of the music's level, straight lines between them), e.g. two points that bring the music down before
   a part and two that bring it back after. The music already goes quieter by itself while someone speaks. The
   points follow the footage under them by themselves when you trim or reorder segments.
+- `sounds`: sound effects and voice-over that are heard on top of the reel, from sound files the creator uploaded
+  or recorded in the editor; you cannot hear them. Return every sound exactly as it is, `at` included: it follows
+  the footage under it by itself when you trim or reorder segments. Add, move or remove a sound only when the
+  creator asks, and use only a `file` named in the list of uploaded sounds. Say where a new sound starts with
+  `over_clip` and `over_time`, as for a layer (a whoosh on the cut into a shot: that shot's clip and its in-point).
+  `kind` "voice" is narration the creator recorded: the music goes quieter under it, as it does under speech.
 
 Talking with the creator:
 - Everything you write for the creator (`reply`, `concept`, `notes`, each shot's `reason`, hook titles) appears
@@ -135,12 +141,15 @@ def _footage_blocks(index: dict) -> List[dict]:
     return blocks
 
 
-def _brief_text(brief: str, target_len: Optional[float], images: Optional[List[str]] = None) -> str:
+def _brief_text(brief: str, target_len: Optional[float], images: Optional[List[str]] = None,
+                sounds: Optional[Dict[str, float]] = None) -> str:
     length = f"Target length: about {target_len:.0f} seconds." if target_len else (
         "Target length: whatever serves the idea best, usually 15-45 seconds."
     )
     pics = ("\n\nUploaded images (for `layers` of kind \"image\", only when the creator asks): " + ", ".join(images)) if images else ""
-    return f"# Creator's brief\n\n{brief}\n\n{length}{pics}"
+    heard = ("\n\nUploaded sounds (for `sounds`, only when the creator asks): "
+             + ", ".join(f"{n} ({d:.1f}s)" for n, d in sounds.items())) if sounds else ""
+    return f"# Creator's brief\n\n{brief}\n\n{length}{pics}{heard}"
 
 
 def _system(profile_text: str) -> List[dict]:
@@ -183,16 +192,17 @@ def _call(content: List[dict], profile_text: str = "", fmt=Revision, effort: str
 
 
 def make_plan(index: dict, brief: str, target_len: Optional[float] = None, profile_text: str = "",
-              progress: Optional[Callable[[str], None]] = None, images: Optional[List[str]] = None) -> Revision:
+              progress: Optional[Callable[[str], None]] = None, images: Optional[List[str]] = None,
+              sounds: Optional[Dict[str, float]] = None) -> Revision:
     content = _footage_blocks(index) + [
-        {"type": "text", "text": _brief_text(brief, target_len, images)},
+        {"type": "text", "text": _brief_text(brief, target_len, images, sounds)},
         {"type": "text", "text": (
             "Write the edit plan. In `reply`, tell the creator in one or two short sentences what story you built; "
             "mention weak or missing footage only if they need to do something about it.")},
     ]
     rev = _call(content, profile_text, progress=progress)
     rev.changed = True
-    rev.plan = sanitize(rev.plan, index, images=images)
+    rev.plan = sanitize(rev.plan, index, images=images, sounds=sounds)
     return rev
 
 
@@ -206,9 +216,10 @@ def _chat_text(chat: List[dict]) -> str:
 
 def revise_plan(index: dict, brief: str, plan: EditPlan, instruction: str, target_len: Optional[float] = None,
                 chat: Optional[List[dict]] = None, profile_text: str = "",
-                progress: Optional[Callable[[str], None]] = None, images: Optional[List[str]] = None) -> Revision:
+                progress: Optional[Callable[[str], None]] = None, images: Optional[List[str]] = None,
+                sounds: Optional[Dict[str, float]] = None) -> Revision:
     content = _footage_blocks(index) + [
-        {"type": "text", "text": _brief_text(brief, target_len, images)},
+        {"type": "text", "text": _brief_text(brief, target_len, images, sounds)},
     ]
     if chat:
         content.append({"type": "text", "text": "# Conversation so far\n\n" + _chat_text(chat)})
@@ -223,7 +234,7 @@ def revise_plan(index: dict, brief: str, plan: EditPlan, instruction: str, targe
     ]
     rev = _call(content, profile_text, progress=progress)
     # cuts the creator placed by hand stay where they are; only cuts Claude moved are snapped to words
-    rev.plan = sanitize(rev.plan, index, keep=plan, images=images) if rev.changed else plan
+    rev.plan = sanitize(rev.plan, index, keep=plan, images=images, sounds=sounds) if rev.changed else plan
     return rev
 
 
@@ -250,10 +261,11 @@ set `changed` false, return the plan unchanged, and say so in one short sentence
 
 def review_plan(index: dict, brief: str, plan: EditPlan, sheets: List[str], target_len: Optional[float] = None,
                 profile_text: str = "", progress: Optional[Callable[[str], None]] = None,
-                images: Optional[List[str]] = None) -> Revision:
+                images: Optional[List[str]] = None,
+                sounds: Optional[Dict[str, float]] = None) -> Revision:
     """Claude looks at frames of the rendered preview and fixes what does not work on screen."""
     content = _footage_blocks(index) + [
-        {"type": "text", "text": _brief_text(brief, target_len, images)},
+        {"type": "text", "text": _brief_text(brief, target_len, images, sounds)},
         {"type": "text", "text": "# Current edit plan\n\n" + json.dumps(plan.model_dump(), ensure_ascii=False, indent=1)},
         {"type": "text", "text": "# Frames of the rendered preview"},
     ]
@@ -261,7 +273,7 @@ def review_plan(index: dict, brief: str, plan: EditPlan, sheets: List[str], targ
         content.append(_image_block(sheet))
     content.append({"type": "text", "text": REVIEW_BRIEF})
     rev = _call(content, profile_text, progress=progress)
-    rev.plan = sanitize(rev.plan, index, keep=plan, images=images) if rev.changed else plan
+    rev.plan = sanitize(rev.plan, index, keep=plan, images=images, sounds=sounds) if rev.changed else plan
     return rev
 
 
@@ -341,6 +353,14 @@ def apply_hook(plan: EditPlan, option: HookOption, index: dict) -> EditPlan:
             layer.at += shift
             over.append(layer)
     new.layers = over
+    heard = []
+    for snd in new.sounds:  # an effect of the old opening goes with it; what is heard past it stays, the rest moves along
+        if snd.at >= old_len - 0.05:
+            snd.at += shift
+        elif snd.at + snd.out_duration() <= old_len + 0.05:
+            continue
+        heard.append(snd)
+    new.sounds = heard
     new.cover_time = max(0.0, new.cover_time + shift) if new.cover_time >= old_len else new.cover_time
     return sanitize(new, index, keep=plan)
 
@@ -466,6 +486,39 @@ def _place_layers(plan: EditPlan, clips: dict, keep: Optional[EditPlan], images:
     plan.layers = good[:MAX_LAYERS]
 
 
+def _place_sounds(plan: EditPlan, keep: Optional[EditPlan], sounds: Optional[Dict[str, float]]) -> None:
+    """Sounds that can be heard, each on its moment of the reel. As with layers: a new sound that
+    names the footage it starts over (`over_clip`, `over_time`) gets its `at` from there, and one that
+    a revision returned as it was stays on the picture that was under it. A revision that says
+    nothing about the sounds keeps the creator's. Everything is kept inside the reel."""
+    if keep and "sounds" not in plan.model_fields_set:
+        plan.sounds = [s.model_copy() for s in keep.sounds]
+    total = plan.duration()
+    if not plan.segments or total <= 0:
+        plan.sounds = []
+        return
+    before = {(o.file, round(o.start, 2), round(o.at, 2)) for o in keep.sounds} if keep and keep.segments else set()
+    good = []
+    for s in plan.sounds:
+        s.file = Path(s.file or "").name
+        if not s.file or (sounds is not None and s.file not in sounds):
+            continue
+        s.tidy(sounds.get(s.file) if sounds else None)
+        same = (s.file, round(s.start, 2), round(s.at, 2)) in before
+        if s.over_clip and s.over_time is not None:
+            t = _moment(plan, s.over_clip, s.over_time)
+            s.at = t if t is not None else s.at
+        elif same:
+            i, cid, src = _on_screen(keep, s.at)
+            t = _moment(plan, cid, src, near=i)
+            s.at = t if t is not None else s.at
+        s.over_clip = s.over_time = None
+        s.at = round(max(0.0, s.at), 3)
+        if s.fit(total):
+            good.append(s)
+    plan.sounds = good[:MAX_SOUNDS]
+
+
 def _keep_music(plan: EditPlan, keep: EditPlan) -> None:
     """A revision that says nothing about the music keeps where the song starts and the level points
     the creator drew. Points that came back as they were stay on the picture that was under them,
@@ -494,13 +547,15 @@ def _keep_music(plan: EditPlan, keep: EditPlan) -> None:
 
 
 def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[EditPlan] = None,
-             images: Optional[List[str]] = None) -> EditPlan:
+             images: Optional[List[str]] = None, sounds: Optional[Dict[str, float]] = None) -> EditPlan:
     """Fix what can be slightly wrong: unknown clips, out-of-range values, and (snap=True, for
     Claude's plans) cuts that fall in the middle of a word. Manual edits use snap=False.
 
     `keep`: the plan this one was derived from. In- and out-points that already exist there are
     left exactly as they are, so a revision never moves a cut the creator placed by hand.
     `images`: the names of the uploaded images; a layer that shows any other image is dropped
+    (None: not checked).
+    `sounds`: {file name: seconds} of the project's sounds; a sound from any other file is dropped
     (None: not checked)."""
     clips = index["clips"]
     if keep:
@@ -543,6 +598,7 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
         o.tidy()
     plan.overlays = [o for o in plan.overlays if o.start < total and o.end > o.start]
     _place_layers(plan, clips, keep, images)
+    _place_sounds(plan, keep, sounds)
     if keep:
         _keep_music(plan, keep)
     plan.tidy_music()

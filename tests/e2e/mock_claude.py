@@ -75,6 +75,18 @@ def answer(system: str, texts: list, schema: str = "") -> dict:
                                            "over_clip": "c1", "over_time": round(last["start"] + 0.5, 2)})
         told = "`layers`" in system and "over_clip" in schema
         return {"reply": "הוספתי שכבת בי-רול מעל הדיבור." if told else "לא סופר לי על שכבות.", "changed": True, "plan": p}
+    if "אפקט" in msg:
+        # an effect on the cut into the last piece of c1: a new sound, placed by the footage it starts over, from the
+        # first file in the list of uploaded sounds; and one from a file nobody uploaded (the clean-up drops it). The
+        # sounds already there come back as they were. Said only when Claude was told about sounds.
+        p = copy.deepcopy(current)
+        brief = next((t for t in texts if "Uploaded sounds" in t), "")
+        name = brief.split("Uploaded sounds", 1)[1].split("): ", 1)[1].split(" (")[0] if brief else "none.m4a"
+        last = [s for s in p["segments"] if s["clip_id"] == "c1"][-1]
+        p.setdefault("sounds", []).extend([{"file": name, "over_clip": "c1", "over_time": last["start"], "end": 600, "volume": 0.8},
+                                           {"file": "invented.m4a", "at": 1.0, "end": 2.0}])
+        told = "`sounds`" in system and "list of uploaded sounds" in system and "over_clip" in schema
+        return {"reply": "הוספתי את האפקט על החיתוך." if told else "לא סופר לי על צלילים.", "changed": True, "plan": p}
     if "?" in msg.split("\n\n", 1)[1].split("\n")[0]:
         # longer than Claude is asked to write: the chat has to fold it
         return {"reply": "אפשר לחזק את הפתיחה: לקצר את השנייה הראשונה ולהוסיף קירוב. " + "עוד פרט שאפשר לשקול בהמשך העריכה. " * 8 +

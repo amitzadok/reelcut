@@ -9,7 +9,8 @@ const BASE = process.argv[4] || 'http://127.0.0.1:8765';
 const NAME = 'boker-bayam';
 
 (async () => {
-  const browser = await chromium.launch();
+  // a made-up microphone (it beeps), allowed without asking: for recording a voice-over
+  const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
   const errs = [], fails = [];
   page.on('console', (m) => { if (m.type() === 'error') errs.push(m.text()); });
@@ -1005,6 +1006,171 @@ const NAME = 'boker-bayam';
     check('⌘Z brings the piece back with its layer', (await layers()).length === 2 && (await clips()) === nPieces);
     await page.keyboard.press('Escape');
     await saved();
+  }
+
+  // ---------------------------------------------------------------- effects and voice-over: sounds on top of the reel
+  {
+    const sounds = () => page.evaluate(() => JSON.parse(JSON.stringify(S.plan.sounds)));
+    const hOf = (sel) => page.evaluate((q) => document.querySelector(q).getBoundingClientRect().height, sel);
+    const pullS = async (sel, mx, free) => {
+      const b = await page.locator(sel).boundingBox(), x = b.x + b.width / 2, y = b.y + b.height / 2;
+      if (free) await page.keyboard.down('Alt');
+      await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x + mx, y, { steps: 6 }); await page.mouse.up();
+      if (free) await page.keyboard.up('Alt');
+      await page.waitForTimeout(250);
+    };
+    // how strong the tone `hz` is in a rendered file, in the tenth of a second from each of `times`
+    const tone = (url, hz, times) => page.evaluate(async ({ url, hz, times }) => {
+      const au = await new OfflineAudioContext(1, 48000, 48000).decodeAudioData(await (await fetch(url)).arrayBuffer());
+      const x = au.getChannelData(0), sr = au.sampleRate, n = Math.round(0.1 * sr);
+      return times.map((t) => { let re = 0, im = 0; const i0 = Math.round(t * sr); for (let k = 0; k < n && i0 + k < x.length; k++) { const a = 2 * Math.PI * hz * k / sr; re += x[i0 + k] * Math.cos(a); im -= x[i0 + k] * Math.sin(a); } return 2 * Math.hypot(re, im) / n; });
+    }, { url, hz, times });
+    await page.keyboard.press('Escape');
+    await saved();
+    const keyQ = (await project()).render_key, tlPlain = await hOf('#tl'), nPieces = await clips(), pps = await page.evaluate(() => S.pps);
+    await tool('sound');
+    check('nothing about sounds is on the timeline before there is one', (await page.locator('.track.h-snd').count()) === 0 && (await sounds()).length === 0 && (await page.locator('#sndlist').count()) === 0);
+    await seek(1.5);
+    await page.setInputFiles('#soundfile', `${MEDIA}/ding.wav`);
+    await page.waitForSelector('.tsn');
+    await page.waitForTimeout(400);
+    let sn = await sounds();
+    const files = await page.evaluate(() => S.project.sounds);
+    check('an uploaded sound is kept as AAC and put on the reel at the playhead, as an effect', sn.length === 1 && sn[0].file === 'ding.m4a' && sn[0].kind === 'effect' && Math.abs(sn[0].at - 1.5) < 0.011
+      && sn[0].start === 0 && Math.abs(sn[0].end - 0.6) < 0.05 && !!files['ding.m4a'] && Math.abs(files['ding.m4a'].duration - 0.6) < 0.05, JSON.stringify([sn, files]));
+    check('its lane appears, and the timeline grows to hold it', (await page.locator('.track.h-snd .tsn').count()) === 1 && Math.round((await hOf('#tl')) - tlPlain) === 28, `${tlPlain} -> ${await hOf('#tl')}`);
+    check('the new sound is selected and its settings are open, with a player to hear it', (await page.evaluate(() => S.sel.kind)) === 'snd' && (await page.locator('.ihead h2').innerText()) === 'אפקט' && (await page.locator('audio.sndplay').count()) === 1);
+    check('the sound tool lists it, to put it on the reel again', (await page.locator('#sndlist .chip').count()) === 1 && (await page.locator('#sndlist .chip').innerText()).includes('ding'));
+    await page.waitForFunction(() => !!document.querySelector('.tsn canvas'), null, { timeout: 15000 }).catch(() => {});
+    check('its waveform is drawn on it', (await page.locator('.tsn canvas').count()) === 1);
+    await saved();
+    check('and the video is to be made again', (await project()).render_key !== keyQ && (await project()).plan.sounds.length === 1);
+    // on its lane: moved and trimmed
+    await pullS('.tsn', 90, true);
+    let moved = (await sounds())[0];
+    check('dragging it on its lane moves it in time', Math.abs(moved.at - (sn[0].at + 90 / pps)) < 0.02 && moved.end === sn[0].end, `${sn[0].at} -> ${moved.at}`);
+    await page.keyboard.press('Control+KeyZ');
+    check('one ⌘Z puts it back', Math.abs((await sounds())[0].at - sn[0].at) < 1e-9);
+    await page.keyboard.press('Control+Shift+KeyZ');
+    await pullS('.tsn .hdl.r', -Math.round(0.2 * pps), true);
+    let cut = (await sounds())[0];
+    check('dragging its end makes it shorter', Math.abs(cut.end - (moved.end - Math.round(0.2 * pps) / pps)) < 0.02 && cut.at === moved.at && cut.start === 0, JSON.stringify(cut));
+    await pullS('.tsn .hdl.r', 200, true);
+    check('and never longer than its file', Math.abs((await sounds())[0].end - files['ding.m4a'].duration) < 0.011);
+    await pullS('.tsn .hdl.l', Math.round(0.15 * pps), true);
+    cut = (await sounds())[0];
+    check('dragging its start cuts into it: what was heard at a moment stays on that moment', Math.abs(cut.start - Math.round(0.15 * pps) / pps) < 0.02 && Math.abs((cut.at - cut.start) - moved.at) < 0.02, JSON.stringify(cut));
+    await page.keyboard.press('Control+KeyZ');
+    await page.locator('.tsn').click();
+    await page.fill('[data-k="sndat"]', '2.4');
+    await page.keyboard.press('Tab');
+    await page.waitForTimeout(300);
+    sn = await sounds();
+    check('typing a second puts it exactly there', sn[0].at === 2.4 && Math.abs(sn[0].end - 0.6) < 0.05, JSON.stringify(sn));
+    // the live view plays it, in step with the reel
+    const at = sn[0].at, len = sn[0].end - sn[0].start;
+    const listen = async () => {
+      await seek(at - 0.7);
+      await page.evaluate(() => S.live.play());
+      const trace = [];
+      for (let k = 0; k < 17; k++) { await page.waitForTimeout(90); trace.push(await page.evaluate(() => { const d = S.live.debug(); return { T: d.time, s: d.sounds[0], duck: d.music ? d.music.duck : null }; })); }
+      await page.evaluate(() => S.live.pause());
+      return trace;
+    };
+    let trace = await listen();
+    let inside = trace.filter((q) => q.T > at + 0.15 && q.T < at + len - 0.1), outside = trace.filter((q) => q.T < at - 0.05 || q.T > at + len + 0.12);
+    check('while the reel plays, the sound is heard from its moment to its end, in step with the picture',
+      inside.length >= 2 && inside.every((q) => q.s && !q.s.paused && Math.abs(q.s.t - (q.T - at)) < 0.09 && Math.abs(q.s.level - 1) < 0.05)
+      && outside.length >= 3 && outside.every((q) => !q.s || q.s.level === 0), JSON.stringify(trace.map((q) => [+q.T.toFixed(2), q.s && +q.s.t.toFixed(2), q.s && q.s.level])));
+    check('an effect goes straight out, beside the music', inside.every((q) => q.s.bus === 'master'));
+    await page.locator('.tsn').click();
+    const sb = await page.locator('[data-k="sndvol"]').boundingBox();
+    await page.mouse.click(sb.x + sb.width * 0.75, sb.y + sb.height / 2);      // the page reads right to left: a quarter of the way up
+    await page.waitForTimeout(300);
+    const quiet = (await sounds())[0].volume;
+    check('its own volume slider', quiet > 0.3 && quiet < 0.7, String(quiet));
+    await page.click('[data-f="sndkind"] button:has-text("קריינות")');
+    await page.waitForTimeout(300);
+    check('a sound can be marked as a voice-over', (await sounds())[0].kind === 'voice' && (await page.locator('.ihead h2').innerText()) === 'קריינות' && (await page.locator('.tsn.voice').count()) === 1);
+    trace = await listen();
+    inside = trace.filter((q) => q.T > at + 0.15 && q.T < at + len - 0.1);
+    check('a voice-over goes with what is said, at the level it was given', inside.length >= 2 && inside.every((q) => q.s.bus === 'voice' && Math.abs(q.s.level - quiet) < 0.05), JSON.stringify(inside.map((q) => [q.s.bus, q.s.level, q.duck])));
+    await page.click('[data-f="sndkind"] button:has-text("אפקט")');
+    await page.waitForTimeout(200);
+    await shot('13a-sound-effect');
+    // a voice-over recorded over the picture
+    await page.keyboard.press('Escape');
+    await tool('sound');
+    await seek(0.5);
+    await page.click('#recvoice');
+    await page.waitForSelector('#recnote');
+    await page.waitForTimeout(1300);
+    const during = await page.evaluate(() => ({ rec: !!S.rec, playing: S.live.playing, hushed: S.live.debug().hushed, time: S.live.time }));
+    check('recording a voice-over plays the reel from the playhead, without its sound', during.rec && during.playing && during.hushed && during.time > 1.2, JSON.stringify(during));
+    await shot('13b-recording');
+    await page.click('#recvoice');
+    await page.waitForFunction(() => S.plan.sounds.length === 2, null, { timeout: 30000 });
+    await page.waitForTimeout(400);
+    sn = await sounds();
+    const rec = sn[1], state = await page.evaluate(() => ({ rec: !!S.rec, playing: S.live.playing, hushed: S.live.debug().hushed, files: Object.keys(S.project.sounds) }));
+    check('the recording lies on the reel from where it began, as a voice-over', rec.kind === 'voice' && rec.file === 'voiceover.m4a' && rec.at === 0.5 && rec.end > 1.0 && rec.end < 3.5 && state.files.includes('voiceover.m4a'), JSON.stringify(rec));
+    check('and the reel is heard again', !state.rec && !state.playing && !state.hushed, JSON.stringify(state));
+    await saved();
+    // the rendered video has both, where the lane shows them
+    await page.evaluate(() => doRender(true));
+    await idle();
+    const pr = await project(), url = `${pr.outputs.preview.url}?v=${pr.outputs.preview.mtime}`;
+    const ding = await tone(url, 2500, [at - 0.4, at + 0.1, at + 0.35, at + len + 0.3]);
+    check('the preview with sounds is fresh', pr.outputs.preview.key === pr.render_key && pr.plan.sounds.length === 2);
+    check('the rendered video has the effect exactly where its lane shows it', ding[1] > 20 * ding[0] && ding[2] > 20 * ding[0] && ding[1] > 20 * ding[3], JSON.stringify(ding.map((v) => +v.toFixed(5))));
+    const all = await page.evaluate(async (url) => {
+      const au = await new OfflineAudioContext(1, 48000, 48000).decodeAudioData(await (await fetch(url)).arrayBuffer());
+      return au.duration;
+    }, url);
+    check('and is as long as the reel', Math.abs(all - pr.duration) < 0.06, `${all} vs ${pr.duration}`);
+    await view('live');
+    // Claude knows sounds: asked for an effect on a cut, it adds one by the footage it starts over, from the project's files
+    const wantS = await page.evaluate(() => {
+      const tl = RC.timeline(S.plan), segs = S.plan.segments, last = segs[segs.map((s) => s.clip_id).lastIndexOf('c1')];
+      const k = segs.findIndex((s) => s.clip_id === 'c1' && last.start >= s.start - 0.01 && last.start <= s.end + 0.01);
+      return tl[k].start + (last.start - segs[k].start) / (segs[k].speed || 1);
+    });
+    await tool('chat');
+    await page.fill('.composer textarea', 'תוסיף אפקט על החיתוך האחרון');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.msg.ai:has-text("האפקט")', { timeout: 60000 });
+    await page.waitForTimeout(400);
+    let after = await sounds();
+    check('Claude, told about sounds, adds one of the project\'s', (await page.locator('.msg.ai').last().innerText()).includes('הוספתי את האפקט') && after.length === 3 && after[2].file === 'ding.m4a', JSON.stringify(after.map((x) => x.file)));
+    check('the clean-up puts it on the moment of the footage Claude named, as long as its file, and drops a file the project does not have',
+      after.length === 3 && Math.abs(after[2].at - wantS) < 0.011 && Math.abs(after[2].end - 0.6) < 0.05 && after[2].volume === 0.8 && after[2].over_clip === null, JSON.stringify([wantS, after[2]]));
+    check('and the sounds that were there stay as they were', JSON.stringify(after.slice(0, 2)) === JSON.stringify(sn));
+    await page.keyboard.press('Control+KeyZ');
+    await saved();
+    // a sound follows the picture it starts over; D and Delete; a sound goes with the piece it lay on
+    await page.evaluate(() => edit((pl) => { pl.segments[0].start = RC.r2(pl.segments[0].start + 0.2); }));
+    after = await sounds();
+    check('when a piece before a sound is trimmed, the sound moves with its picture', Math.abs(after[0].at - (sn[0].at - 0.2)) < 0.011 && Math.abs(after[1].at - (sn[1].at - 0.2)) < 0.011, JSON.stringify(after.map((x) => x.at)));
+    await page.keyboard.press('Control+KeyZ');
+    await page.locator('.tsn:not(.voice)').click();
+    await page.keyboard.press('KeyD');
+    after = await sounds();
+    check('D makes a copy of the sound right after it', after.length === 3 && after[2].file === 'ding.m4a' && Math.abs(after[2].at - (sn[0].at + len)) < 0.011, JSON.stringify(after.map((x) => x.at)));
+    await page.keyboard.press('Delete');
+    check('Delete removes the selected sound only', (await sounds()).length === 2 && (await clips()) === nPieces);
+    const under = await page.evaluate((t) => { const tl = RC.timeline(S.plan); let k = 0; tl.forEach((x, i) => { if (t >= x.start - 1e-6) k = i; }); return k; }, sn[0].at);
+    await page.locator('.tclip').nth(under).click();
+    await page.keyboard.press('Delete');
+    after = await sounds();
+    check('deleting a piece takes the effect that lay on it along, and says so', !after.some((x) => x.file === 'ding.m4a') && (await toastText()).includes('צליל'), `${JSON.stringify(after.map((x) => x.file))} ${await toastText()}`);
+    await page.keyboard.press('Control+KeyZ');
+    check('⌘Z brings the piece back with its sound', (await sounds()).length === 2 && (await clips()) === nPieces);
+    await page.keyboard.press('Escape');
+    await shot('13c-sounds');
+    // without sounds the edit is what it was
+    await page.evaluate(() => edit((pl) => { pl.sounds = []; }));
+    await saved();
+    check('with the sounds taken off, the lane is gone and the edit is what it was', (await page.locator('.track.h-snd').count()) === 0 && Math.round(await hOf('#tl')) === Math.round(tlPlain) && (await project()).render_key === keyQ);
   }
 
   // ---------------------------------------------------------------- post: CSV import, learning, export

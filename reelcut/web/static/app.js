@@ -75,6 +75,8 @@ const IC = {
   tall: '<path d="M12 3v18M7 8l5-5 5 5M7 16l5 5 5-5"/>',
   help: '<circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01"/>',
   back: '<path d="M9 18l6-6-6-6"/>',
+  mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   wave: '<path d="M3 10v4M7.5 6v12M12 3v18M16.5 7v10M21 10v4"/>',
 };
 function icon(n, size) { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("class", "i"); if (size) { s.style.width = s.style.height = size + "px"; } s.innerHTML = IC[n] || ""; return s; }
@@ -178,6 +180,7 @@ function normalize(pl) {
   for (const s of pl.segments) { s.transition ??= "cut"; s.transition_duration ??= 0.4; s.zoom ??= "none"; s.zoom_amount ??= 1.15; s.zoom_x ??= 0.5; s.zoom_y ??= 0.5; s.look ??= "none"; s.volume ??= 1; s.levels ??= []; }
   pl.overlays = pl.overlays.map((o) => ({ ...TEXT0, ...o }));
   pl.layers = (pl.layers || []).map((L) => ({ ...LAYER0, ...L }));
+  pl.sounds = (pl.sounds || []).map((x) => ({ ...SOUND0, ...x }));
   pl.fade_in ??= false; pl.fade_out ??= false;
   pl.music_start ??= 0; pl.music_levels ??= [];
   return pl;
@@ -185,6 +188,9 @@ function normalize(pl) {
 // what is shown over the picture (plan.Layer): footage or an uploaded image, at second `at` of the reel
 const LAYER0 = { kind: "clip", clip_id: "", image: "", start: 0, end: 2, at: 0, over_clip: null, over_time: null, speed: 1, reframe: "auto",
   zoom: "none", zoom_amount: 1.15, zoom_x: 0.5, zoom_y: 0.5, look: "none", keep_audio: false, volume: 1, size: 1, x: 0.5, y: 0.5, corner: 0, fade: 0 };
+
+// a sound heard on top of the reel (plan.Sound): an effect or a voice-over, from second `at` of the reel
+const SOUND0 = { file: "", kind: "effect", at: 0, over_clip: null, over_time: null, start: 0, end: 1, volume: 1, fade: 0 };
 
 // ================================================================== state
 const S = {
@@ -199,6 +205,7 @@ const S = {
   openMsgs: new Set(), openNotes: false, src: null,  // src: the source player of the piece being trimmed (kept across redraws)
   copied: null,                                      // the settings of a piece, copied with ⌘C: {seg, n (its number then), wide}
   addOver: false, brandImages: [], keepImages: false, // the raw-footage tool: a click puts footage over the picture; the images kept for every project
+  rec: null,                                         // a voice-over being recorded: {mr (the recorder), at (where in the reel it began), project}
 };
 
 window.addEventListener("hashchange", route);
@@ -413,7 +420,10 @@ function fixSel() {
   }
   if (S.sel && S.sel.kind === "ov" && S.sel.i >= S.plan.overlays.length) S.sel = null;
   if (S.sel && S.sel.kind === "ly" && S.sel.i >= S.plan.layers.length) S.sel = null;
+  if (S.sel && S.sel.kind === "snd" && S.sel.i >= S.plan.sounds.length) S.sel = null;
 }
+// the sound (an effect, a voice-over) that is selected, or null
+const selSound = () => (S.plan && S.sel && S.sel.kind === "snd" && S.plan.sounds[S.sel.i] ? S.sel.i : null);
 // the layer over the picture that is selected, or null
 const selLayer = () => (S.plan && S.sel && S.sel.kind === "ly" && S.plan.layers[S.sel.i] ? S.sel.i : null);
 // the piece that is selected on the timeline, or null (also when several are)
@@ -576,7 +586,7 @@ function setRenderKey(k) { if (k) { S.renderKey = k; updateStale(); } }
 
 // ---- the live view
 const liveData = () => ({ plan: S.plan, clips: S.index.clips, info: S.project.clip_info, style: S.project.style, targets: S.project.targets || {},
-  music: { on: useMusic(), volume: S.project.music_volume }, images: S.project.images || {} });
+  music: { on: useMusic(), volume: S.project.music_volume }, images: S.project.images || {}, sounds: S.project.sounds || {} });
 // after every change of the edit, of the subtitle style or of the music: the live view shows it at once
 function syncLive() { if (S.live && S.plan && S.index) S.live.setEdit(liveData()); }
 function startLive() {
@@ -585,7 +595,7 @@ function startLive() {
     const name = encodeURIComponent(S.project.name);
     S.live = RCLive.create({
       onTime: (t) => { if (S.live) setPlayhead(t, false); },
-      onState: () => { if (S.live) updatePlayBtn(); },
+      onState: () => { if (S.live) { updatePlayBtn(); if (S.rec && !S.live.playing) stopRecord(); } },   // a recording ends when the reel stops
       framing: (q) => api("GET", `/api/projects/${name}/framing/${q.clip_id}?start=${q.start}&end=${q.end}&reframe=${q.reframe}`),
     });
     S.live.el.addEventListener("click", togglePlay);
@@ -596,6 +606,7 @@ function startLive() {
 }
 function killLive() {
   clearTimeout(S.liveTimer);
+  if (S.rec) stopRecord();
   const l = S.live;
   S.live = null; S.liveSrc = null;
   if (l) l.destroy();
@@ -968,6 +979,8 @@ function soundTool() {
     const fd = new FormData(); fd.append("file", musicIn.files[0]);
     try { await api("POST", `/api/projects/${enc()}/music`, fd); toast("המוזיקה נוספה"); await refreshMeta(); renderTimeline(); } catch (e) { toast(e.message, true); }
   } });
+  const mine = S.project.sounds || {}, names = Object.keys(mine);
+  const sndIn = h("input", { type: "file", accept: "audio/*,.m4a,.mp3,.wav", class: "hidden", id: "soundfile", onchange: () => { if (sndIn.files[0]) uploadSound(sndIn.files[0]); sndIn.value = ""; } });
   return h("div", { class: "stack" },
     h("h3", { class: "first" }, "הסאונד המקורי"),
     scopeBar(),
@@ -1004,7 +1017,17 @@ function soundTool() {
         h("button", { class: "btn sm ghost danger", onclick: async () => { try { await api("DELETE", `/api/projects/${enc()}/music`); await refreshMeta(); renderTimeline(); } catch (e) { toast(e.message, true); } } }, "הסרת המוזיקה"))] : [
       h("p", { class: "muted small", style: { margin: 0 } }, "עוד אין מוזיקה בסרטון."),
       h("div", { class: "row" }, h("button", { class: "btn sm", onclick: () => musicIn.click() }, icon("up", 13), "העלאת מוזיקה"))],
-    musicIn);
+    h("h3", {}, "אפקטים וקריינות"),
+    names.length ? h("div", { class: "row wrap", id: "sndlist" }, names.map((n) => h("button", { class: "chip pick", title: `הוספת ״${n}״ לסרטון, במקום הסמן`, onclick: () => addSound(n) },
+      icon("wave", 11), n.replace(/\.[^.]+$/, ""), h("span", { class: "muted" }, secs(mine[n].duration)))))
+      : h("p", { class: "muted small", style: { margin: 0 } }, "צליל קצר על חיתוך או על רגע בסרטון, או קריינות שמקליטים מעל התמונה."),
+    h("div", { class: "row" },
+      h("button", { class: "btn sm", id: "addsound", onclick: () => sndIn.click() }, icon("up", 13), "העלאת צליל"),
+      h("button", { class: "btn sm" + (S.rec ? " danger" : ""), id: "recvoice", title: S.rec ? "סיום ההקלטה" : "הסרטון מתנגן מהסמן בלי קול, ומה שנאמר למיקרופון מוקלט מעליו", onclick: toggleRecord },
+        icon(S.rec ? "stop" : "mic", 13), S.rec ? "עצירת ההקלטה" : "הקלטת קריינות")),
+    S.rec ? h("div", { class: "small rec", id: "recnote" }, "מקליט… הסרטון מתנגן בלי קול, כדי שלא ייכנס להקלטה. ההקלטה נעצרת גם כשעוצרים את הניגון.")
+      : names.length ? h("div", { class: "small muted" }, "לחיצה על צליל מוסיפה אותו במקום הסמן. בציר הזמן גוררים אותו למקומו, ולחיצה עליו פותחת את ההגדרות שלו.") : null,
+    musicIn, sndIn);
 }
 
 // ---- look: colour and zoom
@@ -1184,9 +1207,10 @@ function edit(fn, opts = {}) {
   const an = RC.anchors(S.plan), sig = segSig(S.plan);
   fn(S.plan);
   if (segSig(S.plan) !== sig) {
-    const gone = RC.reattach(S.plan, an, { dropOrphans: opts.dropOrphans }), lost = an.goneLayers || 0;
-    const what = [gone === 1 ? "הטקסט" : gone ? `${gone} טקסטים` : "", lost === 1 ? "השכבה" : lost ? `${lost} שכבות` : ""].filter(Boolean);
-    if (what.length) toast(`${what.join(" ו")} ${gone + lost === 1 ? (gone ? "שהיה על הקטע נמחק" : "שהייתה מעל הקטע נמחקה") : "שהיו על הקטע נמחקו"} יחד איתו (⌘Z מחזיר)`);
+    const gone = RC.reattach(S.plan, an, { dropOrphans: opts.dropOrphans }), lost = an.goneLayers || 0, quiet = an.goneSounds || 0;
+    const what = [gone === 1 ? "הטקסט" : gone ? `${gone} טקסטים` : "", lost === 1 ? "השכבה" : lost ? `${lost} שכבות` : "", quiet === 1 ? "הצליל" : quiet ? `${quiet} צלילים` : ""].filter(Boolean);
+    const and = (w) => "ו" + (/^\d/.test(w) ? "-" : "") + w;   // "הטקסט, השכבה ו-2 צלילים"
+    if (what.length) toast(`${what.length > 1 ? what.slice(0, -1).join(", ") + " " + and(what[what.length - 1]) : what[0]} ${gone + lost + quiet === 1 ? (lost ? "שהייתה מעל הקטע נמחקה" : "שהיה על הקטע נמחק") : "שהיו על הקטע נמחקו"} יחד איתו (⌘Z מחזיר)`);
   }
   afterEdit(opts);
 }
@@ -1196,6 +1220,7 @@ function afterEdit(opts = {}) {
   const total = totalDur(S.plan);
   S.plan.layers = S.plan.layers.filter((L) => RC.fitLayer(L, total));   // nothing lies over the picture after the reel has ended
   RC.tidyMusic(S.plan, total);
+  S.plan.sounds = S.plan.sounds.filter((x) => RC.fitSound(RC.tidySound(x, soundLen(x.file)), total));   // nor is anything heard after it
   fixSel();
   scheduleSave();
   syncLive();
@@ -1284,8 +1309,8 @@ function renderStage() {
   const el = $("#insp");
   if (!el || !S.plan) return;
   const i = S.sel && S.sel.stay ? null : selSeg();   // one piece picked with ⌘ / ⇧ is not opened
-  const ly = selLayer();
-  keepFocus(el, () => fill(el, ...(ly != null ? layerView(ly) : i != null ? pieceView(i) : storyView())));
+  const ly = selLayer(), sn = selSound();
+  keepFocus(el, () => fill(el, ...(ly != null ? layerView(ly) : sn != null ? soundView(sn) : i != null ? pieceView(i) : storyView())));
   paintFrames();
 }
 // what is said in a piece (empty when it is silent or muted)
@@ -1613,11 +1638,25 @@ function layerRows(pl) {
   return { row, n: ends.length };
 }
 const overH = () => (S.plan && S.plan.layers && S.plan.layers.length ? layerRows(S.plan).n * OVER_ROW + 6 : 0);
-const tlBase = () => TL_H + overH();   // the standard height of the timeline
+/* The same for the lane of effects and voice-over: there only when the edit has a sound, with the sounds
+   that are heard together in rows. */
+const SND_ROW = 22;
+function soundRows(pl) {
+  const ends = [], row = [];
+  pl.sounds.map((x, i) => i).sort((a, b) => pl.sounds[a].at - pl.sounds[b].at).forEach((i) => {
+    const x = pl.sounds[i];
+    let r = ends.findIndex((t) => t <= x.at + 1e-6);
+    if (r < 0) r = Math.min(ends.length, 3);
+    ends[r] = Math.max(ends[r] || 0, x.at + RC.soundDur(x)); row[i] = r;
+  });
+  return { row, n: ends.length };
+}
+const sndH = () => (S.plan && S.plan.sounds && S.plan.sounds.length ? soundRows(S.plan).n * SND_ROW + 6 : 0);
+const tlBase = () => TL_H + overH() + sndH();   // the standard height of the timeline
 // a taller timeline gives its extra height to the lanes where precise work happens: sound first, then picture and music
 function sizeLanes(el) {
   const extra = Math.max(0, (el.clientHeight || tlBase()) - tlBase()), v = Math.round(extra * 0.32), m = Math.round(extra * 0.2);
-  LANES = { ...LANE0, over: overH(), video: LANE0.video + v, music: LANE0.music + m, sound: LANE0.sound + extra - v - m };
+  LANES = { ...LANE0, over: overH(), snd: sndH(), video: LANE0.video + v, music: LANE0.music + m, sound: LANE0.sound + extra - v - m };
 }
 // where the level line sits inside a lane block of height H: 0 at the bottom, `max` at the top
 const laneH = (k) => LANES[k] - 9;  // a block inside a lane: 4px above and below, and the lane's own border
@@ -1650,8 +1689,8 @@ function renderTimeline() {
     h("span", { class: "time", id: "tltime" }, `${tc(S.playhead)} / ${tc(total)}`),
     h("span", { class: "sep" }),
     lb("cut", "חיתוך", { id: "cmd-split", title: "חיתוך הקטע במקום הסמן (S)", onclick: splitAtPlayhead }),
-    lb("copy", "שכפול", { id: "cmd-dup", title: "שכפול הקטע, הטקסט או השכבה שנבחרו (D)", disabled: !S.sel || S.sel.kind === "segs", onclick: duplicateSel }),
-    lb("trash", "מחיקה", { id: "cmd-del", title: "מחיקת הקטע, הטקסט או השכבה שנבחרו (Delete)", disabled: !S.sel, onclick: deleteSel }),
+    lb("copy", "שכפול", { id: "cmd-dup", title: "שכפול הקטע, הטקסט, השכבה או הצליל שנבחרו (D)", disabled: !S.sel || S.sel.kind === "segs", onclick: duplicateSel }),
+    lb("trash", "מחיקה", { id: "cmd-del", title: "מחיקת הקטע, הטקסט, השכבה או הצליל שנבחרו (Delete)", disabled: !S.sel, onclick: deleteSel }),
     h("span", { class: "sep" }),
     h("button", { class: "btn icon ghost", title: "ביטול הפעולה האחרונה (⌘Z)", disabled: !S.hist.length, onclick: undo }, icon("undo")),
     h("button", { class: "btn icon ghost", title: "ביצוע שוב (⇧⌘Z)", disabled: !S.fut.length, onclick: redo }, icon("redo")),
@@ -1676,6 +1715,7 @@ function renderTimeline() {
     head("video", "video", "וידאו", "media"),
     head("sound", "wave", "סאונד", "sound", withSound.length ? tog("tog-sound", anyOn, "השתקת הסאונד של כל הקטעים", "החזרת הסאונד לכל הקטעים",
       () => edit((p) => p.segments.forEach((s) => { if (hasSound(s)) s.keep_audio = !anyOn; }))) : null),
+    pl.sounds.length ? head("snd", "mic", "צלילים", "sound") : null,
     head("cc", "cc", "כתוביות", "captions", tog("tog-cc", pl.captions, "הסתרת הכתוביות", "הצגת כתוביות", () => edit((p) => (p.captions = !p.captions)))),
     head("music", "music", "מוזיקה", "sound", S.project.music ? tog("tog-music", useMusic(), "השתקת המוזיקה", "השמעת המוזיקה",
       async () => { const v = !useMusic(); if (await putSettings({ use_music: v })) { S.project.use_music = v; renderTimeline(); renderTools(); syncLive(); } }) : null));
@@ -1808,6 +1848,29 @@ function drawTracks() {
     atrack.append(a);
   });
 
+  // effects and voice-over: each on its moment, with its waveform
+  let strack = null;
+  if (pl.sounds.length) {
+    const rows = soundRows(pl), BH = SND_ROW - 3;
+    strack = h("div", { class: "track h-snd", style: { height: LANES.snd + "px" } });
+    pl.sounds.forEach((x, i) => {
+      const dur = RC.soundDur(x), w = Math.max(8, dur * pps), voice = x.kind === "voice", pk = S.peaks["snd:" + x.file], kids = [];
+      if (!pk) loadSoundPeaks(x.file);
+      else if (pk.peaks && pk.peaks.length) {
+        const cv = h("canvas", { class: "awave" });
+        drawWave(cv, Math.round(w), BH, (c) => peakAt(pk, x.start + c / pps, x.start + (c + 1) / pps) * Math.min(1, RC.soundLevelAt(x, (c + 0.5) / pps)), voice ? "rgba(255,196,120,.75)" : "rgba(214,180,255,.75)");
+        kids.push(cv);
+      }
+      const b = h("div", { class: "tsn" + (S.sel && S.sel.kind === "snd" && S.sel.i === i ? " sel" : "") + (voice ? " voice" : ""), "data-i": i,
+        title: `${soundName(x)} · ${voice ? "קריינות" : "אפקט"} · ${secs(dur)} · ${pct(x.volume)}`,
+        style: { left: X(x.at) + "px", width: w + "px", top: 3 + rows.row[i] * SND_ROW + "px", height: BH + "px" } },
+        kids, h("span", {}, soundName(x)),
+        h("div", { class: "hdl l", title: "גרירה מקצרת או מאריכה את הצליל" }), h("div", { class: "hdl r", title: "גרירה מקצרת או מאריכה את הצליל" }));
+      b.addEventListener("pointerdown", (e) => sndPointer(e, i));
+      strack.append(b);
+    });
+  }
+
   // subtitles
   const ctrack = h("div", { class: "track h-cc", title: "כתוביות. לעיצוב ולתיקון מילים: הכלי ״כתוביות״" });
   ctrack.addEventListener("click", () => openTool("captions"));
@@ -1846,7 +1909,7 @@ function drawTracks() {
   } else mtrack.append(h("span", { class: "addhint", onclick: () => openTool("sound") }, "+ מוזיקה"));
 
   const ph = h("div", { class: "ph", id: "ph", style: { left: X(S.playhead) + "px" } });
-  const inner = h("div", { class: "tlinner", style: { width: width + "px" } }, ruler, ttrack, otrack, vtrack, atrack, ctrack, mtrack, ph);
+  const inner = h("div", { class: "tlinner", style: { width: width + "px" } }, ruler, ttrack, otrack, vtrack, atrack, strack, ctrack, mtrack, ph);
   // a click on an empty part of the picture, sound or text lanes clears the selection: back to the whole story
   inner.addEventListener("pointerdown", (e) => { if (e.target.classList.contains("track") && !e.target.classList.contains("h-cc") && S.sel) select(null); });
   const keep = sc.scrollLeft;
@@ -2420,6 +2483,146 @@ function lyBoxPointer(e) {
 }
 
 // ================================================================== commands
+// ---- effects and voice-over: sounds heard on top of the reel
+const soundLen = (file) => ((S.project.sounds || {})[file] || {}).duration || 0;
+const soundName = (x) => String(x.file).replace(/\.[^.]+$/, "");
+function loadSoundPeaks(file) {
+  const key = "snd:" + file;
+  if (S.peaks[key] || !(S.project.sounds || {})[file]) return;
+  const name = S.project.name;
+  S.peaks[key] = { loading: true };
+  api("GET", `/api/projects/${enc()}/sound-peaks/${encodeURIComponent(file)}`).then((d) => { if (S.project && S.project.name === name) { S.peaks[key] = d; drawTracks(); } }).catch(() => {});
+}
+// a sound on its lane: click = select, drag = move it in time, drag an edge = trim it.
+// It catches on the cuts, on the beats, on the playhead and on both ends of the reel; Alt lets it move freely.
+function sndPointer(e, i) {
+  if (e.button !== 0) return;
+  e.preventDefault(); e.stopPropagation();
+  if (claudeBusy()) return;
+  const x0 = e.clientX, A = clone(S.plan.sounds[i]), total = totalDur(S.plan), len0 = RC.soundDur(A), room = soundLen(A.file) || A.end;
+  const mode = e.target.classList.contains("hdl") ? (e.target.classList.contains("l") ? "l" : "r") : "move";
+  const marks = [0, total, S.playhead, ...timeline(S.plan).map((q) => q.start), ...beatsNow()];
+  const near = (t, ev) => { if (ev.altKey) return t; const m = marks.reduce((b, q) => (Math.abs(q - t) < Math.abs(b - t) ? q : b)); return Math.abs(m - t) * S.pps < 7 ? m : t; };
+  let snapped = false;
+  const onMove = (ev) => {
+    const dx = ev.clientX - x0;
+    if (!snapped && Math.abs(dx) < 4) return;
+    if (!snapped) { snap(); snapped = true; }
+    const dt = dx / S.pps, x = S.plan.sounds[i];
+    if (mode === "move") x.at = r2(clamp(near(A.at + dt, ev), 0, Math.max(0, total - len0)));
+    else if (mode === "l") {   // the in-point moves with the edge: what was heard at a moment stays on that moment
+      const d = clamp(near(A.at + dt, ev) - A.at, Math.max(-A.at, -A.start), len0 - RC.SOUND_MIN);
+      x.at = r2(A.at + d); x.start = r2(A.start + d);
+    } else {
+      const d = clamp(near(A.at + len0 + dt, ev) - (A.at + len0), RC.SOUND_MIN - len0, Math.max(0, Math.min(total - A.at - len0, room - A.end)));
+      x.end = r2(A.end + d);
+    }
+    S.sel = { kind: "snd", i };
+    drawTracks();
+    syncLive();
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
+    if (snapped) return afterEdit();
+    const x = S.plan.sounds[i];
+    select({ kind: "snd", i });
+    if (S.playhead < x.at || S.playhead >= x.at + RC.soundDur(x)) setPlayhead(x.at);
+  };
+  window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
+}
+// The settings of one sound. Where it is heard is set on its lane, by dragging it.
+function soundView(i) {
+  const pl = S.plan, x = pl.sounds[i], info = (S.project.sounds || {})[x.file] || {}, voice = x.kind === "voice";
+  const total = totalDur(pl), len = RC.soundDur(x), room = info.duration || x.end;
+  const set = (k, v) => edit((p) => (p.sounds[i][k] = v));
+  const num = (k, value, step, min, max, fn) => h("input", { type: "number", step, min, max, "data-k": k, value: Number(value).toFixed(2), onchange: (e) => fn(clamp(parseFloat(e.target.value) || 0, min, max)) });
+  return [
+    h("div", { class: "ihead" },
+      h("button", { class: "btn icon ghost", title: "חזרה לכל הקטעים (Esc)", onclick: () => select(null) }, icon("back")),
+      h("h2", {}, voice ? "קריינות" : "אפקט"),
+      h("span", { class: "chip one", title: x.file }, `${soundName(x)} · ${secs(len)}`),
+      h("button", { class: "btn icon ghost", title: "שכפול הצליל (D)", onclick: duplicateSel }, icon("copy")),
+      h("button", { class: "btn icon ghost danger", title: "מחיקת הצליל (Delete)", onclick: deleteSel }, icon("trash"))),
+    h("div", { class: "why" }, voice ? "הקריינות נשמעת מעל הסרטון, והמוזיקה מונמכת מעצמה בזמן שהיא נשמעת." : "האפקט נשמע מעל הסאונד של הסרטון, מהרגע שבו הוא מונח בציר הזמן."),
+    h("div", { class: "piece" },
+      h("div", { class: "stack" },
+        info.url ? h("audio", { class: "sndplay", controls: true, preload: "metadata", src: info.url }) : h("div", { class: "small muted" }, "קובץ הצליל לא נמצא בפרויקט."),
+        h("div", { class: "small muted" }, "כדי למקם: גוררים את הצליל בפס ״צלילים״ שבציר הזמן. גרירת קצה שלו מקצרת או מאריכה אותו."),
+        h("div", { class: "small muted" }, "הצליל צמוד לתמונה שמתחתיו: כשמקצרים, מזיזים או מוחקים קטעים, הוא זז איתם.")),
+      h("div", { class: "stack" },
+        h("div", { class: "field", "data-f": "sndkind" }, "סוג הצליל", segc([["effect", "אפקט"], ["voice", "קריינות"]], x.kind, (v) => set("kind", v))),
+        slider("עוצמה", x.volume, { min: 0, max: 2, step: 0.05, k: "sndvol" }, (v) => set("volume", v)),
+        slider("עמעום בכניסה וביציאה", Math.min(x.fade, len / 2), { min: 0, max: Math.max(0.05, Math.min(RC.SOUND_FADE, r2(len / 2))), step: 0.05, k: "sndfade", show: (v) => (v ? secs(v) : "ללא") }, (v) => set("fade", v)),
+        h("div", { class: "grid2" },
+          h("div", { class: "field" }, "נשמע מהשנייה", num("sndat", x.at, 0.05, 0, Math.max(0, total - RC.SOUND_MIN), (v) => set("at", v))),
+          h("div", { class: "field" }, "אורך (שניות)", num("sndlen", len, 0.1, RC.SOUND_MIN, Math.max(RC.SOUND_MIN, room - x.start), (v) => set("end", r2(x.start + v))))),
+        h("div", { class: "field" }, "מתחיל בשנייה (בקובץ הצליל)", num("sndstart", x.start, 0.05, 0, Math.max(0, x.end - RC.SOUND_MIN), (v) => set("start", v))))),
+  ];
+}
+// a sound of the project onto the reel, from the playhead
+function addSound(file, patch = {}) {
+  if (claudeBusy()) return toast(BUSY, true);
+  const info = (S.project.sounds || {})[file];
+  if (!info) return;
+  const total = totalDur(S.plan), x = { ...SOUND0, file, start: 0, end: info.duration, at: r2(clamp(S.playhead, 0, Math.max(0, total - 0.3))), ...patch };
+  x.at = r2(clamp(x.at, 0, Math.max(0, total - RC.SOUND_MIN)));
+  if (total - x.at < RC.SOUND_MIN) return toast("הסמן בסוף הסרטון: אין שם מקום לצליל");
+  edit((p) => { p.sounds.push(x); S.sel = { kind: "snd", i: p.sounds.length - 1 }; });
+  const cut = RC.soundDur(x) < info.duration - 0.05 && !patch.end;
+  toast(x.kind === "voice" ? "הקריינות נוספה לסרטון" : cut ? "הצליל נוסף, וקוצר כדי להסתיים עם הסרטון" : "הצליל נוסף במקום הסמן. גוררים אותו בציר הזמן כדי למקם.");
+}
+async function uploadSound(f, patch) {
+  const fd = new FormData(); fd.append("file", f, f.name || "sound");
+  const name = S.project.name;
+  try {
+    const r = await api("POST", `/api/projects/${enc()}/sounds`, fd);
+    if (!S.project || S.project.name !== name) return;
+    S.project.sounds = r.sounds;
+    syncLive();
+    addSound(r.name, patch);
+  } catch (e) { toast(e.message, true); }
+}
+/* Recording a voice-over: the reel plays from the playhead without its sound (so nothing of it gets into
+   the microphone) while the creator speaks over the picture. It ends at a second click, when the reel is
+   paused or when it ends; the recording then lies on the reel from where it began. */
+async function toggleRecord() {
+  if (S.rec) return stopRecord();
+  if (claudeBusy()) return toast(BUSY, true);
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) return toast("הדפדפן הזה לא תומך בהקלטה. אפשר להקליט באפליקציה אחרת ולהעלות את הקובץ.", true);
+  if (liveWait()) return toast("התצוגה החיה עוד בהכנה. עוד רגע…");
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch { return toast("אין גישה למיקרופון. צריך לאשר אותה בדפדפן.", true); }
+  if (!S.plan || !S.live || S.rec) { stream.getTracks().forEach((t) => t.stop()); return; }
+  let mr;
+  try { mr = new MediaRecorder(stream); } catch { stream.getTracks().forEach((t) => t.stop()); return toast("ההקלטה לא התחילה", true); }
+  const parts = [], project = S.project.name;
+  if (S.playhead >= totalDur(S.plan) - 0.3) setPlayhead(0);
+  const at = r2(S.playhead);
+  mr.ondataavailable = (ev) => { if (ev.data && ev.data.size) parts.push(ev.data); };
+  mr.onstop = () => {
+    stream.getTracks().forEach((t) => t.stop());
+    if (!parts.length || !S.project || S.project.name !== project) return;
+    const type = mr.mimeType || parts[0].type || "audio/webm";
+    uploadSound(new File(parts, "voiceover" + (/mp4|aac/.test(type) ? ".mp4" : /ogg/.test(type) ? ".ogg" : ".webm"), { type }), { kind: "voice", at });
+  };
+  S.rec = { mr, at, project };
+  goLive();
+  S.live.hush(true);
+  if (S.src && !S.src.video.paused) S.src.video.pause();
+  if (!S.live.playing) S.live.play();
+  mr.start();
+  renderTools();
+}
+function stopRecord() {
+  const r = S.rec;
+  if (!r) return;
+  S.rec = null;
+  if (S.live) { if (S.live.playing) S.live.pause(); S.live.hush(false); }
+  try { if (r.mr.state !== "inactive") r.mr.stop(); } catch {}
+  renderTools();
+}
+
 function segAt(t) {
   const tl = timeline(S.plan);
   for (let i = tl.length - 1; i >= 0; i--) if (t >= tl[i].start && t < tl[i].start + tl[i].dur) return i;
@@ -2447,6 +2650,11 @@ function duplicateSel() {
     L.at = r2(clamp(L.at + len, 0, Math.max(0, totalDur(p) - len)));
     p.layers.push(L); S.sel = { kind: "ly", i: p.layers.length - 1 };
   });
+  else if (S.sel.kind === "snd") edit((p) => {   // the copy comes right after
+    const x = clone(p.sounds[S.sel.i]), len = RC.soundDur(x);
+    x.at = r2(clamp(x.at + len, 0, Math.max(0, totalDur(p) - Math.min(len, 0.3))));
+    p.sounds.push(x); S.sel = { kind: "snd", i: p.sounds.length - 1 };
+  });
   else edit((p) => { const o = clone(p.overlays[S.sel.i]); const len = o.end - o.start; o.start = r2(o.end); o.end = r2(o.start + len); p.overlays.push(o); S.sel = { kind: "ov", i: p.overlays.length - 1 }; });
 }
 function deleteSel() {
@@ -2459,6 +2667,7 @@ function deleteSel() {
     if (S.plan.segments.length <= 1) return toast("חייב להישאר לפחות קטע אחד");
     edit((p) => p.segments.splice(S.sel.i, 1), { dropOrphans: true });
   } else if (S.sel.kind === "ly") edit((p) => { p.layers.splice(S.sel.i, 1); S.sel = null; });
+  else if (S.sel.kind === "snd") edit((p) => { p.sounds.splice(S.sel.i, 1); S.sel = null; });
   else edit((p) => { p.overlays.splice(S.sel.i, 1); S.sel = null; });  // deselect before the redraw, or the next text looks selected
 }
 function addText() {

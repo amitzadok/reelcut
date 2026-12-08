@@ -414,6 +414,21 @@ summary { cursor: pointer; margin-top: 6px; }
 .tly .hdl { position: absolute; top: 0; bottom: 0; width: 7px; cursor: ew-resize; }
 .tly .hdl.l { left: 0; } .tly .hdl.r { right: 0; }
 .tly:hover .hdl, .tly.sel .hdl { background: rgba(255,255,255,.28); }
+/* ---- effects and voice-over: their lane, the list of the project's sounds */
+.h-snd { background: color-mix(in srgb, #c9a0ff 6%, transparent); }
+.tsn { position: absolute; border-radius: 5px; background: color-mix(in srgb, #a678e8 42%, #1c1630); font-size: 10.5px; overflow: hidden; white-space: nowrap; cursor: grab;
+  display: flex; align-items: center; padding: 0 8px; direction: ltr; touch-action: none; user-select: none; }
+.tsn.voice { background: color-mix(in srgb, #f0a040 40%, #2a1c0c); }
+.tsn span { position: relative; z-index: 1; overflow: hidden; text-overflow: ellipsis; pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,.8); }
+.tsn.sel { outline: 2px solid #fff; z-index: 3; }
+.tsn .hdl { position: absolute; top: 0; bottom: 0; width: 6px; cursor: ew-resize; z-index: 2; }
+.tsn .hdl.l { left: 0; } .tsn .hdl.r { right: 0; }
+.tsn:hover .hdl, .tsn.sel .hdl { background: rgba(255,255,255,.28); }
+.chip.pick { cursor: pointer; color: var(--text); font-family: inherit; }
+.chip.pick:hover { border-color: #5a5d70; background: var(--panel-3); }
+.chip.pick .muted { margin-inline-start: 4px; }
+.sndplay { width: 100%; height: 36px; }
+.small.rec { color: var(--err); }
 .lybox { position: absolute; z-index: 4; box-sizing: border-box; border: 2px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.55), inset 0 0 0 1px rgba(0,0,0,.35); cursor: move; touch-action: none; }
 .lybox .c { position: absolute; width: 14px; height: 14px; background: #fff; border: 1px solid rgba(0,0,0,.55); border-radius: 3px; }
 .lybox .c.tl { left: -2px; top: -2px; cursor: nwse-resize; } .lybox .c.br { right: -2px; bottom: -2px; cursor: nwse-resize; }

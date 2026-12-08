@@ -4,6 +4,7 @@ h.mp4      horizontal 1280x720, 10s, with sound and a red square that moves from
            (something for the item tracker to follow)
 v.mp4      vertical 720x1280, 6s, no sound
 music.wav  a 120 BPM click track, 30s (something for the beat detector to find)
+ding.wav   0.6s of a 2500 Hz tone (an effect to put on a moment of the reel)
 logo.png   300x300, a yellow disc with a dark rim on a see-through background (something to lay over the picture)
 posts.csv  a spreadsheet export with performance numbers
 """
@@ -42,6 +43,12 @@ with wave.open(str(out / "music.wav"), "wb") as w:
     w.setsampwidth(2)
     w.setframerate(sr)
     w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
+
+with wave.open(str(out / "ding.wav"), "wb") as w:
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(sr)
+    w.writeframes((0.5 * np.sin(2 * np.pi * 2500 * np.arange(int(0.6 * sr)) / sr) * 32767).astype("<i2").tobytes())
 
 yy, xx = np.mgrid[0:300, 0:300]
 far = np.hypot(xx - 149.5, yy - 149.5)

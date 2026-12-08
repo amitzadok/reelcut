@@ -33,6 +33,8 @@ STATIC = Path(__file__).parent / "static"
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mts"}
 AUDIO_EXT = {".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp"}
+SOUND_EXT = AUDIO_EXT | {".webm", ".mp4", ".mov", ".opus", ".aif", ".aiff", ".weba"}  # also what a browser records
+MAX_SOUND = 600  # seconds: the longest effect or voice-over
 CLAUDE_EDITS = ("plan", "revise", "review")  # jobs that replace the plan when they finish
 
 app = FastAPI(title="reelcut")
@@ -295,12 +297,18 @@ def project_detail(name: str):
         "targets": m.get("targets") or {},
         "performance": m.get("performance") or {},
         "images": _images(p),
+        "sounds": _sounds(p),
     }
 
 
 def _images(p: Project) -> dict:
     """The project's uploaded images, as the editor needs them: {name: {w, h, url}}."""
     return {n: {**v, "url": f"/files/{p.name}/images/{quote(n)}"} for n, v in p.images().items()}
+
+
+def _sounds(p: Project) -> dict:
+    """The project's sounds (effects, voice-over), as the editor needs them: {name: {duration, url}}."""
+    return {n: {**v, "url": f"/files/{p.name}/sounds/{quote(n)}"} for n, v in p.sounds().items()}
 
 
 class SettingsIn(BaseModel):
@@ -410,7 +418,7 @@ def save_plan(name: str, plan: EditPlan, snapshot: bool = False):
     if not p.analyzed:
         raise HTTPException(400, "החומר עוד לא נותח")
     _no_claude_edit_running(name)  # its result would silently replace this save
-    plan = sanitize(plan, p.index(), snap=False, images=list(p.images()))
+    plan = sanitize(plan, p.index(), snap=False, images=list(p.images()), sounds=p.sound_lengths())
     vid = p.store_plan(plan, "עריכה ידנית") if snapshot else None
     if not snapshot:
         p.save_current(plan)
@@ -505,6 +513,43 @@ def use_brand_image(name: str, body: BrandImageIn):
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
     return {"name": _take_image(p, dst), "images": _images(p)}
+
+
+# ---- sounds heard on top of the reel: effects, and voice-over recorded in the editor
+@app.post("/api/projects/{name}/sounds")
+def upload_sound(name: str, file: UploadFile = File(...)):
+    """A sound for this project. It is kept as AAC in an MP4 file, whatever came in (an MP3, a WAV,
+    what the browser's recorder makes): every browser plays that and finds any moment of it exactly."""
+    p = get_project(name)
+    if Path(file.filename or "").suffix.lower() not in SOUND_EXT:
+        raise HTTPException(400, "קובץ צליל לא נתמך")
+    raw = _save_upload(file, p.dir / "work" / "incoming")
+    stem = re.sub(r"[^\w\-]+", "_", raw.stem, flags=re.UNICODE).strip("_")[:40] or "sound"
+    dst, n = p.dir / "sounds" / f"{stem}.m4a", 1
+    while dst.exists():
+        dst = p.dir / "sounds" / f"{stem}_{n}.m4a"
+        n += 1
+    try:
+        proxy.build_music(raw, dst)
+        length = media.sound_length(dst)
+    except media.FFmpegError:
+        length = 0.0
+    finally:
+        raw.unlink(missing_ok=True)
+    if length < 0.05 or length > MAX_SOUND:
+        dst.unlink(missing_ok=True)
+        raise HTTPException(400, "הצליל ארוך מדי (עד 10 דקות)" if length > MAX_SOUND else "לא הצלחתי לקרוא את הצליל")
+    p.add_sound(dst, length)
+    return {"name": dst.name, "sounds": _sounds(p)}
+
+
+@app.get("/api/projects/{name}/sound-peaks/{file}")
+def sound_waveform(name: str, file: str):
+    p = get_project(name)
+    f = p.dir / "sounds" / Path(file).name
+    if f.name not in p.sounds():
+        raise HTTPException(404)
+    return audio.clip_peaks(p.dir / "work", "snd_" + f.stem, f)
 
 
 @app.delete("/api/projects/{name}/music")
@@ -788,7 +833,7 @@ def _review(p: Project, job: Job, auto: bool) -> None:
     job.log("Claude צופה בתצוגה המקדימה ובודק את העריכה…")
     sheets = preview_sheets(p.output(True), plan, p.dir / "work" / "review")
     rev = review_plan(p.index(), m["brief"], plan, sheets, m.get("target_len"),
-                      style_profile.prompt_text(), progress=_claude_progress(job), images=list(p.images()))
+                      style_profile.prompt_text(), progress=_claude_progress(job), images=list(p.images()), sounds=p.sound_lengths())
     if not rev.changed:
         p.add_chat("assistant", rev.reply, changed=False, review=True)
         job.log("הבדיקה לא מצאה מה לתקן")
@@ -812,7 +857,7 @@ def run_plan(name: str):
         job.log("Claude צופה בחומר ומתכנן את העריכה…")
         try:
             rev = make_plan(p.index(), m["brief"], m.get("target_len"), style_profile.prompt_text(),
-                            progress=_claude_progress(job), images=list(p.images()))
+                            progress=_claude_progress(job), images=list(p.images()), sounds=p.sound_lengths())
         except Exception as e:
             p.add_chat("assistant", "לא הצלחתי לבנות עריכה: " + friendly_error(e), error=True)
             raise
@@ -853,7 +898,7 @@ def run_revise(name: str, body: ReviseIn):
         try:
             rev = revise_plan(p.index(), m["brief"], current, instruction, m.get("target_len"),
                               chat=history, profile_text=style_profile.prompt_text(), progress=_claude_progress(job),
-                              images=list(p.images()))
+                              images=list(p.images()), sounds=p.sound_lengths())
         except Exception as e:
             p.add_chat("assistant", "נתקלתי בבעיה ולא שיניתי כלום: " + friendly_error(e), error=True)
             raise
