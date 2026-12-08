@@ -10,7 +10,8 @@ import uvicorn
 import reelcut.analyze as analyze
 from reelcut.web.server import app
 
-WORDS = "שלום לכולם, היום אני אה אראה לכם איך עורכים רילז בקלות עם בינה מלאכותית!".split()
+# with a filler word ("אה"), a long pause, and the last line said twice (a retake, for the decisions page)
+WORDS = "שלום לכולם, היום אני אה אראה לכם איך עורכים רילז בקלות, עורכים רילז בקלות!".split()
 
 
 def fake_transcribe(audio, language, model):

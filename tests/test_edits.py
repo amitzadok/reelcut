@@ -302,6 +302,11 @@ def test_what_sat_on_a_removed_segment_goes_with_it(index):
     assert "s2" in bad(ed, "remove", ids=["s2"])                               # an id that left the edit is not one any more
     assert "at least one segment" in bad(ed, "drop", clip_id="c1", start=4.7, end=6.4, kind="weak", reason="", uncertain=False)
     assert "t9" in bad(ed, "remove", ids=["t3", "t9"])                         # one wrong id: nothing is removed
+    # a second copy of footage that stays in the reel (a piece shown twice) goes with `remove`: nothing of the footage leaves
+    twice = Editor(make_plan([seg(start=0.4, end=2.05, role="hook"), seg(start=4.7, end=6.4), seg(start=0.4, end=2.05)], []), index)
+    ok(twice, "remove", ids=["s3"])
+    assert [(x.start, x.end) for x in twice.plan.segments] == [(0.4, 2.05), (4.7, 6.4)]
+    assert "`drop`" in bad(twice, "remove", ids=["s1"])                       # the only copy left
     # the creator, on the decisions page, may take a segment out without a word of why
     creator = Editor(mine, index, sounds=SOUNDS, by="creator")
     ok(creator, "drop", clip_id="c2", start=1.0, end=3.0)

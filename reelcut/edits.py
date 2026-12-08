@@ -635,6 +635,12 @@ class Editor:
 
     def op_drop(self, args: dict) -> str:
         cid, a, b = self._stretch(args)
+        # a segment the stretch asked for covers whole goes whole, also when it begins or ends inside a word
+        # (the edges of the words would leave a sliver of it behind)
+        a1, b1 = float(args["start"]), float(args["end"])
+        for s in self.plan.segments:
+            if s.clip_id == cid and s.start >= a1 - 0.02 and s.end <= b1 + 0.02:
+                a, b = min(a, s.start), max(b, s.end)
         kind = args.get("kind")
         if kind is not None and kind not in DROP_KINDS:
             raise EditError(f"`kind` is one of: {', '.join(DROP_KINDS)}.")
@@ -644,10 +650,18 @@ class Editor:
         decisions.cut_out(test, cid, a, b)
         if not test.segments:
             raise EditError("A reel needs at least one segment: this would take out all of it. Put something else in first.")
+        # The decision is about what leaves the reel (with a sliver too short to stay on its own), and remembers
+        # the part it had there, so that it comes back as it was. Around it, what was decided before stays.
+        a0, b0 = decisions.cut_span(self.plan, cid, a, b)
+        mine = [s for s in self.plan.segments if s.clip_id == cid and s.end > a0 + 1e-6 and s.start < b0 - 1e-6]
+        role = max((min(s.end, b) - max(s.start, a), s.role) for s in mine)[1] if mine else None
+        if mine:
+            a0, b0 = max(a0, min(s.start for s in mine)), min(b0, max(s.end for s in mine))
         went = self._reshape(lambda: decisions.cut_out(self.plan, cid, a, b), drop_orphans=True)
+        a, b = round(a0, 3), round(b0, 3)
         decisions.carve(self.plan.dropped, cid, a, b)   # this decision about the stretch replaces any before it
         d = Dropped(clip_id=cid, start=a, end=b, kind=kind, reason=str(args.get("reason") or "")[:200],
-                    uncertain=bool(args.get("uncertain")), by=self.by)
+                    uncertain=bool(args.get("uncertain")), by=self.by, role=role)
         self.plan.dropped.append(d)
         self._name_new()
         return f"Dropped {cid} {_sec(a)}-{_sec(b)}{self._said(cid, a, b)} as {self._mark('d', d)}." + went
@@ -672,7 +686,7 @@ class Editor:
         def change() -> None:
             nonlocal at
             for d in sorted(picked, key=lambda d: (list(self.clips).index(d.clip_id), d.start)):
-                seg = decisions.put_back(self.plan, self.index, d.clip_id, d.start, d.end, at=at, role=role,
+                seg = decisions.put_back(self.plan, self.index, d.clip_id, d.start, d.end, at=at, role=role or d.role,
                                          reason=str(args.get("reason") or "")[:200], joined=joined)
                 segs.append(seg)
                 if at is not None:   # the next one goes after this one
@@ -744,8 +758,15 @@ class Editor:
     def op_remove(self, args: dict) -> str:
         picked = self._pick(args.get("ids"))
         segs = [x for k, x in picked if k == "s"]
-        if segs and self.by == "claude":
-            raise EditError("A segment is taken out with `drop`, which says why it goes (its clip_id, start and end are in the edit).")
+        if self.by == "claude":
+            # a segment whose footage is in the reel only there goes with `drop`, which says why; a second copy of
+            # footage that stays in the reel (a piece shown twice) can go, since nothing of the footage leaves
+            rest = [s for s in self.plan.segments if not any(s is x for x in segs)]
+            alone = [x for x in segs if decisions.subtract((x.start, x.end), [(s.start, s.end) for s in rest if s.clip_id == x.clip_id])]
+            if alone:
+                raise EditError(f"{', '.join(self._id(x) for x in alone)}: a segment is taken out with `drop`, which says why it goes "
+                                "(its clip_id, start and end are in the edit). `remove` takes a segment only when the same footage "
+                                "stays in the reel in another segment.")
         if segs and len(segs) >= len(self.plan.segments):
             raise EditError("A reel needs at least one segment. Add the new segments first, then remove these.")
         names = [self._id(x) for _k, x in picked]
@@ -797,7 +818,7 @@ class Editor:
             lines += [row(kind, x) for x in self._list(kind)]
         lines.append("dropped, not in the reel (in the order filmed):" if self.plan.dropped else "dropped: none")
         for d in self.plan.dropped:
-            data = {"id": self._mark("d", d), **d.model_dump()}
+            data = {"id": self._mark("d", d), **d.model_dump(exclude={"role"} if d.role is None else set())}
             words = decisions.said(self.clips[d.clip_id], d.start, d.end) if d.clip_id in self.clips else ""
             lines.append(json.dumps({**data, **({"said": words} if words else {})}, ensure_ascii=False))
         lines.append("lines said more than once:" if self.plan.takes else "lines said more than once: none")
@@ -986,7 +1007,8 @@ def _tools() -> List[dict]:
               "voice clean-up. Only the fields you give change. " + REEL_POLISH,
               reel, []),
         _tool("remove",
-              "Take texts, layers or sounds out of the edit. (Segments go with `drop`, which says why.)",
+              "Take texts, layers or sounds out of the edit, or a segment that shows the same footage as another one that stays "
+              "(a piece shown twice). (Any other segment goes with `drop`, which says why.)",
               {"ids": {"type": "array", "items": {"type": "string"},
                        "description": "Ids of what to remove, e.g. [\"t1\", \"l2\"]"}}, ["ids"]),
     ]

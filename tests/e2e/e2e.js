@@ -81,16 +81,121 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   const shown = await page.locator('#making .step').evaluateAll((els) => els.map((e) => e.dataset.step));
   check('while the reel is made, its steps are shown', shown.join(',') === 'upload,listen,edit,review', shown.join(','));
   check('and the reel is called by its idea', (await page.locator('.crumb').innerText()) === 'רילז על הבוקר שלי בים');
-  await page.waitForSelector('.tclip', { timeout: 180000 });
+  // a made reel opens on its decisions: everything that was filmed, and what is in the reel, what is out and why
+  await page.waitForSelector('#dec .dp', { timeout: 180000 });
   await page.waitForTimeout(500);
   let p = await project();
   log('first edit');
   check('then by the name Claude gave it', (await page.locator('.crumb').innerText()) === 'בדיקה' && p.title === 'בדיקה');
-  check('the plan dropped the clip that does not exist', (await clips()) === 3, `clips=${await clips()}`);
+  check('the plan dropped the clip that does not exist', p.plan.segments.length === 3 && !p.plan.segments.some((s) => s.clip_id === 'c9'), `segments=${p.plan.segments.length}`);
   check('automatic review answered in the chat', (await page.locator('.msg.ai').count()) === 2 && (await page.locator('.msg.ai .chip:has-text("בדיקה")').count()) === 1);
   check('review fix became its own version', p.versions.length === 2 && p.versions[1].label === 'תיקונים אחרי בדיקה', JSON.stringify(p.versions.map((v) => v.label)));
-  check('review fix is in the plan', p.plan.segments[1].reframe === 'right' && p.plan.overlays[0].text === 'ככה עורכים רילז');
+  check('review fix is in the plan', p.plan.segments[1].reframe === 'right');
+  check('the first edit is a choice of moments, with no polish', !p.plan.overlays.length && !p.plan.layers.length && !p.plan.sounds.length
+    && p.plan.segments.every((s) => s.zoom === 'none' && s.look === 'none' && s.speed === 1) && p.plan.captions === true,
+    JSON.stringify(p.plan.segments.map((s) => [s.transition, s.zoom, s.look])));
+
+  // ---------------------------------------------------------------- the decisions page
+  const rows = () => page.locator('#dec .dp').evaluateAll((els) => els.map((e) => ({ clip: e.dataset.clip, status: e.dataset.status,
+    unit: ['speech', 'pause', 'scene'].find((c) => e.classList.contains(c)), start: +e.dataset.start, end: +e.dataset.end,
+    say: (e.querySelector('.say') || {}).textContent || '', why: (e.querySelector('.why') || {}).textContent || '' })));
+  const decided = () => page.waitForFunction(() => !S.decBusy && !document.querySelector('#declist.busy'));
+  const segsNow = (pl) => JSON.stringify(pl.segments.map((s) => [s.clip_id, s.start, s.end, s.role]));
+  check('the decisions tab is the one open, with the chat and the reel, and no timeline', (await page.locator('#tab-decide.on').count()) === 1
+    && (await page.locator('.tclip').count()) === 0 && (await page.locator('#panel .composer textarea').count()) === 1
+    && (await page.locator('.rail').count()) === 0 && (await page.locator('#viewer .phone.live').count()) === 1);
+  let R = await rows();
+  check('every file of the footage is listed, in the order filmed', JSON.stringify([...new Set(R.map((r) => r.clip))]) === '["c1","c2"]'
+    && (await page.locator('.dclip .dchead').allInnerTexts()).join('|').includes('h.mp4'), JSON.stringify([...new Set(R.map((r) => r.clip))]));
+  const unsure = R.find((r) => r.status === 'unsure');
+  check('what Claude was not sure about is out, marked as unsure, with its kind of reason and its reason', !!unsure && unsure.say.includes('אה')
+    && unsure.why.includes('לא בטוח') && unsure.why.includes('מילות מילוי') && unsure.why.includes('הקצב הטבעי'), JSON.stringify(unsure));
+  const quiet = R.find((r) => r.unit === 'pause');
+  check('the pause at the end is out as silence, decided by reelcut itself', !!quiet && quiet.status === 'out' && quiet.why.includes('שתיקה') && quiet.start > 9,
+    JSON.stringify(quiet));
+  const inRows = R.filter((r) => r.status === 'in' && r.unit === 'speech');
+  check('what is in the reel says its part in it and why', inRows.some((r) => r.say.includes('שלום לכולם') && r.why.includes('פתיחה') && r.why.includes('פנייה לצופים'))
+    && inRows.some((r) => r.say.includes('לכם איך') && r.why.includes('שיא') && r.why.includes('המשפט המרכזי')), JSON.stringify(inRows));
+  check('nothing of the speech is left without a decision', R.filter((r) => r.unit === 'speech').every((r) => r.why.trim().length > 0));
+  const sceneRow = R.find((r) => r.clip === 'c2');
+  check('a shot without speech is a picture in the same list', !!sceneRow && sceneRow.unit === 'scene' && sceneRow.status === 'in'
+    && (await page.locator('#dec .dp.scene img').count()) >= 1, JSON.stringify(sceneRow));
+  const takesNow = () => page.locator('.dtakes .dtake').evaluateAll((els) => els.map((e) => ({ inReel: e.classList.contains('in'), say: e.querySelector('.say').textContent })));
+  let tk = await takesNow();
+  check('a line said twice: its takes together, the one in the reel marked, and why it was chosen', tk.length === 2 && tk[0].inReel && !tk[1].inReel
+    && tk.every((t) => t.say.includes('עורכים רילז בקלות')) && (await page.locator('.dtakes .why').innerText()).includes('הקצב טבעי'), JSON.stringify(tk));
+  check('the counter says how much is in, out and unsure', (await page.locator('#deccount').innerText()).includes('1 לא בטוח'), await page.locator('#deccount').innerText());
+  check('a stretch nobody decided about says so', await page.evaluate(() => {
+    const t = h('div', {}, decWhy({ status: 'unsure', by: 'auto', kind: null, reason: '' })).textContent;
+    return t.includes('Claude לא החליט') && t.includes('לא בטוח');
+  }));
+  await shot('02-decisions');
+  // a click on what Claude was unsure about puts it in the reel, joined to the piece it continues
+  await page.locator('#dec .dp.unsure').click();
+  await decided();
+  p = await project();
+  R = await rows();
+  check('a click puts an unsure stretch in the reel, as part of the piece before it', p.plan.segments.length === 3 && p.plan.segments[0].clip_id === 'c1'
+    && Math.abs(p.plan.segments[0].start - 0.4) < 0.06 && Math.abs(p.plan.segments[0].end - 3.2) < 0.06 && !R.some((r) => r.status === 'unsure')
+    && R.some((r) => r.status === 'in' && r.say.includes('אה')), segsNow(p.plan));
+  check('the edit on screen is the saved one', (await page.evaluate(() => JSON.stringify(S.plan.segments.map((s) => [s.clip_id, s.start, s.end, s.role])))) === segsNow(p.plan));
+  check('a decision is saved at once, with no version of its own', p.versions.length === 2);
+  // a click takes a piece out; a second click brings it back where it was
+  const segs0 = segsNow(p.plan);
+  await page.locator('#dec .dp.in', { hasText: 'שלום לכולם' }).click();
+  await decided();
+  p = await project();
+  R = await rows();
+  const outRow = R.find((r) => r.say.includes('שלום לכולם'));
+  check('a click takes a piece out of the reel, marked as taken out by the creator', p.plan.segments.length === 2 && !!outRow && outRow.status === 'out'
+    && outRow.why.includes('הוצא על ידך') && p.plan.dropped.some((d) => d.by === 'creator'), JSON.stringify(outRow));
+  await page.locator('#dec .dp.out', { hasText: 'שלום לכולם' }).click();
+  await decided();
+  p = await project();
+  check('and a second click puts it back where it was', segsNow(p.plan) === segs0, `${segs0} -> ${segsNow(p.plan)}`);
+  // the other take
+  await page.locator('.dtake:not(.in)').click();
+  await decided();
+  p = await project();
+  tk = await takesNow();
+  check('a click on the other take puts it in the reel instead', p.plan.takes[0].chosen === 1 && p.plan.takes[0].by === 'creator' && !tk[0].inReel && tk[1].inReel
+    && p.plan.segments.some((s) => s.clip_id === 'c1' && Math.abs(s.start - 7.7) < 0.1) && !p.plan.segments.some((s) => s.clip_id === 'c1' && s.start < 6.5 && s.end > 7.0),
+    segsNow(p.plan));
+  check('the take that went out is out as a repeat', p.plan.dropped.some((d) => d.kind === 'repeat' && Math.abs(d.start - 6.05) < 0.1 && Math.abs(d.end - 7.7) < 0.1),
+    JSON.stringify(p.plan.dropped));
+  await page.locator('.dtake:not(.in)').click();   // and back to the first, for what follows
+  await decided();
+  p = await project();
+  check('and back to the first take', segsNow(p.plan) === segs0 && p.plan.takes[0].chosen === 0, segsNow(p.plan));
+  check('a decision is a change by hand: Claude keeps a version of it before its next change', await page.evaluate(() => S.manual));
+  // a piece plays from the footage, and stops at its end
+  const firstRow = page.locator('#dec .dp.in', { hasText: 'שלום לכולם' });
+  const pieceEnd = +(await firstRow.getAttribute('data-end'));
+  await firstRow.locator('.dplay').click();
+  await page.waitForFunction(() => { const v = document.querySelector('#decplay video'); return !!v && !v.paused && v.currentTime > 0.8; }, null, { timeout: 15000 });
+  await page.waitForFunction(() => { const v = document.querySelector('#decplay video'); return v.paused; }, null, { timeout: 15000 });
+  const stopAt = await page.evaluate(() => document.querySelector('#decplay video').currentTime);
+  check('the play button plays the piece from the footage, and stops at its end', stopAt > pieceEnd - 0.1 && stopAt < pieceEnd + 0.3, `${stopAt.toFixed(2)} (the piece ends at ${pieceEnd})`);
+  await shot('02-decisions-after');
+
+  // ---------------------------------------------------------------- the polish: the timeline and the tools, on the other tab
+  await page.click('#tab-polish');
+  await page.waitForSelector('.tclip');
+  check('the polish tab has the timeline and every tool', (await clips()) === 3 && (await page.locator('.rail button').count()) === 9 && (await page.locator('#dec').count()) === 0);
+  // the creator polishes (Claude adds none of it by itself): an opening text, a closing text, a dissolve into shot 2,
+  // and a zoom and a warm look on shot 3. Then a fresh preview, to hold the live view against.
+  await page.evaluate(() => edit((p) => {
+    p.overlays = [{ ...TEXT0, text: 'ככה עורכים רילז', start: 0, end: 2.5, position: 'top', style: 'hook', animation: 'pop' },
+                  { ...TEXT0, text: 'עקבו לעוד טיפים', start: 7.0, end: 8.3, position: 'bottom', style: 'cta' }];
+    Object.assign(p.segments[1], { transition: 'dissolve', transition_duration: 0.4 });
+    Object.assign(p.segments[2], { zoom: 'punch', look: 'warm' });
+  }));
+  await saved();
+  await page.evaluate(() => doRender(true));
+  await idle();
+  p = await project();
   check('a preview is ready and matches the edit', !!p.outputs.preview && p.outputs.preview.key === p.render_key);
+  await view('live');
   // ---------------------------------------------------------------- the viewer: the edit, played live from the footage
   await liveReady();
   let lv = await live();
@@ -154,7 +259,7 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   check('Esc goes back to the story', (await page.locator('.story .srow').count()) === 3);
 
   // ---------------------------------------------------------------- silences and filler words, without Claude
-  // the fake transcript has an "אה" at the end of shot 1 and a 1.2s pause in the middle of shot 3
+  // the fake transcript has an "אה" at the end of shot 1 (Claude was unsure about it, and it was brought back) and a 1.2s pause in the middle of shot 3
   const d0 = p.duration, cta0 = p.plan.overlays[1].start;
   await page.click('#cmd-tighten');
   await saved();
@@ -792,7 +897,8 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await saved();
   const vBefore = (await project()).versions.length;
   await tool('project');
-  await page.locator('.ver button:has-text("שחזור")').last().click();
+  // v003: the edit after the clicks on the decisions page and the creator's polish (the opening runs to 3.2s)
+  await page.locator('.ver', { hasText: 'v003' }).locator('button:has-text("שחזור")').click();
   await page.waitForSelector('text=שוחזרה');
   await page.waitForTimeout(500);
   p = await project();
@@ -1706,6 +1812,9 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
 
   // ---------------------------------------------------------------- the windows can be resized, the timeline most of all
   await page.goto(`${BASE}/#/p/${NAME}`);
+  await page.waitForSelector('#dec .dp');
+  check('a reel opens on its decisions', (await page.locator('#tab-decide.on').count()) === 1);
+  await page.click('#tab-polish');
   await page.waitForSelector('.tclip');
   const size = (sel) => page.evaluate((q) => { const r = document.querySelector(q).getBoundingClientRect(); return [r.width, r.height]; }, sel);
   const pull = async (sel, mx, my) => {
@@ -1725,6 +1834,7 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   check('and so can the viewer', Math.abs((await size('#viewer'))[0] - view0 - 60) < 4, `${view0} -> ${(await size('#viewer'))[0]}`);
   await shot('15-tall-timeline');
   await page.reload();
+  await page.click('#tab-polish');
   await page.waitForSelector('.tclip');
   check('the sizes are remembered', Math.abs((await size('#tl'))[1] - tl0 - 220) < 4 && Math.abs((await size('#panel'))[0] - panel0 - 90) < 4);
   for (const k of ['tl', 'panel', 'viewer']) { await page.dblclick(`.rz-${k}`); await page.waitForTimeout(150); }

@@ -197,6 +197,7 @@ const SOUND0 = { file: "", kind: "effect", at: 0, over_clip: null, over_time: nu
 // ================================================================== state
 const S = {
   project: null, index: null, plan: null, sel: null, tool: "chat", allScope: false,
+  tab: "decide", dec: null, decBusy: false,         // the page of a reel: the decisions (what is in, what is out and why) or the polish
   hist: [], fut: [], manual: false, saveT: null, saving: false,
   pps: null, playhead: 0, job: null, pollTimer: null, showLog: false, showKeys: false,
   view: "live", live: null, liveSrc: null, liveTimer: null,   // the viewer: the live edit (live.js) or the finished file
@@ -380,7 +381,7 @@ async function openProject(name) {
     S.plan = p.plan ? normalize(clone(p.plan)) : null;
     if (switching) {  // nothing of the previous project may leak into this one
       killLive();
-      Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false,
+      Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false, tab: "decide", dec: null, decBusy: false,
         view: "live", preRevise: null, draft: { chat: "", settings: null, perf: null }, music: null, peaks: {}, csv: null, trk: null,
         openMsgs: new Set(), openNotes: false, src: null, showKeys: false, copied: null, addOver: false });
       api("GET", "/api/profile").then((prof) => { S.brand = prof.brand || null; }).catch(() => {});
@@ -491,6 +492,17 @@ function renderProject() {
   if (!p.analyzed || !S.plan) {
     fill(app, top, making());
     updateMaking();
+  } else if (S.tab === "decide") {
+    fill(app, top,
+      h("div", { class: "decide", id: "decide" },
+        h("aside", { class: "panel", id: "panel" }),
+        h("section", { class: "viewer", id: "viewer" }),
+        h("section", { class: "dec", id: "dec" }, h("div", { class: "decplay", id: "decplay", hidden: true }), h("div", { id: "declist" })),
+        divider("panel"), divider("viewer")));
+    applyLayout();
+    startLive();
+    renderViewer(); renderTools(); renderDecisions();
+    loadDecisions();
   } else {
     fill(app, top,
       h("div", { class: "editor", id: "editor" },
@@ -510,13 +522,14 @@ function renderProject() {
 const LAYOUT_KEY = "reelcut.layout";
 const LAYOUT = (() => { try { return JSON.parse(localStorage.getItem(LAYOUT_KEY)) || {}; } catch { return {}; } })();  // {tl, panel, viewer}: px
 const PANE = { tl: "#tl", panel: "#panel", viewer: "#viewer" };
+const layoutBox = () => $("#editor") || $("#decide");   // the polish page, or the decisions page (no timeline there)
 function layoutLimits() {
-  const ed = $("#editor"), w = ed.clientWidth, hgt = ed.clientHeight;
+  const ed = layoutBox(), w = ed.clientWidth, hgt = ed.clientHeight;
   const panel = [300, Math.max(300, Math.min(700, w - 560))], pw = clamp(LAYOUT.panel ?? 384, ...panel);
   return { tl: [tlBase(), Math.max(tlBase(), hgt - 140)], panel, viewer: [200, Math.max(200, w - pw - 280)] };
 }
 function applyLayout() {
-  const ed = $("#editor");
+  const ed = layoutBox();
   if (!ed) return;
   const lim = layoutLimits();
   for (const k of Object.keys(PANE)) {
@@ -622,6 +635,8 @@ function renderTop() {
   }
   top.replaceWith(h("div", { id: "top" }, topbar(
     h("span", { class: "muted" }, "/"), h("span", { class: "crumb" }, p.title),
+    has ? h("nav", { class: "tabs" }, [["decide", "החלטות", "מה נכנס לריל, מה נשאר בחוץ ולמה"], ["polish", "ליטוש", "ציר הזמן וכלי העריכה"]].map(([k, label, tip]) =>
+      h("button", { class: S.tab === k ? "on" : "", id: `tab-${k}`, title: tip, onclick: () => setTab(k) }, label))) : null,
     h("span", { class: "savestate", id: "savestate" }),
     h("div", { class: "grow" }), pill, h("div", { class: "grow" }),
     has ? h("button", { class: "btn sm primary", id: "btnrender", disabled: running(), onclick: () => doRender(false), title: "הסרטון המוכן, באיכות מלאה" }, "ייצוא הסרטון") : null,
@@ -634,6 +649,153 @@ function setSaveState(state) {
   if (!el) return;
   if (state) S.saving = state;
   el.textContent = S.saving === "saving" ? "שומר…" : S.saving === "error" ? "השמירה לא הצליחה" : S.saving === "saved" ? "נשמר" : "";
+}
+
+// ================================================================== the decisions page
+// Everything that was filmed, in the order it was filmed, marked with what was decided about it: in the
+// reel (with its part in the reel and why), out (with the kind of reason and the reason) or unsure (out,
+// and worth a look). A click takes a stretch out of the reel or brings it back. The takes of a line said
+// more than once sit together, with the one in the reel marked; a click puts another one in. Shots without
+// speech are pictures in the same list. The server keeps the decisions, so they are fetched, not worked out here.
+const KINDS = { repeat: "חזרה", retake: "טעות שנאמרה שוב", off_topic: "סטייה מהנושא", silence: "שתיקה", filler: "מילות מילוי", weak: "חלש" };
+
+function setTab(k) {
+  if (S.tab === k) return;
+  S.tab = k;
+  if (k === "decide") S.sel = null;   // nothing stays picked on a page that has no timeline
+  renderProject();
+}
+async function loadDecisions() {
+  const name = S.project.name;
+  try {
+    if (S.saving === "saving") await flushSave(false);   // a change made in the polish a moment ago is part of the decisions
+    const d = await api("GET", `/api/projects/${encodeURIComponent(name)}/decisions`);
+    if (!S.project || S.project.name !== name) return;
+    S.dec = d;
+  } catch (e) { S.dec = { error: e.message }; }
+  renderDecisions();
+}
+// what a piece says about itself: its part in the reel, or why it is out
+function decWhy(it) {
+  if (it.status === "in") {
+    const tag = it.layer != null ? h("span", { class: "tag", style: { color: "var(--broll)" } }, "מעל התמונה") : h("span", { class: "tag", style: { color: `var(--${it.role})` } }, ROLES[it.role] || "");
+    return [tag, it.reason ? ` · ${it.reason}` : null];
+  }
+  const undecided = it.by === "auto" && !it.kind;
+  const tag = it.by === "creator" ? "הוצא על ידך" : undecided ? "Claude לא החליט על הקטע הזה" : KINDS[it.kind] || "";
+  return [h("span", { class: "tag" }, tag), it.by === "creator" && it.kind ? ` · ${KINDS[it.kind]}` : null, it.reason && it.by !== "auto" ? ` · ${it.reason}` : null,
+    it.status === "unsure" ? h("span", { class: "chip unsure" }, "לא בטוח") : null];
+}
+function playBtn(cid, a, b) {
+  if (S.index.clips[cid].photo) return null;
+  return h("button", { class: "btn icon ghost dplay", title: "ניגון הקטע מחומר הגלם", onclick: (e) => { e.stopPropagation(); playSource(cid, a, b); } }, icon("play", 12));
+}
+function pieceRow(it) {
+  const clickable = it.layer == null;
+  const title = !clickable ? "מופיע מעל התמונה. משנים אותו בליטוש." : it.status === "in" ? "לחיצה מוציאה מהריל" : "לחיצה מחזירה לריל";
+  const go = clickable ? () => decide(it.status === "in" ? { op: "out", clip_id: it.clip_id, start: it.start, end: it.end } : { op: "in", clip_id: it.clip_id, start: it.start, end: it.end }) : null;
+  const attrs = { class: `dp ${it.status} ${it.unit}`, "data-clip": it.clip_id, "data-start": it.start, "data-end": it.end, "data-status": it.status, title, onclick: go };
+  const mark = h("span", { class: "mark" }, it.status === "in" ? "✓" : it.status === "unsure" ? "?" : "–");
+  if (it.unit === "scene") {
+    const img = frameNear(it.clip_id, (it.start + it.end) / 2);
+    return h("div", attrs,
+      img ? h("img", { src: img, loading: "lazy" }) : h("span", { class: "noimg" }),
+      h("div", { class: "dsrow" }, mark, h("span", { class: "t ltr" }, `${tc(it.start)}–${tc(it.end)}`), playBtn(it.clip_id, it.start, it.end)),
+      h("div", { class: "why" }, decWhy(it)));
+  }
+  const say = it.unit === "pause" ? `${secs(it.end - it.start)} בלי דיבור` : `״${it.text}״`;
+  return h("div", attrs, mark,
+    h("div", { class: "dbody" }, h("span", { class: "say" }, say), h("div", { class: "why" }, decWhy(it))),
+    h("div", { class: "dmeta" }, h("span", { class: "t ltr" }, tc(it.start)), playBtn(it.clip_id, it.start, it.end)));
+}
+// a line said more than once: all its takes together, the one in the reel marked, and why it was picked
+function takesBlock(gi, g) {
+  const files = new Set(g.takes.map((t) => t.clip_id)).size > 1;
+  return h("div", { class: "dtakes", "data-group": gi },
+    h("div", { class: "dthead" }, icon("copy", 12), h("strong", {}, `המשפט נאמר ${g.takes.length} פעמים`),
+      h("span", { class: "small muted" }, "לחיצה על גרסה מכניסה אותה לריל במקום האחרת")),
+    g.takes.map((t, k) => h("div", { class: "dtake" + (t.in_reel ? " in" : ""), "data-take": k + 1,
+      title: t.in_reel ? "זו הגרסה שבריל" : "לחיצה מכניסה את הגרסה הזאת לריל",
+      onclick: t.in_reel ? null : () => decide({ op: "take", group: gi, take: k + 1 }) },
+      h("span", { class: "mark" }, t.in_reel ? "✓" : k + 1),
+      h("span", { class: "say" }, `״${t.text}״`),
+      h("div", { class: "dmeta" }, files ? h("span", { class: "t ltr" }, S.index.clips[t.clip_id].file) : null, h("span", { class: "t ltr" }, tc(t.start)), playBtn(t.clip_id, t.start, t.end)))),
+    g.reason ? h("div", { class: "why" }, h("span", { class: "tag" }, g.by === "creator" ? "נבחרה על ידך" : "למה נבחרה"), ` · ${g.reason}`)
+      : g.by === "creator" ? h("div", { class: "why" }, h("span", { class: "tag" }, "נבחרה על ידך")) : null);
+}
+function renderDecisions() {
+  const el = $("#declist");
+  if (!el) return;
+  const d = S.dec, pl = S.plan;
+  if (!d) return fill(el, h("div", { class: "muted" }, "טוען…"));
+  if (d.error) return fill(el, h("p", {}, d.error), h("button", { class: "btn sm", onclick: loadDecisions }, "לנסות שוב"));
+  const c = d.counts;
+  const nextUnsure = () => {   // the chip of the unsure ones leads from one to the next
+    const all = [...document.querySelectorAll(".dp.unsure")];
+    if (!all.length) return;
+    const box = $("#dec"), now = box.getBoundingClientRect().top + 60;
+    const next = all.find((x) => x.getBoundingClientRect().top > now + 4) || all[0];
+    next.scrollIntoView({ block: "center", behavior: "smooth" });
+    next.classList.remove("flash"); void next.offsetWidth; next.classList.add("flash");
+  };
+  fill(el,
+    h("div", { class: "ihead" }, h("h2", {}, pl.title || "הסרטון"),
+      h("span", { class: "chip", id: "declen" }, `${secs(totalDur(pl))} · ${pl.segments.length} קטעים`)),
+    pl.concept ? h("p", { class: "concept", title: pl.concept }, pl.concept) : null,
+    h("div", { class: "deccount", id: "deccount" },
+      h("span", { class: "chip in" }, `${c.in} בפנים`),
+      h("span", { class: "chip out" }, `${c.out} בחוץ`),
+      c.unsure ? h("button", { class: "chip unsure", title: "מעבר לקטע הבא ש-Claude לא בטוח בו", onclick: nextUnsure }, `${c.unsure} לא בטוח`) : null,
+      c.takes ? h("span", { class: "chip" }, c.takes === 1 ? "משפט אחד נאמר כמה פעמים" : `${c.takes} משפטים נאמרו כמה פעמים`) : null),
+    h("p", { class: "small muted" }, "כל מה שצולם, לפי סדר הצילום. לחיצה על קטע מכניסה אותו לריל או מוציאה אותו."),
+    d.clips.map((cl) => {
+      const clip = S.index.clips[cl.clip_id];
+      return h("section", { class: "dclip", "data-clip": cl.clip_id },
+        h("div", { class: "dchead" }, h("strong", { class: "one ltr" }, clip.file),
+          h("span", { class: "small muted" }, cl.photo ? "תמונה" : mmss(clip.duration) + (cl.speech ? "" : " · בלי דיבור"))),
+        h("div", { class: cl.speech ? "dlist" : "dscenes" }, cl.items.map((it) => it.type === "takes" ? takesBlock(it.group, d.takes[it.group]) : pieceRow(it))));
+    }));
+  el.classList.toggle("busy", S.decBusy);
+}
+// a click: the server changes the cut, keeps the decision, and sends the edit and the decisions back
+async function decide(body) {
+  if (S.decBusy) return;
+  if (claudeBusy()) return toast(BUSY, true);
+  S.decBusy = true;
+  const el = $("#declist");
+  if (el) el.classList.add("busy");
+  try {
+    if (S.saving === "saving") await flushSave(false);
+    const r = await api("POST", `/api/projects/${enc()}/decide`, body);
+    snap();   // ⌘Z in the polish goes back over it too
+    S.plan = normalize(clone(r.plan));
+    S.dec = r.decisions;
+    S.manual = true;   // a change by hand: the next job of Claude keeps a version of it first
+    setRenderKey(r.render_key);
+    fixSel();
+    syncLive();
+    setSaveState("saved");
+  } catch (e) { toast(e.message, true); }
+  finally { S.decBusy = false; renderDecisions(); }
+}
+// the stretch of the footage a piece came from, in a small player at the top of the list
+function playSource(cid, a, b) {
+  const box = $("#decplay");
+  if (!box) return;
+  const light = S.liveSrc && S.liveSrc.clips[cid] && S.liveSrc.clips[cid].src;
+  const src = light || S.index.clips[cid].src;
+  let v = $("video", box);
+  if (!v || v.getAttribute("data-cid") !== cid) {
+    v = h("video", { src, "data-cid": cid, preload: "auto", controls: true, playsinline: true });
+    v.addEventListener("timeupdate", () => { if (v.stopAt != null && v.currentTime >= v.stopAt) { v.pause(); v.stopAt = null; } });
+    v.addEventListener("play", () => { if (S.live) S.live.pause(); });
+    fill(box, v, h("div", { class: "dpinfo" }, h("strong", { class: "one ltr" }, S.index.clips[cid].file), h("span", { class: "small muted ltr", id: "decplayat" }),
+      h("button", { class: "btn icon ghost", title: "סגירה", onclick: () => { v.pause(); box.hidden = true; fill(box); } }, icon("x", 14))));
+  }
+  box.hidden = false;
+  $("#decplayat", box).textContent = `${tc(a)}–${tc(b)}`;
+  const go = () => { v.currentTime = a; v.stopAt = b; v.play().catch(() => {}); };
+  if (v.readyState >= 1) go(); else v.addEventListener("loadedmetadata", go, { once: true });
 }
 
 // ================================================================== viewer
@@ -779,6 +941,13 @@ function renderTools() {
   const el = $("#panel");
   if (!el || !S.plan) return;
   if (!TOOL_BODY[S.tool]) S.tool = "chat";
+  if (S.tab === "decide") {   // the decisions page keeps the conversation with Claude, and none of the polish tools
+    const m0 = $(".msgs", el), atEnd = !m0 || m0.scrollTop + m0.clientHeight >= m0.scrollHeight - 40, top0 = m0 ? m0.scrollTop : 0;
+    keepFocus(el, () => fill(el, h("div", { class: "tool" }, h("div", { class: "thead" }, h("h2", {}, TOOL_TITLE.chat)), chatTool())));
+    const m = $(".msgs", el);
+    if (m) m.scrollTop = atEnd ? m.scrollHeight : top0;
+    return;
+  }
   const m0 = $(".msgs", el), atEnd = !m0 || m0.scrollTop + m0.clientHeight >= m0.scrollHeight - 40, top0 = m0 ? m0.scrollTop : 0;
   const b0 = $(".tbody", el), keepTop = b0 && b0.getAttribute("data-tool") === S.tool ? b0.scrollTop : 0;
   keepFocus(el, () => {

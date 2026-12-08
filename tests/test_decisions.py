@@ -138,6 +138,10 @@ def test_a_stretch_taken_out_of_the_middle_of_a_segment_and_brought_back(index):
     assert not failed and cut(ed.plan) == [("c1", 0.4, 3.65)] and ed.plan.overlays[0].start == pytest.approx(2.6)
     ed.settle()
     assert not any(x.kind == "filler" for x in ed.plan.dropped)
+    # a whole segment asked for goes whole, also one that begins inside a word ("אני", 2.4-2.7)
+    ed2 = Editor(make_plan([seg(start=0.4, end=2.05), seg(start=2.55, end=3.65)], []), index)
+    said, failed = ed2.run("drop", {"clip_id": "c1", "start": 2.55, "end": 3.65, "kind": "weak", "reason": "", "uncertain": False})
+    assert not failed and cut(ed2.plan) == [("c1", 0.4, 2.05)]
     # what Claude cannot do: drop without a reason, take out the whole reel
     assert "`kind`" in ed.run("drop", {"clip_id": "c1", "start": 0.4, "end": 1.0})[0]
     assert "at least one segment" in ed.run("drop", {"clip_id": "c1", "start": 0, "end": 4, "kind": "weak", "reason": "", "uncertain": False})[0]
@@ -156,6 +160,34 @@ def test_a_stretch_brought_back_goes_where_it_was_in_the_footage(index):
     # a long shot without speech comes back with its middle three seconds
     sea = put_back(plan, index, "c2", 0.0, 6.0, at=0)
     assert (sea.start, sea.end, sea.keep_audio, sea.role) == (1.5, 4.5, False, "broll")
+
+
+def test_a_piece_taken_out_by_hand_comes_back_as_it_was(index):
+    """The creator clicks the opening out, then back in: it is the opening again, at the start, from the same
+    frame (the sliver before its first word, too short to stay on its own, went out with it and comes back)."""
+    plan = settle(make_plan(), index)
+    before = cut(plan)
+    ed = Editor(plan, index, by="creator")
+    said, failed = ed.run("drop", {"clip_id": "c1", "start": 0.5, "end": 2.0})
+    assert not failed and cut(ed.plan) == before[1:]
+    d = next(x for x in ed.plan.dropped if x.by == "creator")
+    assert (d.start, d.end, d.role, d.kind) == (0.4, 2.05, "hook", None)   # what was in the reel, and its part there
+    ed.settle()
+    said, failed = ed.run("bring_back", {"ids": [ed._mark("d", d)]})
+    assert not failed and cut(ed.plan) == before and ed.plan.segments[0].role == "hook"
+    # an opening that ran on into the footage of the next piece comes back as the opening, not as part of that piece
+    ed = Editor(settle(make_plan([seg(start=0.4, end=2.05, role="hook"), seg("c2", 1.0, 3.0, keep_audio=False, role="broll"),
+                                  seg(start=2.05, end=3.65, role="payoff")], []), index), index, by="creator")
+    ed.run("drop", {"clip_id": "c1", "start": 0.5, "end": 2.0})
+    d = next(x for x in ed.plan.dropped if x.by == "creator")
+    ed.run("bring_back", {"ids": [ed._mark("d", d)]})
+    assert [(s.clip_id, s.start, s.end, s.role) for s in ed.plan.segments] == [
+        ("c1", 0.4, 2.05, "hook"), ("c2", 1.0, 3.0, "broll"), ("c1", 2.05, 3.65, "payoff")]
+    # the same by hand in the editor: the opening trimmed away remembers that it was the opening
+    mine = plan.model_copy(deep=True)
+    del mine.segments[0]
+    settle(mine, index, before=plan, who="creator")
+    assert [(d.start, d.role) for d in mine.dropped if d.by == "creator"] == [(0.45, "hook")]
 
 
 def test_cut_out_trims_splits_and_removes():

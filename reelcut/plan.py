@@ -411,6 +411,9 @@ DROP_KINDS = {
 }
 
 
+Role = Literal["hook", "beat", "payoff", "cta", "broll"]
+
+
 class Dropped(BaseModel):
     """A stretch of the raw footage that is not in the reel, and why. Every word that was said is
     either in the reel or in the list of these (decisions.settle makes sure of it)."""
@@ -425,6 +428,8 @@ class Dropped(BaseModel):
         "True when it could have belonged in the reel: the creator should look at it before it is gone"))
     by: Literal["claude", "auto", "creator"] = Field(default="claude", description=(
         "Who decided: Claude, reelcut itself (a pause, a take that was not chosen, or a moment nobody decided about), or the creator"))
+    role: Optional[Role] = Field(default=None, description=(
+        "The part it had in the reel when it was taken out of it, so that it comes back as it was; null when it was never in"))
 
 
 class Take(BaseModel):
@@ -555,7 +560,6 @@ class Revision(BaseModel):
 # field is required and there is no polish in it, so the shape stays small; the code builds the edit
 # plan from it with the defaults of every polish field (director.plan_from).
 
-Role = Literal["hook", "beat", "payoff", "cta", "broll"]
 
 
 class Keep(BaseModel):
