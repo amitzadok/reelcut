@@ -171,12 +171,7 @@ def _system(profile_text: str) -> List[dict]:
     if profile_text:
         blocks.append({"type": "text", "text": (
             "# This creator's editing style (learned from their past reels)\n\n" + profile_text +
-            "\n\nFollow this style by default. The current brief and the creator's requests win when they conflict.\n"
-            "Where the instructions above say to do something only when the creator asks (a sound, a layer or an image "
-            "over the picture, a text placed or styled by hand, the music's points, the voice clean-up), a rule of this "
-            "style counts as their asking, in what you make: the first edit and what you add to an edit. Use only "
-            "files that are in this reel's lists. A rule is no reason to change what is already in an edit when the "
-            "creator did not ask about it.")})
+            "\n\nFollow this style by default. The current brief and the creator's requests win when they conflict.")})
     return blocks
 
 
