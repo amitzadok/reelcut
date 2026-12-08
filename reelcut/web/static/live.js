@@ -1067,8 +1067,20 @@ void main() {
         const want = RC.musicAt(pl, T, m.duration);                // from the second of the song the creator chose; the renderer loops the track
         let err = m.currentTime - want;
         if (err > m.duration / 2) err -= m.duration; else if (err < -m.duration / 2) err += m.duration;
-        if (m.paused) { if (Math.abs(err) > 0.03) m.currentTime = want; else start(mus); }
-        else if (Math.abs(err) > 0.3) m.currentTime = want;
+        if (m.paused) {
+          /* It starts on its place: it goes there first, and starts when it is there. The reel does not wait
+             for it, so it aims ahead by as long as its last move took; after a few tries it starts wherever
+             it is, and the small changes of speed below bring it in. (Waiting for an exact landing would
+             keep the music silent for as long as a move takes longer than the landing allows: a busy
+             computer, a long song.) */
+          if (Math.abs(err) <= 0.03 || mus.tries >= 3) { mus.tries = 0; start(mus); }
+          else {
+            if (mus.tries) mus.ahead = clamp((mus.ahead || 0) - err, 0, 0.4);
+            mus.tries = (mus.tries || 0) + 1;
+            m.currentTime = (want + (mus.ahead || 0)) % m.duration;
+          }
+        }
+        else if (Math.abs(err) > 0.3) m.currentTime = (want + (mus.ahead || 0)) % m.duration;
         else if (Math.abs(err) > 0.035 || (m.playbackRate !== 1 && Math.abs(err) > 0.008)) m.playbackRate = err > 0 ? 0.96 : 1.04;
         else m.playbackRate = 1;
       }
@@ -1109,7 +1121,7 @@ void main() {
       playing = false; waiting = false; waitSince = 0;
       cancelAnimationFrame(raf); raf = 0;
       for (const e of pool.values()) { e.live = false; e.pre = -1; level(e, 0); if (!e.el.paused) e.el.pause(); }
-      if (mus) { mus.live = false; level(mus, 0); if (!mus.el.paused) mus.el.pause(); }
+      if (mus) { mus.live = false; mus.tries = 0; level(mus, 0); if (!mus.el.paused) mus.el.pause(); }
       for (const e of spool.values()) { e.live = false; e.pre = -1; level(e, 0); if (!e.el.paused) e.el.pause(); }
       if (!atEnd) cue();
       state();

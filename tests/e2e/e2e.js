@@ -468,6 +468,20 @@ const NAME = 'boker-bayam';
   check('the music plays in step with the reel', !!lv.music && !lv.music.paused && Math.abs(lv.music.t - lv.time) < 0.08, JSON.stringify([lv.time, lv.music]));
   check('and is lowered while the piece speaks', lv.music.duck < 0.8 && Math.abs(lv.music.level - p.music_volume * lv.music.duck) < 0.03, JSON.stringify(lv.music));
   await page.keyboard.press('Space');
+  // a busy computer shows the picture slowly (here: a frame every 45 ms): the music starts all the same, in step
+  await page.evaluate(() => {
+    window.rafWas = [window.requestAnimationFrame, window.cancelAnimationFrame];
+    window.requestAnimationFrame = (f) => setTimeout(() => f(performance.now()), 45);
+    window.cancelAnimationFrame = (id) => clearTimeout(id);
+  });
+  await seek((await startOf(voiced)) + 0.1);
+  const slowFrom = (await live()).time;
+  await page.keyboard.press('Space');
+  await page.waitForFunction((t) => S.live.time > t + 1.2, slowFrom, { timeout: 15000 });
+  lv = await live();
+  check('the music starts, and in step, when the picture is slow too', !!lv.music && !lv.music.paused && Math.abs(lv.music.t - lv.time) < 0.1, JSON.stringify([lv.time, lv.music]));
+  await page.keyboard.press('Space');
+  await page.evaluate(() => { [window.requestAnimationFrame, window.cancelAnimationFrame] = window.rafWas; });
   await shot('07-music-beats');
 
   // ---------------------------------------------------------------- sound on the timeline: level lines and mute buttons

@@ -112,7 +112,8 @@ a piece with reframe + zoom + look, a piece that follows a marked item zoomed in
 its band and its blurred background, half way through a fade out of it, and drawn without WebGL in a second page); play, a cut and stop; a
 fade seen half way the moment it is chosen; the frame under an edge while it is dragged; the gain
 of a piece after its level line is dragged, along a dip made with a level point, and after it is
-muted; the music in step with the reel,
+muted; the music in step with the reel (also when the picture is slow: with a frame every 45 ms
+the music still starts, and on its place),
 lowered under speech, silent when muted.
 
 Needs `ffmpeg`, `node` and Playwright (`npm i playwright && npx playwright install chromium`).
