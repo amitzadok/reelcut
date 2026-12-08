@@ -229,6 +229,36 @@ const tests = {
     assert.ok(Number.isNaN(RC.nearest([], 1)));
   },
 
+  "a song that starts later: its beats, the second that is heard, its level line"() {
+    const music = { duration: 2, beats: [0.25, 0.75, 1.25, 1.75] };
+    assert.deepEqual(RC.loopBeats(music, 2, 0.5), [0.25, 0.75, 1.25, 1.75, 2.25, 2.75]);   // every beat half a second earlier in the reel
+    assert.deepEqual(RC.loopBeats(music, 1, 4.6), [0.15, 0.65, 1.15, 1.65]);                // the start wraps around the song's length
+    near(RC.musicAt({ music_start: 1.5 }, 0.2, 2), 1.7);
+    near(RC.musicAt({ music_start: 1.5 }, 0.8, 2), 0.3);                                    // past its end: on from its beginning
+    near(RC.musicAt({}, 5, 2), 1);
+    const pl = { music_levels: [{ t: 1, v: 1 }, { t: 2, v: 0.2 }] };
+    near(RC.musicLevelAt(pl, 0), 1); near(RC.musicLevelAt(pl, 1.5), 0.6); near(RC.musicLevelAt(pl, 9), 0.2);
+    near(RC.musicLevelAt({ music_levels: [] }, 3), 1);
+  },
+
+  "the music's level points stay under the picture they were drawn on"() {
+    // shot A is 0-2 of the reel, shot B 2-5. The music goes down under B, and back up at the very end
+    const a = seg("c1", 0, 2), b = seg("c2", 1, 4);
+    const pl = Object.assign(plan([a, b]), { music_start: 3, music_levels: [{ t: 1.8, v: 1 }, { t: 2.2, v: 0.3 }, { t: 4.5, v: 0.3 }, { t: 5, v: 1 }] });
+    const an = RC.anchors(pl);
+    a.end = 1.5;                                               // A loses its last half second
+    RC.reattach(pl, an);
+    assert.deepEqual(pl.music_levels.map((q) => [q.t, q.v]), [[1.5, 1], [1.7, 0.3], [4, 0.3], [4.5, 1]]);
+    assert.equal(pl.music_start, 3);                           // the song itself does not move
+    const an2 = RC.anchors(pl);
+    pl.segments = [b, a];                                      // the shots change places: the quiet stretch goes with B
+    RC.reattach(pl, an2);
+    assert.deepEqual(pl.music_levels.map((q) => [q.t, q.v]), [[0, 1], [0.2, 0.3], [2.5, 0.3], [4.5, 1]]);
+    // a reel that got shorter keeps what was heard until its new end
+    const cut = RC.tidyMusic({ music_start: -3, music_levels: [{ t: 0, v: 1 }, { t: 4, v: 0 }] }, 2);
+    assert.deepEqual([cut.music_start, cut.music_levels], [0, [{ t: 0, v: 1 }, { t: 2, v: 0.5 }]]);
+  },
+
   "cuts move to the beat, but never into a word"() {
     const beats = RC.loopBeats({ duration: 8, beats: Array.from({ length: 16 }, (_, k) => 0.25 + k * 0.5) }, 8);
     // cut 1 at 2.1 (silent b-roll): moves to 2.25. cut 2 after speech that ends at 2.0 in the clip:

@@ -63,6 +63,28 @@
     return kept.slice(0, MAX_LEVEL_POINTS);
   }
 
+  /* The music: how loud it is at second t of the reel, as a part of its own level (the line through
+     its level points; plan.music_level_at), and its points kept in order, in range and inside the
+     reel (plan.tidy_music). */
+  const musicLevelAt = (pl, t) => (pl.music_levels && pl.music_levels.length ? onLine(pl.music_levels, t) : 1);
+  function tidyMusic(pl, total) {
+    const ms = pl.music_start;
+    pl.music_start = typeof ms === "number" && isFinite(ms) ? r2(clamp(ms, 0, 3600)) : 0;
+    const pts = (pl.music_levels || []).filter((p) => isFinite(p.t) && isFinite(p.v)).map((p) => ({ t: Math.max(0, p.t), v: clamp(p.v, 0, 2) })).sort((a, b) => a.t - b.t);
+    const out = pts.filter((p) => p.t <= total);
+    if (pts.length && pts[pts.length - 1].t > total && !(out.length && total - out[out.length - 1].t < LEVEL_GAP)) out.push({ t: total, v: onLine(pts, total) });
+    const kept = [];
+    for (const p of out) {
+      p.t = r3(p.t); p.v = r3(p.v);
+      if (kept.length && p.t - kept[kept.length - 1].t < LEVEL_GAP) continue;
+      kept.push(p);
+    }
+    pl.music_levels = kept.slice(0, MAX_LEVEL_POINTS);
+    return pl;
+  }
+  // which second of a song of `length` seconds is heard at second t of the reel (the song plays in a loop; render._music_from)
+  const musicAt = (pl, t, length) => (length > 0 ? ((t + (pl.music_start || 0)) % length + length) % length : 0);
+
   // ------------------------------------------------------------------ mirrors captions.output_words
   function outputWords(pl, clips) {
     const tl = timeline(pl), out = [];
@@ -221,6 +243,8 @@
           always: L.kind === "image" && L.at <= 0.05 && L.at + len >= total - 0.05 });  // an image over the whole reel (a logo)
       }),
       cover: anchorAt(pl, tl, pl.cover_time || 0),
+      // the music's level points belong to the picture they were drawn under; one on the reel's last moment stays there
+      music: (pl.music_levels || []).map((p) => (p.t >= totalDur(pl) - 0.05 ? { last: true, p } : Object.assign(anchorAt(pl, tl, p.t) || {}, { p }))),
       overlays: pl.overlays.map((o) => {
         const a = anchorAt(pl, tl, o.start);
         if (!a) return null;
@@ -277,6 +301,13 @@
         if (!fitLayer(L, total)) { an.goneLayers++; return false; }
         return true;
       });
+    }
+    if (an.music && pl.music_levels) {
+      for (const p of pl.music_levels) {
+        const a = an.music.find((x) => x.p === p), q = a && a.seg ? place(pl, tl, a) : null;
+        if (a && a.last) p.t = total; else if (q) p.t = q.t;
+      }
+      tidyMusic(pl, total);
     }
     const c = an.cover ? place(pl, tl, an.cover) : null;
     if (c) pl.cover_time = r2(c.t);
@@ -336,11 +367,13 @@
 
   // ------------------------------------------------------------------ cutting on the beat
   /* Beats of the music along the whole reel (the renderer loops the track from the start). */
-  function loopBeats(music, total) {
+  // `from`: the second of the song that is heard when the reel starts (plan.music_start)
+  function loopBeats(music, total, from) {
     const out = [];
     if (!music || !music.beats || music.beats.length < 2 || !(music.duration > 0)) return out;
-    for (let off = 0; off <= total + 1; off += music.duration) {
-      for (const b of music.beats) { if (off + b > total + 1) break; out.push(off + b); }
+    const lead = ((from || 0) % music.duration + music.duration) % music.duration;
+    for (let off = -lead; off <= total + 1; off += music.duration) {
+      for (const b of music.beats) { if (off + b > total + 1) break; if (off + b >= 0) out.push(lead ? r3(off + b) : off + b); }
     }
     return out;
   }
@@ -428,5 +461,5 @@
 
   return { r2, clamp, outDur, transAt, timeline, totalDur, levelAt, tidyLevels, LEVEL_GAP, outputWords, captionEvents, captionShift, textBox, textLook, freeText,
     TEXT_Y, CAPTION_MARGIN, anchors, reattach, layerDur, layerWhole, fitLayer, LAYER_MIN,
-    isFiller, cleanSilences, loopBeats, nearest, hurtsSpeech, snapToBeats, pickPieces, pasteSettings };
+    isFiller, cleanSilences, musicLevelAt, tidyMusic, musicAt, loopBeats, nearest, hurtsSpeech, snapToBeats, pickPieces, pasteSettings };
 });

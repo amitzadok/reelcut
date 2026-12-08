@@ -45,8 +45,8 @@ ZOOM_MIN, ZOOM_MAX, ZOOM_DEFAULT = 1.05, 3.0, 1.15  # how close a zoom gets: 1.1
 
 
 class LevelPoint(BaseModel):
-    t: float = Field(description="Second in the source clip")
-    v: float = Field(description="Level of the shot's own sound at that moment, 1.0 = unchanged (0-2)")
+    t: float = Field(description="Second in the source clip (on a shot), or of the reel (on the music)")
+    v: float = Field(description="Level of the sound at that moment, 1.0 = unchanged (0-2)")
 
 
 MAX_LEVEL_POINTS = 60
@@ -303,6 +303,11 @@ class EditPlan(BaseModel):
         "Then one sentence, at most 20 words, in the creator's language"))
     fade_in: bool = Field(default=False, description="Fade in from black at the very start")
     fade_out: bool = Field(default=False, description="Fade out to black at the very end")
+    music_start: float = Field(default=0.0, description=(
+        "Second of the music file that is heard when the reel starts (0 = the song from its beginning)"))
+    music_levels: List[LevelPoint] = Field(default_factory=list, description=(
+        "Level points on the music along the reel: `t` = second of the reel, `v` = how loud the music is there, "
+        "1.0 = the level the creator set for the music, 0 = silent (0-2). Straight lines between the points. Empty = one steady level"))
 
     # --- timing ---------------------------------------------------------
     def transition_at(self, i: int) -> float:
@@ -329,6 +334,32 @@ class EditPlan(BaseModel):
             return 0.0
         start, d = self.timeline()[-1]
         return start + d
+
+    # --- music ------------------------------------------------------------
+    def music_level_at(self, t: float) -> float:
+        """How loud the music is at second `t` of the reel, as a part of its own level: the line
+        through the music's level points (flat before the first one and after the last)."""
+        return _on_line(self.music_levels, t) if self.music_levels else 1.0
+
+    def tidy_music(self) -> None:
+        """Keep the music's start point and its level points in order and in range. Points past the
+        end of the reel (it got shorter) become one point on its last moment, so what is heard
+        until then does not change. timing.js (tidyMusic) does the same in the editor."""
+        ms = self.music_start
+        self.music_start = round(min(3600.0, max(0.0, ms)), 2) if isinstance(ms, (int, float)) and ms == ms else 0.0
+        pts = sorted((LevelPoint(t=max(0.0, p.t), v=min(2.0, max(0.0, p.v))) for p in self.music_levels if p.t == p.t and p.v == p.v),
+                     key=lambda p: p.t)
+        total = self.duration()
+        out = [p for p in pts if p.t <= total]
+        if pts and pts[-1].t > total and not (out and total - out[-1].t < LEVEL_GAP):
+            out.append(LevelPoint(t=total, v=_on_line(pts, total)))
+        kept: List[LevelPoint] = []
+        for p in out:
+            p.t, p.v = round(p.t, 3), round(p.v, 3)
+            if kept and p.t - kept[-1].t < LEVEL_GAP:
+                continue
+            kept.append(p)
+        self.music_levels = kept[:MAX_LEVEL_POINTS]
 
     # --- io ---------------------------------------------------------------
     def save(self, path: Path) -> None:

@@ -31,6 +31,8 @@ console.log(JSON.stringify(cases.map(({ plan, clips, styles }) => ({
   words: RC.outputWords(plan, clips),
   captions: styles.map((st) => RC.captionEvents(plan, clips, st)),
   texts: plan.overlays.map((o) => [RC.textLook(o, "#12AB34"), RC.textBox(o)]),
+  music: (() => { const p = JSON.parse(JSON.stringify(plan)); RC.tidyMusic(p, RC.totalDur(p));
+    return [p.music_start, p.music_levels, [0, 0.4, 1.7, 3.3, 8, 30].map((t) => [RC.musicLevelAt(p, t), RC.musicAt(p, t, 7.3)])]; })(),
   levels: plan.segments.map((s) => { const tidy = { ...s, levels: RC.tidyLevels(s) }; return [tidy.levels, PROBES.map((u) => RC.levelAt(tidy, s.start + u * (s.end - s.start)))]; }),
 }))));
 """ % json.dumps(PROBES)
@@ -64,8 +66,11 @@ def random_plan(rng: random.Random, index: dict) -> EditPlan:
             texts[-1].update(x=round(rng.uniform(0.02, 0.98), 3), y=round(rng.uniform(0.02, 0.98), 3))
             texts[-1].update(size=rng.choice([1, 0.4, 0.55, 0.73, 1.35, 2.05, 3]), color=rng.choice([None, "#101010", "#F0E000", "#7A7A7A"]),
                              box=rng.choice([None, "none", "#102030"]))
+    # the music: where the song starts, and level points as the editor leaves them or as a careless revision might
+    music = [{"t": round(rng.uniform(-1, 14), 2), "v": round(rng.uniform(-0.2, 2.3), 2)} for _ in range(rng.choice([0, 0, 2, 3, 6]))]
     return EditPlan.model_validate({"title": "", "concept": "", "segments": segs, "overlays": texts, "captions": True,
-                                    "music_mood": None, "ig_caption": "", "hashtags": [], "cover_time": 0, "notes": ""})
+                                    "music_mood": None, "ig_caption": "", "hashtags": [], "cover_time": 0, "notes": "",
+                                    "music_start": rng.choice([0, 0, 3.25, 11.4, -2]), "music_levels": music})
 
 
 @needs_node
@@ -83,13 +88,23 @@ def test_python_and_javascript_agree_on_timing(tmp_path):
     assert out.returncode == 0, out.stderr
     results = json.loads(out.stdout)
     assert len(results) == len(plans)
-    spoken = shown = moved = drawn = placed = 0
+    spoken = shown = moved = drawn = placed = tuned = 0
     for p, js in zip(plans, results):
         # an on-screen text looks the same in both, and takes the same room in the frame
         for o, (js_look, js_box) in zip(p.overlays, js["texts"]):
             assert js_look == text_look(o, "#12AB34")
             assert js_box == pytest.approx(list(text_box(o)), abs=1e-9)
             placed += o.free()
+        # the music: the same points after tidying, the same level along the reel, the same second of the song
+        q = p.model_copy(deep=True)
+        q.tidy_music()
+        js_start, js_points, js_probes = js["music"]
+        assert js_start == q.music_start
+        assert [v for x in js_points for v in (x["t"], x["v"])] == pytest.approx([v for x in q.music_levels for v in (x.t, x.v)], abs=1.5e-3)
+        assert all(0 <= x.t <= q.duration() + 6e-4 and 0 <= x.v <= 2 for x in q.music_levels)   # a time is kept to the millisecond
+        assert [a for a, _ in js_probes] == pytest.approx([q.music_level_at(t) for t in (0, 0.4, 1.7, 3.3, 8, 30)], abs=3e-3)
+        assert [b for _, b in js_probes] == pytest.approx([(t + q.music_start) % 7.3 for t in (0, 0.4, 1.7, 3.3, 8, 30)], abs=1e-9)
+        tuned += len(q.music_levels)
         assert [v for row in js["timeline"] for v in row] == pytest.approx([v for row in p.timeline() for v in row], abs=1e-9)
         assert js["transitions"] == pytest.approx([p.transition_at(i) for i in range(len(p.segments))], abs=1e-9)
         assert js["total"] == pytest.approx(p.duration(), abs=1e-9)
@@ -117,7 +132,7 @@ def test_python_and_javascript_agree_on_timing(tmp_path):
             assert js_levels == pytest.approx([s.level_at(s.start + u * (s.end - s.start)) for u in PROBES], abs=3e-3)
             drawn += len(s.levels)
     assert spoken > 300      # the comparison really covered words, not only empty lists
-    assert shown > 900 and moved > 100 and drawn > 300 and placed > 100
+    assert shown > 900 and moved > 100 and drawn > 300 and placed > 100 and tuned > 200
 
 
 @needs_node

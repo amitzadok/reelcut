@@ -142,6 +142,8 @@ class Project:
         segs = [{k: v for k, v in s.items() if k not in ("reason", "role")} for s in d["segments"]]
         words = [[w["word"], round(w["start"], 2)] for w in output_words(plan, self.index())] if plan.captions else []
         music = [Path(m["music"]).name, round(self.music_volume(), 2)] if m.get("music") and m.get("use_music", True) else None
+        if music and (d["music_start"] or d["music_levels"]):  # only then, so the key of an edit that has neither stays what it was
+            music += [d["music_start"], d["music_levels"]]
         tracked = {s["clip_id"] for s in segs if s["reframe"] == "track"}
         targets = {cid: t for cid, t in (m.get("targets") or {}).items() if cid in tracked}
         payload = {"segments": segs, "overlays": d["overlays"], "captions": d["captions"], "fade_in": d["fade_in"],

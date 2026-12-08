@@ -583,6 +583,64 @@ const NAME = 'boker-bayam';
   await page.keyboard.press('Space');
   await page.click('#tog-music');
   await page.waitForTimeout(400);
+  // the song under the reel: which part of it, and how loud along the way
+  {
+    const music = () => page.evaluate(() => ({ from: S.plan.music_start, pts: S.plan.music_levels, total: RC.totalDur(S.plan), pps: S.pps, len: S.music.duration, vol: S.project.music_volume }));
+    const drag = async (sel, mx, my, fx = 0.5, fy = 0.75) => {
+      const b = await page.locator(sel).boundingBox(), x = b.x + fx * b.width, y = b.y + fy * b.height;
+      await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x + mx, y + my, { steps: 6 }); await page.mouse.up();
+      await page.waitForTimeout(300);
+    };
+    let m = await music();
+    const keyS = (await project()).render_key, beat0 = await page.evaluate(() => beatsNow()[0]);
+    check('the song starts from its beginning, at one level, until the creator says otherwise', m.from === 0 && m.pts.length === 0 && (await page.locator('.mpt').count()) === 0);
+    await drag('.mus', -60, 2);
+    m = await music();
+    const beat1 = await page.evaluate(() => beatsNow()[0]);
+    check('dragging the music lane sideways moves the song under the reel', Math.abs(m.from - 60 / m.pps) < 0.02 && m.vol === (await project()).music_volume, `${m.from} (60px at ${m.pps.toFixed(1)}px a second)`);
+    const off = Math.abs(((beat0 - m.from - beat1) % 0.5 + 0.5) % 0.5);   // the click track has a beat every half second
+    check('the beats move with the song', Math.min(off, 0.5 - off) < 0.011, JSON.stringify([beat0, beat1]));
+    check('the sound tool shows where the song starts', Math.abs(parseFloat(await page.locator('[data-k="musfrom"]').inputValue()) - m.from) < 0.06);
+    await saved();
+    check('and the video is to be made again', (await project()).render_key !== keyS && (await project()).plan.music_start === m.from);
+    const mbox = await page.locator('.mus').boundingBox();
+    await page.mouse.dblclick(mbox.x + 0.4 * mbox.width, mbox.y + 0.75 * mbox.height);
+    await page.waitForTimeout(400);
+    m = await music();
+    check('a double click on the music lane puts a level point there, with one on each end of the reel',
+      m.pts.length === 3 && m.pts[0].t === 0 && Math.abs(m.pts[2].t - m.total) < 0.011 && Math.abs(m.pts[1].t - 0.4 * mbox.width / m.pps) < 0.05 && m.pts.every((q) => q.v === 1) && (await page.locator('.mpt').count()) === 3, JSON.stringify(m.pts));
+    await drag('.mpt >> nth=1', 0, 6, 0.5, 0.5);
+    m = await music();
+    const dip = m.pts[1];
+    check('dragging the point down makes the music quieter from there', dip.v < 0.9 && dip.v > 0 && m.pts[0].v === 1 && m.pts[2].v === 1, JSON.stringify(m.pts));
+    check('the sound tool counts the points', (await page.locator('#mptsrow').innerText()).includes('3 נקודות עוצמה'));
+    // the live view plays that part of the song, as loud as the line says
+    await seek(Math.max(0.3, dip.t - 0.6));
+    await page.keyboard.press('Space');
+    await page.waitForTimeout(900);
+    const heard = await page.evaluate(() => { const d = S.live.debug(); return { time: d.time, music: d.music, want: RC.musicAt(S.plan, d.time, S.music.duration), line: RC.musicLevelAt(S.plan, d.time), vol: S.project.music_volume }; });
+    await page.keyboard.press('Space');
+    check('the live view plays the song from the chosen second', !!heard.music && !heard.music.paused && Math.abs(heard.music.t - heard.want) < 0.08 && m.from > 0.2 && Math.abs(heard.want - heard.time - m.from) < 0.011, JSON.stringify(heard));
+    check('and as loud as its level line says', heard.line < 0.99 && Math.abs(heard.music.level - heard.vol * heard.line * heard.music.duck) < 0.03, JSON.stringify(heard));
+    // the points belong to the picture under them
+    await page.evaluate(() => edit((pl) => { pl.segments[0].start = RC.r2(pl.segments[0].start + 0.2); }));
+    const after = await music();
+    check('when a piece before a point is trimmed, the point moves with its picture', Math.abs(after.pts[1].t - (dip.t - 0.2)) < 0.011 && after.pts[0].t === 0 && Math.abs(after.pts[2].t - after.total) < 0.011 && after.from === m.from, JSON.stringify(after.pts));
+    await page.keyboard.press('Control+KeyZ');
+    await page.locator('.mpt >> nth=1').dblclick();
+    await page.waitForTimeout(400);
+    check('a double click on a point removes it; with every point at 100% the plain line is back', (await music()).pts.length === 0 && (await page.locator('.mpt').count()) === 0 && (await page.locator('.mus .lvl').count()) === 1);
+    await page.keyboard.press('Control+KeyZ');
+    await page.click('#mpts-clear');
+    await page.waitForTimeout(300);
+    check('"remove the points" does the same in one click', (await music()).pts.length === 0);
+    await page.fill('[data-k="musfrom"]', '0');
+    await page.keyboard.press('Tab');
+    await page.waitForTimeout(300);
+    check('typing 0 puts the song back on its beginning', (await music()).from === 0);
+    await saved();
+    check('and the edit is what it was', (await project()).render_key === keyS);
+  }
   await page.click('#tog-cc');
   await saved();
   check('the subtitles lane has its own on/off', (await project()).plan.captions === false && (await page.locator('.ccw').count()) === 0);

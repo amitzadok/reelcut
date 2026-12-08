@@ -995,7 +995,7 @@ void main() {
       const m = mus.el;
       mus.live = true;
       if (m.readyState >= 2 && !m.seeking && isFinite(m.duration) && m.duration > 0) {
-        const want = T % m.duration;                               // the renderer loops the track
+        const want = RC.musicAt(pl, T, m.duration);                // from the second of the song the creator chose; the renderer loops the track
         let err = m.currentTime - want;
         if (err > m.duration / 2) err -= m.duration; else if (err < -m.duration / 2) err += m.duration;
         if (m.paused) { if (Math.abs(err) > 0.03) m.currentTime = want; else start(mus); }
@@ -1013,7 +1013,7 @@ void main() {
       }
       duckNow += (d - duckNow) * (d < duckNow ? 0.5 : 0.04);
       const tail = clamp((total - T) / 1.5, 0, 1);                  // the music always fades out at the end
-      level(mus, music.volume * duckNow * tail * (mus.gain ? 1 : fadeSound));
+      level(mus, music.volume * RC.musicLevelAt(pl, T) * duckNow * tail * (mus.gain ? 1 : fadeSound));
     }
 
     // ---------------------------------------------------------------- controls
@@ -1064,7 +1064,7 @@ void main() {
       buildTexts();
       askFraming();
       if (!playing) cue();
-      else if (mus) level(mus, music.on ? music.volume * duckNow : 0);
+      else if (mus) level(mus, music.on ? music.volume * RC.musicLevelAt(pl, T) * duckNow : 0);
     }
     function setSources(s) {
       sources = s || { clips: {}, music: null };

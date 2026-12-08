@@ -179,6 +179,7 @@ function normalize(pl) {
   pl.overlays = pl.overlays.map((o) => ({ ...TEXT0, ...o }));
   pl.layers = (pl.layers || []).map((L) => ({ ...LAYER0, ...L }));
   pl.fade_in ??= false; pl.fade_out ??= false;
+  pl.music_start ??= 0; pl.music_levels ??= [];
   return pl;
 }
 // what is shown over the picture (plan.Layer): footage or an uploaded image, at second `at` of the reel
@@ -396,7 +397,7 @@ function loadPeaks(cid) {
 }
 const useMusic = () => !!S.project.music && S.project.use_music !== false;
 const hasBeats = () => useMusic() && !!S.music && S.music.beats.length > 1;
-const beatsNow = () => (hasBeats() ? RC.loopBeats(S.music, totalDur(S.plan)) : []);
+const beatsNow = () => (hasBeats() ? RC.loopBeats(S.music, totalDur(S.plan), S.plan.music_start) : []);
 
 // S.starting covers the moment between a click and the server's answer, so two jobs are never started at once
 const running = () => !!S.starting || (!!S.job && S.job.status === "running");
@@ -991,6 +992,11 @@ function soundTool() {
       sw("להשמיע את המוזיקה", p.use_music !== false, async (v) => { if (await putSettings({ use_music: v })) { p.use_music = v; renderTimeline(); renderTools(); syncLive(); } }),
       useMusic() ? slider("עוצמה", p.music_volume, { min: 0, max: 1, step: 0.05, k: "musvol" }, async (v) => { if (await putSettings({ music_volume: v })) { p.music_volume = v; renderTimeline(); renderTools(); syncLive(); } }) : null,
       useMusic() ? h("div", { class: "small muted" }, "כשמדברים, המוזיקה מונמכת מעצמה.") : null,
+      useMusic() ? h("div", { class: "field" }, "השיר מתחיל מהשנייה", h("input", { type: "number", step: 0.5, min: 0, "data-k": "musfrom", value: Number(pl.music_start || 0).toFixed(1),
+        onchange: (e) => edit((q) => (q.music_start = Math.max(0, parseFloat(e.target.value) || 0))) })) : null,
+      useMusic() && pl.music_levels.length ? h("div", { class: "row", id: "mptsrow" }, h("span", { class: "small" }, `על המוזיקה ${pl.music_levels.length} נקודות עוצמה`), h("div", { class: "grow" }),
+        h("button", { class: "btn sm ghost", id: "mpts-clear", onclick: () => edit((q) => (q.music_levels = [])) }, "הסרת הנקודות")) : null,
+      useMusic() ? h("div", { class: "small muted" }, "בציר הזמן: גרירת פס המוזיקה ימינה או שמאלה מזיזה את השיר מתחת לסרטון. לחיצה כפולה על הפס מוסיפה נקודת עוצמה, וגרירת נקודה מנמיכה או מגבירה את המוזיקה מאותו רגע.") : null,
       h("div", { class: "row" },
         h("button", { class: "btn sm", id: "beatsnap", disabled: !hasBeats(), title: hasBeats() ? "כל חיתוך זז לפעימה הקרובה במוזיקה, בלי לחתוך מילים באמצע" : "צריך מוזיקה מושמעת עם קצב ברור", onclick: beatSnapCmd }, icon("beat", 13), "התאמת החיתוכים לקצב")),
       h("div", { class: "row" },
@@ -1189,6 +1195,7 @@ function afterEdit(opts = {}) {
   for (const s of S.plan.segments) s.levels = RC.tidyLevels(s);  // points of a piece that was trimmed or cut stay inside it
   const total = totalDur(S.plan);
   S.plan.layers = S.plan.layers.filter((L) => RC.fitLayer(L, total));   // nothing lies over the picture after the reel has ended
+  RC.tidyMusic(S.plan, total);
   fixSel();
   scheduleSave();
   syncLive();
@@ -1812,15 +1819,28 @@ function drawTracks() {
   if (S.project.music) {
     const mw = Math.max(10, Math.round(X(total) - 12));
     const cv = h("canvas", { class: "mwave" });
-    const m = S.music, on = useMusic(), mv = S.project.music_volume;
+    const m = S.music, on = useMusic(), mv = S.project.music_volume, pts = pl.music_levels || [];
     if (m && m.peaks && m.peaks.length && m.duration > 0) {
-      const g = drawWave(cv, mw, MH, (x) => { const t = (x / pps) % m.duration; return peakAt(m, t, t + 1 / pps) * (0.3 + 0.7 * mv); }, "rgba(60,207,145,.8)");
+      const g = drawWave(cv, mw, MH, (x) => { const t = RC.musicAt(pl, x / pps, m.duration); return peakAt(m, t, t + 1 / pps) * (0.3 + 0.7 * mv) * (0.2 + 0.8 * Math.min(1, RC.musicLevelAt(pl, x / pps))); }, "rgba(60,207,145,.8)");
       g.fillStyle = "rgba(255,255,255,.7)";
-      for (const b of RC.loopBeats(m, total)) g.fillRect(Math.round(b * pps), 0, 1, MH);
+      for (const b of RC.loopBeats(m, total, pl.music_start)) g.fillRect(Math.round(b * pps), 0, 1, MH);
     }
-    const blk = h("div", { class: "mus" + (on ? "" : " off"), title: on ? "גרירה למעלה או למטה משנה את עוצמת המוזיקה" : "המוזיקה מושתקת", style: { width: mw + "px", height: MH + "px", left: "12px" } }, cv,
-      on ? h("div", { class: "lvl", style: { top: `${levelY(mv, 1, MH)}px` } }) : null,
-      h("span", {}, "♪ ", S.project.music, m && m.bpm ? ` · ${Math.round(m.bpm)} BPM` : "", on ? ` · ${pct(mv)}` : " · מושתקת"));
+    // the level line: flat at the music's level, or through the points drawn on it (each a part of that level)
+    const my = (v) => levelY(Math.min(1, mv * v), 1, MH) + 1, kids = [cv];
+    if (on && !pts.length) kids.push(h("div", { class: "lvl", style: { top: `${levelY(mv, 1, MH)}px` } }));
+    if (on && pts.length) {
+      kids.push(levelLine([[0, my(RC.musicLevelAt(pl, 0))], ...pts.map((q) => [q.t * pps, my(q.v)]), [mw, my(RC.musicLevelAt(pl, total))]], mw, MH));
+      pts.forEach((q, k) => {
+        const held = S.pt && S.pt.music && S.pt.k === k, x = q.t * pps;
+        const dot = h("div", { class: "lpt mpt" + (held ? " held" : ""), "data-k": k, title: "גרירה מזיזה את הנקודה · לחיצה כפולה מוחקת אותה", style: { left: clamp(x, 5, Math.max(5, mw - 5)) + "px", top: clamp(my(q.v), 5, MH - 5) + "px" } });
+        dot.addEventListener("pointerdown", (e) => musicPointPointer(e, k));
+        kids.push(dot);
+        if (held) kids.push(h("span", { class: "lptip" + (x > mw - 96 ? " left" : "") + (my(q.v) < 22 ? " under" : ""), style: { left: x + "px", top: my(q.v) + "px" } }, `${pct(mv * q.v)} · ${tc(q.t)}`));
+      });
+    }
+    kids.push(h("span", {}, "♪ ", S.project.music, m && m.bpm ? ` · ${Math.round(m.bpm)} BPM` : "", on ? ` · ${pct(mv)}` : " · מושתקת", on && pl.music_start ? ` · מהשנייה ${Number(pl.music_start).toFixed(1)} בשיר` : ""));
+    const blk = h("div", { class: "mus" + (on ? "" : " off"), title: on ? "גרירה למעלה או למטה: עוצמת המוזיקה · ימינה או שמאלה: מאיזה מקום בשיר מתחילים · לחיצה כפולה: נקודת עוצמה" : "המוזיקה מושתקת",
+      style: { width: mw + "px", height: MH + "px", left: "12px" } }, kids);
     blk.addEventListener("pointerdown", musicPointer);
     mtrack.append(blk);
   } else mtrack.append(h("span", { class: "addhint", onclick: () => openTool("sound") }, "+ מוזיקה"));
@@ -2072,25 +2092,93 @@ function pointPointer(e, i, k) {
   };
   window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
 }
-// the music lane: drag up/down = the music's level, click = open the sound tool
+// a level point on the music at second t of the reel; the first one comes with a point on each end of the reel
+function addMusicPoint(pl, t) {
+  const total = totalDur(pl), v = r2(RC.musicLevelAt(pl, t)), gap = 0.05;
+  t = r2(clamp(t, 0, total));
+  if (!pl.music_levels.length) pl.music_levels = [{ t: 0, v }, { t: r2(total), v }];
+  const near = pl.music_levels.findIndex((q) => Math.abs(q.t - t) < gap);
+  if (near >= 0) return near;
+  pl.music_levels.push({ t, v });
+  pl.music_levels.sort((x, y) => x.t - y.t);
+  return pl.music_levels.findIndex((q) => q.t === t);
+}
+// when the points that are left are all at 100%, the music goes back to its plain line
+function dropMusicPoint(pl, k) {
+  pl.music_levels.splice(k, 1);
+  if (pl.music_levels.every((q) => Math.abs(q.v - 1) < 0.005)) pl.music_levels = [];
+}
+/* The music lane: drag up/down = the music's level, drag sideways = which part of the song is under
+   the reel, double click = a new level point, click = open the sound tool. */
 function musicPointer(e) {
   if (e.button !== 0) return;
   e.preventDefault();
-  const y0 = e.clientY, v0 = S.project.music_volume, H = laneH("music");
-  let moved = false;
+  const x0 = e.clientX, y0 = e.clientY, v0 = S.project.music_volume, H = laneH("music"), from0 = S.plan.music_start || 0, len = S.music && S.music.duration > 0 ? S.music.duration : 0;
+  const box = e.currentTarget.getBoundingClientRect(), at = (x0 - box.left) / S.pps;
+  const twice = useMusic() && S.tap && S.tap.music && e.timeStamp - S.tap.at < 400 && Math.hypot(x0 - S.tap.x, y0 - S.tap.y) < 6;
+  S.tap = { music: true, at: e.timeStamp, x: x0, y: y0 };
+  if (twice) {
+    S.tap = null;
+    return edit((p) => addMusicPoint(p, at));
+  }
+  let mode = null;   // "level" or "slide", by the way the drag sets out
   const onMove = (ev) => {
-    const dy = ev.clientY - y0;
-    if (!useMusic() || (!moved && Math.abs(dy) < 3)) return;
-    moved = true;
-    S.project.music_volume = Math.round(clamp(v0 - dy / H, 0, 1) * 20) / 20;
+    const dx = ev.clientX - x0, dy = ev.clientY - y0;
+    if (!useMusic() || (!mode && Math.hypot(dx, dy) < 4)) return;
+    if (!mode) {
+      mode = Math.abs(dx) > Math.abs(dy) && len ? "slide" : "level";
+      S.tap = null;
+      if (mode === "slide") { if (claudeBusy()) { mode = "none"; return toast(BUSY, true); } snap(); }
+    }
+    if (mode === "level") S.project.music_volume = Math.round(clamp(v0 - dy / H, 0, 1) * 20) / 20;
+    else if (mode === "slide") S.plan.music_start = r2(((from0 - dx / S.pps) % len + len) % len);   // the song moves with the pointer
     drawTracks();
     syncLive();
   };
   const onUp = async () => {
     window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
-    if (!moved) return openTool("sound");
+    if (!mode) return openTool("sound");
+    if (mode === "slide") return afterEdit();
+    if (mode !== "level") return;
     if (!(await putSettings({ music_volume: S.project.music_volume }))) S.project.music_volume = v0;
     drawTracks(); renderTools(); syncLive();
+  };
+  window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
+}
+// a point on the music's level line: drag = move it (along the reel between its neighbours, from silence to twice
+// the music's level), double click = remove it. It catches on 100% and on the playhead; Alt lets it move freely.
+function musicPointPointer(e, k) {
+  if (e.button !== 0) return;
+  e.preventDefault(); e.stopPropagation();
+  if (claudeBusy()) return;
+  const p0 = { ...S.plan.music_levels[k] }, x0 = e.clientX, y0 = e.clientY, H = laneH("music"), mv = Math.max(0.05, S.project.music_volume);
+  const twice = S.tap && S.tap.mk === k && e.timeStamp - S.tap.at < 400;
+  S.tap = { mk: k, at: e.timeStamp, x: x0, y: y0 };
+  if (twice) {
+    S.tap = null; S.pt = null;
+    return edit((p) => dropMusicPoint(p, k));
+  }
+  let moved = false;
+  const onMove = (ev) => {
+    const dx = ev.clientX - x0, dy = ev.clientY - y0;
+    if (!moved && Math.hypot(dx, dy) < 3) return;
+    if (!moved) { snap(); moved = true; S.tap = null; }
+    const pts = S.plan.music_levels, total = totalDur(S.plan);
+    const lo = k > 0 ? pts[k - 1].t + RC.LEVEL_GAP : 0, hi = k < pts.length - 1 ? pts[k + 1].t - RC.LEVEL_GAP : total;
+    let t = p0.t + dx / S.pps, v = clamp(p0.v - dy / (H - 3) / mv, 0, 2);
+    if (!ev.altKey) {
+      if (Math.abs(S.playhead - t) * S.pps < 6) t = S.playhead;
+      if (Math.abs(v - 1) * mv * (H - 3) < 4) v = 1;
+    }
+    pts[k] = { t: r2(clamp(t, Math.min(lo, hi), Math.max(lo, hi))), v: Math.round(v * 100) / 100 };
+    S.pt = { music: true, k };
+    drawTracks();
+    syncLive();
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp);
+    S.pt = null;
+    if (moved) afterEdit(); else drawTracks();
   };
   window.addEventListener("pointermove", onMove); window.addEventListener("pointerup", onUp);
 }

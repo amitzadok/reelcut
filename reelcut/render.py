@@ -379,6 +379,22 @@ def _level_filter(seg: Segment) -> str:
     return f"asetnsamples=n=256:p=0,volume='{_piecewise(pts, 4)}':eval=frame,"
 
 
+def _music_from(plan: EditPlan, music: Path) -> str:
+    """The song from the second the creator chose, ending with a comma. The file is played in a
+    loop, so after its end the song goes on from its beginning. The cut is made on the decoded
+    sound: seeking inside an MP3 lands only near the asked moment, and the beat would drift."""
+    length = media.sound_length(music)
+    begin = plan.music_start % length if length > 0.5 else 0.0
+    return f"atrim=start={begin:.3f},asetpts=PTS-STARTPTS," if begin > 0.005 else ""
+
+
+def _music_line(plan: EditPlan) -> str:
+    """The level points the creator drew on the music, ending with a comma: `t` counts seconds of the reel."""
+    if not plan.music_levels:
+        return ""
+    return f"asetnsamples=n=256:p=0,volume='{_piecewise([(p.t, p.v) for p in plan.music_levels], 4)}':eval=frame,"
+
+
 LOOKS = {
     "warm": "colorbalance=rs=0.07:gs=0.02:bs=-0.07:rm=0.05:bm=-0.05,eq=saturation=1.08",
     "cool": "colorbalance=rs=-0.06:bs=0.08:rm=-0.04:bm=0.06,eq=saturation=0.95",
@@ -831,7 +847,7 @@ def render(
     if music:
         mix = (
             f"{lay_a}{spoken}asplit=2[voice][key];"
-            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,volume={music_volume:.3f},afade=t=out:st={max(0, total - 1.5):.2f}:d=1.5[m];"
+            f"[1:a]{_music_from(plan, music)}aresample=48000,aformat=channel_layouts=stereo,volume={music_volume:.3f},{_music_line(plan)}afade=t=out:st={max(0, total - 1.5):.2f}:d=1.5[m];"
             "[m][key]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400[duck];"
             f"[voice][duck]amix=inputs=2:duration=first:normalize=0{achain}"
         )

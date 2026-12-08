@@ -87,6 +87,12 @@ Editing tools (use with taste; restraint looks professional):
   letters with an outline and no box). Where the creator placed or styled a text by hand, return those values
   as they are.
 - `fade_in` / `fade_out`: gentle start/end; use fade_out for calm endings.
+- `music_start` and `music_levels` belong to the music track the creator added in the editor; you cannot hear it.
+  Return both exactly as they are. Change them only when the creator asks: `music_start` is the second of the
+  song that plays when the reel starts, and `music_levels` are points along the reel (`t` = second of the reel,
+  `v` = 0-2 of the music's level, straight lines between them), e.g. two points that bring the music down before
+  a part and two that bring it back after. The music already goes quieter by itself while someone speaks. The
+  points follow the footage under them by themselves when you trim or reorder segments.
 
 Talking with the creator:
 - Everything you write for the creator (`reply`, `concept`, `notes`, each shot's `reason`, hook titles) appears
@@ -460,6 +466,33 @@ def _place_layers(plan: EditPlan, clips: dict, keep: Optional[EditPlan], images:
     plan.layers = good[:MAX_LAYERS]
 
 
+def _keep_music(plan: EditPlan, keep: EditPlan) -> None:
+    """A revision that says nothing about the music keeps where the song starts and the level points
+    the creator drew. Points that came back as they were stay on the picture that was under them,
+    wherever the revision moved that picture (a quiet stretch under a talking shot stays under it)."""
+    said = plan.model_fields_set
+    if "music_start" not in said:
+        plan.music_start = keep.music_start
+    if "music_levels" not in said:
+        plan.music_levels = [p.model_copy() for p in keep.music_levels]
+    was = [(round(p.t, 2), round(p.v, 2)) for p in keep.music_levels]
+    if not was or not keep.segments or not plan.segments or [(round(p.t, 2), round(p.v, 2)) for p in plan.music_levels] != was:
+        return
+    end = keep.duration()
+    for p in plan.music_levels:
+        if p.t >= end - 0.05:   # a point on the reel's last moment stays on its last moment
+            p.t = plan.duration()
+            continue
+        i, cid, src = _on_screen(keep, p.t)
+        t = _moment(plan, cid, src, near=i)
+        if t is None:  # that moment was trimmed away: the nearest edge of the footage that is left of it
+            tl = plan.timeline()
+            edges = [(s.start - src if src < s.start else src - s.end, tl[k][0] + (0.0 if src < s.start else tl[k][1]))
+                     for k, s in enumerate(plan.segments) if s.clip_id == cid]
+            t = min(edges)[1] if edges else None
+        p.t = t if t is not None else p.t
+
+
 def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[EditPlan] = None,
              images: Optional[List[str]] = None) -> EditPlan:
     """Fix what can be slightly wrong: unknown clips, out-of-range values, and (snap=True, for
@@ -510,5 +543,8 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
         o.tidy()
     plan.overlays = [o for o in plan.overlays if o.start < total and o.end > o.start]
     _place_layers(plan, clips, keep, images)
+    if keep:
+        _keep_music(plan, keep)
+    plan.tidy_music()
     plan.cover_time = min(max(0.0, plan.cover_time), max(0.0, total - 0.1))
     return plan

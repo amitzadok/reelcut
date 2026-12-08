@@ -110,6 +110,15 @@ def probe(path: Path) -> ProbeInfo:
                      v.get("color_transfer") or "", v.get("color_space") or "")
 
 
+def sound_length(path: Path) -> float:
+    """Seconds of a sound file (or of a video's sound); 0 when it cannot be read."""
+    try:
+        out = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", str(path)])
+        return float(json.loads(out)["format"].get("duration") or 0)
+    except (FFmpegError, ValueError, KeyError):
+        return 0.0
+
+
 def extract_audio(src: Path, dst: Path) -> None:
     run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dst)])
 

@@ -201,6 +201,40 @@ def test_claude_is_told_about_placing_and_styling_texts():
     assert all(fields[k].get("description") for k in ("x", "y", "size", "color", "box", "font"))
 
 
+def test_the_music_keeps_its_start_and_its_level_points(index):
+    pts = lambda p: [(q.t, q.v) for q in p.music_levels]  # noqa: E731
+    two = [seg(start=0.4, end=2.4), seg(start=4.0, end=6.0)]                                  # 2 + 2 seconds
+    # a plan from before the music had either: the song from its beginning, at one level
+    old = make_plan(two, [])
+    assert old.music_start == 0 and old.music_levels == [] and old.music_level_at(1.0) == 1.0
+    # values that cannot be played are put right; a point past the end becomes one on the reel's last moment
+    wild = sanitize(make_plan(two, [], music_start=-4, music_levels=[{"t": 3.0, "v": 5}, {"t": 1.0, "v": 0.5}, {"t": 1.005, "v": 0.9},
+                                                                    {"t": float("nan"), "v": 1}, {"t": 6.0, "v": 0.0}]), index, snap=False)
+    assert wild.music_start == 0 and pts(wild) == [(1.0, 0.5), (3.0, 2.0), (4.0, 1.333)]
+    assert wild.music_level_at(0.2) == 0.5 and wild.music_level_at(2.0) == pytest.approx(1.25) and wild.music_level_at(9) == pytest.approx(1.333)
+    # the creator lowered the music under the second shot and chose where the song starts; Claude trims the first shot
+    # by half a second and says nothing about the music: the points stay under the picture they were drawn on
+    mine = make_plan(two, [], music_start=12.5, music_levels=[{"t": 1.8, "v": 1.0}, {"t": 2.2, "v": 0.3}, {"t": 4.0, "v": 0.3}])
+    silent = sanitize(make_plan([seg(start=0.4, end=1.9), seg(start=4.0, end=6.0)], []), index, snap=False, keep=mine)
+    assert silent.music_start == 12.5 and pts(silent) == [(1.5, 1.0), (1.7, 0.3), (3.5, 0.3)]
+    # the same when the revision returns them as they were
+    echo = sanitize(make_plan([seg(start=0.4, end=1.9), seg(start=4.0, end=6.0)], [], music_start=12.5, music_levels=[q.model_dump() for q in mine.music_levels]),
+                    index, snap=False, keep=mine)
+    assert pts(echo) == pts(silent)
+    # what the revision changes is what counts
+    said = sanitize(make_plan(two, [], music_start=30, music_levels=[]), index, snap=False, keep=mine)
+    assert said.music_start == 30 and said.music_levels == []
+
+
+def test_claude_is_told_about_the_music():
+    from reelcut.director import SYSTEM
+    from reelcut.plan import EditPlan
+
+    assert "`music_start`" in SYSTEM and "`music_levels`" in SYSTEM and "cannot hear" in SYSTEM
+    fields = EditPlan.model_json_schema()["properties"]
+    assert fields["music_start"]["description"] and fields["music_levels"]["description"]
+
+
 def test_sanitize_moves_cuts_out_of_words(index):
     p = sanitize(make_plan([seg(start=0.7, end=1.3)], []), index)  # both cuts are inside a word
     assert p.segments[0].start == pytest.approx(0.45)   # before "שלום" (0.5)

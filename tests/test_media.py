@@ -416,6 +416,40 @@ def test_the_music_is_as_loud_as_the_creator_set_it(footage, index, tmp_path):
     assert ratio[0.0] < ratio[0.1] / 20         # at zero the music is not in the video at all
 
 
+def tone_over_time(path, hz, win=0.1):
+    """How strong the tone `hz` is in every `win` seconds of a finished video's sound."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "s16le", "-ac", "1", "-ar", "48000", "-"],
+                         check=True, capture_output=True).stdout
+    x = np.frombuffer(raw, dtype=np.int16).astype(float) / 32768
+    n = int(48000 * win)
+    wave = np.exp(-2j * np.pi * hz * np.arange(n) / 48000)
+    parts = x[: len(x) // n * n].reshape(-1, n)
+    return lambda t: float(np.abs(parts[int(round(t / win))] @ wave) * 2 / n)
+
+
+def test_the_song_starts_where_the_creator_chose_and_follows_its_level_points(footage, index, tmp_path):
+    """The song: 2 seconds of a 1000 Hz tone, then 2 seconds of a 2500 Hz tone. The piece has no sound of its own."""
+    music = tmp_path / "song.wav"
+    ff("-f", "lavfi", "-i", "sine=frequency=1000:duration=2", "-f", "lavfi", "-i", "sine=frequency=2500:duration=2",
+       "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1", str(music))
+    piece = [seg("c2", 0.0, 3.0, keep_audio=False)]
+    go = lambda name, **kw: render(make_plan(piece, [], captions=False, **kw), index, tmp_path / "proj", tmp_path / f"{name}.mp4",  # noqa: E731
+                                   music=music, preview=True, log=lambda line: None, music_volume=0.5)
+    low, high = tone_over_time(go("plain"), 1000), tone_over_time(go("plain"), 2500)
+    assert low(0.5) > 20 * high(0.5) and high(2.5) > 20 * low(2.5)          # from its beginning: the low tone, then the high one
+    out = go("later", music_start=1.5)
+    low, high = tone_over_time(out, 1000), tone_over_time(out, 2500)
+    assert low(0.2) > 20 * high(0.2) and high(0.8) > 20 * low(0.8)          # the change of tone is half a second in
+    assert high(2.2) > 20 * low(2.2) and low(2.8) > 20 * high(2.8)          # the song ended at 2.5 and went on from its beginning
+    # level points: full until 1.0, down to a quarter by 1.5, and silent in the reel's last moments
+    pts = [{"t": 1.0, "v": 1.0}, {"t": 1.5, "v": 0.25}, {"t": 2.2, "v": 0.25}, {"t": 2.4, "v": 0.0}]
+    drawn, flat = tone_over_time(go("drawn", music_levels=pts), 1000), tone_over_time(go("plain"), 1000)
+    assert drawn(0.5) == pytest.approx(flat(0.5), rel=0.08)
+    assert drawn(1.8) / flat(1.8) == pytest.approx(0.25, abs=0.04) and drawn(1.2) / flat(1.2) == pytest.approx(0.7, abs=0.12)
+    high_drawn = tone_over_time(tmp_path / "drawn.mp4", 2500)
+    assert high_drawn(2.6) < 0.02 * high(0.8)
+
+
 def loudness_over_time(path, win=0.1):
     """RMS of a finished video's sound in windows of `win` seconds, and its loudness in LUFS."""
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "s16le", "-ac", "1", "-ar", "48000", "-"],
