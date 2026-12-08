@@ -116,8 +116,8 @@ class Segment(BaseModel):
     look: Look = Field(default="none", description="Colour look applied to this shot")
     volume: float = Field(default=1.0, description="Volume of the shot's own sound, 1.0 = unchanged (0-2)")
     levels: List[LevelPoint] = Field(default_factory=list, description=(
-        "Level points the creator placed on this shot's sound in the editor (a fade, a dip): the level runs in "
-        "straight lines between them and replaces `volume`. Copy them unchanged; leave empty for shots you add"))
+        "Level points on this shot's sound, as the creator draws them in the editor (a fade, a dip): the level runs "
+        "in straight lines between them and replaces `volume`. Empty = one steady level, which is what a shot you add gets"))
 
     def out_duration(self) -> float:
         return max(0.0, self.end - self.start) / (self.speed or 1.0)
@@ -233,12 +233,12 @@ class Layer(BaseModel):
         "Out-point in the source clip, seconds. The layer stays on screen for (end - start) / speed; "
         "for an image, `end` is simply how many seconds it stays"))
     at: float = Field(default=0.0, description=(
-        "Output-timeline second at which the layer appears. Keep it as it is on layers already in the plan"))
+        "Output-timeline second at which the layer appears. `over_clip` with `over_time` is the better way to say it"))
     over_clip: Optional[str] = Field(default=None, description=(
-        "For a layer you add: the clip id of the MAIN footage (a segment's clip) that is on screen when the layer "
-        "appears. Together with `over_time` it replaces `at`, which is then worked out for you"))
+        "The clip id of the MAIN footage (a segment's clip) that is on screen when the layer appears. "
+        "Together with `over_time` it replaces `at`, which is then worked out for you"))
     over_time: Optional[float] = Field(default=None, description=(
-        "For a layer you add: the second in `over_clip` (source time, from the transcript) at which the layer appears"))
+        "The second in `over_clip` (source time, from the transcript) at which the layer appears"))
     speed: float = Field(default=1.0, description="Playback speed, 1.0 = normal (0.5-2.0)")
     reframe: Reframe = Field(default="auto", description=(
         "How the layer's picture is framed: as for a segment (a 9:16 window: auto / center / left / right), "
@@ -314,12 +314,12 @@ class Sound(BaseModel):
         "effect: a short sound on a moment (a whoosh on a cut, a click, a ding). "
         "voice: a voice-over the creator recorded; the music goes quieter under it, as it does under speech"))
     at: float = Field(default=0.0, description=(
-        "Output-timeline second at which the sound starts. Keep it as it is on sounds already in the plan"))
+        "Output-timeline second at which the sound starts. `over_clip` with `over_time` is the better way to say it"))
     over_clip: Optional[str] = Field(default=None, description=(
-        "For a sound you add: the clip id of the footage (a segment's clip) that is on screen when the sound starts. "
+        "The clip id of the footage (a segment's clip) that is on screen when the sound starts. "
         "Together with `over_time` it replaces `at`, which is then worked out for you"))
     over_time: Optional[float] = Field(default=None, description=(
-        "For a sound you add: the second in `over_clip` (source time, from the transcript) at which the sound starts"))
+        "The second in `over_clip` (source time, from the transcript) at which the sound starts"))
     start: float = Field(default=0.0, description="In-point in the sound file, seconds (0 = from its beginning)")
     end: float = Field(default=600.0, description=(
         "Out-point in the sound file, seconds. Larger than the file's length = to its end"))
@@ -365,8 +365,10 @@ class TextOverlay(BaseModel):
     text: str = Field(description="On-screen text, short, in the reel's language")
     start: float = Field(description="Output timeline start, seconds")
     end: float = Field(description="Output timeline end, seconds")
-    position: Literal["top", "center", "bottom"]
-    style: Literal["hook", "label", "cta"]
+    position: Literal["top", "center", "bottom"] = Field(description="Where in the frame the text sits")
+    style: Literal["hook", "label", "cta"] = Field(description=(
+        "Its look. hook: large white letters on a black box, for the opening line. label: smaller white letters "
+        "with an outline, for a word on a shot. cta: black letters on the reel's highlight colour, for the call to action"))
     animation: Animation = Field(default="fade", description="How the text appears")
     x: Optional[float] = Field(default=None, description=(
         "Free placement: the middle of the text across the frame, 0 = left edge, 1 = right edge. "
@@ -413,7 +415,7 @@ class EditPlan(BaseModel):
     music_mood: Optional[str] = Field(
         description="Suggested music mood, or null if the reel should rely on its own sound")
     ig_caption: str = Field(description="Post caption for Instagram, in the reel's language")
-    hashtags: List[str]
+    hashtags: List[str] = Field(description="Hashtags for the post")
     cover_time: float = Field(description="Output-timeline second that makes the best cover frame")
     notes: str = Field(description=(
         "Empty string unless the creator has to act on something (a missing shot, footage too weak to use). "
@@ -492,12 +494,13 @@ class EditPlan(BaseModel):
 
 
 class Revision(BaseModel):
-    """What Claude returns: a short reply to the creator plus the (possibly unchanged) plan."""
+    """Claude's message to the creator, and the edit it goes with. The first edit comes from Claude in
+    this shape; after a change it holds the plan that Claude's operations (edits.py) came to."""
     reply: str = Field(description=(
         "Your message to the creator, in their language: one or two short sentences, about 30 words at most. "
         "The gist of what you did, plus anything you could not do. No lists, no timestamps, no shot-by-shot "
         "walkthrough. If they asked a question, answer it in up to three short sentences."))
-    changed: bool = Field(description="False when the plan is returned unchanged (e.g. the creator only asked a question)")
+    changed: bool = Field(description="True when `plan` is a new edit; false when it is the edit as it was")
     plan: EditPlan
 
 

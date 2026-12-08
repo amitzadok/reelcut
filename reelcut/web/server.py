@@ -171,8 +171,11 @@ def start_job(project: str, kind: str, fn: Callable[[Job], None],
     return job
 
 
+CLAUDE_STAGES = {"writing": "Claude כותב את התשובה…", "editing": "Claude משנה את העריכה…"}
+
+
 def _claude_progress(job: Job) -> Callable[[str], None]:
-    return lambda stage: job.log("Claude כותב את התשובה…")
+    return lambda stage: job.log(CLAUDE_STAGES.get(stage, CLAUDE_STAGES["writing"]))
 
 
 def _no_claude_edit_running(name: str) -> None:

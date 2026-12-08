@@ -1,4 +1,8 @@
-"""Claude as the director: footage index + brief -> EditPlan (and revisions)."""
+"""Claude as the director: footage index + brief -> EditPlan, and changes to an edit that exists.
+
+The first edit comes back as a whole plan (`make_plan`). After that Claude does not write the
+plan out again: it changes the edit by calling tools that name the change (`revise_plan`,
+`review_plan`), and edits.py carries each one out. What Claude does not name stays as it is."""
 from __future__ import annotations
 
 import base64
@@ -9,19 +13,20 @@ from typing import Callable, Dict, List, Optional
 import anthropic
 
 from .analyze import index_as_text
+from .edits import PHOTO_ZOOM, TOOLS, Editor, fit_layer, moment, on_screen, snap_cuts, tidy_segment
 from .plan import LAYER_MIN, MAX_LAYERS, MAX_SOUNDS, EditPlan, HookOption, HookOptions, Revision, TextOverlay
 
 MODEL = "claude-opus-5-5"
 MAX_IMAGES = 90  # API allows up to 100 images per request
+MAX_ROUNDS = 10  # requests in one revision: in each one Claude calls tools, then reads what they did
 
-SYSTEM = """You are a senior short-form video editor who cuts Instagram Reels.
+_INTRO = """You are a senior short-form video editor who cuts Instagram Reels.
 You receive (1) an index of the creator's raw footage: transcripts with timestamps, scene changes,
 silences, quality warnings, and contact sheets of frames labelled "<clip id> <seconds>s";
 and (2) the creator's brief: the idea behind the video.
+"""
 
-Your job: write an edit plan that turns this footage into the best possible Reel for that brief.
-
-Editing principles:
+_CRAFT = """Editing principles:
 - Format is vertical 9:16. Horizontal shots will be cropped; pick `reframe` so the subject stays in frame
   ("auto" follows faces; use left/right/center when you can see where the subject is; "track" is set by the
   creator in the editor to follow an item they marked: keep it on shots that have it, never add it yourself).
@@ -42,7 +47,7 @@ Editing principles:
   that stands still looks dead, so give it a slow move: zoom "in" or "out" with `zoom_amount` 1.08-1.2 and
   `zoom_x` / `zoom_y` on its subject; when photos follow each other, alternate "in" and "out". Leave a photo
   without a zoom only where the creator took its zoom away.
-- Source times must lie inside the clip's duration. Segments play in the order you list them.
+- Source times must lie inside the clip's duration. Segments play in the order they are listed.
 - Overlay times are on the OUTPUT timeline. Keep overlays short (max ~6 words) and in the language of
   the brief. Do not duplicate what the subtitles already say.
 - Set `captions` true when speech carries the story.
@@ -50,7 +55,7 @@ Editing principles:
 - `notes` stays empty unless the creator has to act on something: a shot that is missing to tell the story,
   footage too weak to use. Then one short sentence.
 
-Editing tools (use with taste; restraint looks professional):
+The means of an edit (use with taste; restraint looks professional):
 - `transition` joins a shot to the next one. Hard cuts ("cut") should be the large majority. Use a
   soft transition ("fade"/"dissolve") for a change of time or place, "fadeblack" for a strong pause,
   energetic ones (slide*, wipe*, zoomin, hblur) only when the brief's tone is playful/energetic.
@@ -67,13 +72,11 @@ Editing tools (use with taste; restraint looks professional):
   `v` = how close, 1 = not zoomed): use it when the creator asks for a zoom on a word or on a moment, with a
   quick move in just before the word (about 0.12s), the same `v` at the word's start and end, and a move back out
   after it (about 0.2s); take the word's times from the transcript. Zoom points the creator placed in the editor
-  come back exactly as they are, unless the creator asks to change the zoom of that shot; to take them away, say
-  zoom "none" on the shot (a shot that comes back with no `zoom` at all keeps its points).
+  are theirs: leave them alone unless the creator asks to change the zoom of that shot; zoom "none" takes them away.
 - `look`: one consistent look for the whole reel (or "none"); do not mix looks without a reason.
 - `volume`: lower (e.g. 0.3) for ambient sound under speech or music; 1.0 otherwise.
-- `levels`: points the creator drew on a shot's sound in the editor. Return them exactly as they are on
-  every shot you keep, and leave the list empty on shots you add. Change them only when the creator asks
-  for a change in that shot's sound.
+- `levels`: points the creator draws on a shot's sound in the editor (a fade, a dip). Leave them alone, and leave
+  the list empty on shots you add. Change them only when the creator asks for a change in that shot's sound.
 - `layers`: footage shown OVER the main picture while the segments underneath, and their sound, keep playing.
   This is how B-roll goes over speech: the creator keeps talking and the viewer sees what they are talking about.
   When the footage has shots that show what is being said, cover parts of a long talking shot with them: 1.5-4s
@@ -84,9 +87,9 @@ Editing tools (use with taste; restraint looks professional):
   and `over_time`: the clip id and the second (source time, from the transcript) of the MAIN footage that is on
   screen at that moment; `at` is then worked out for you. `size` 1.0 covers the frame. A smaller `size` makes a
   window inside the picture, with its middle at `x`, `y` (e.g. the speaker in a corner over a screen recording);
-  use that only when the brief or the creator asks for it. Layers already in the plan were placed by the creator
-  or agreed with them: return them unchanged, `at` included, unless asked to change them; they follow the footage
-  under them by themselves when you trim or reorder segments. `kind` "image" shows an uploaded image (a logo),
+  use that only when the brief or the creator asks for it. Layers already in the edit were placed by the creator
+  or agreed with them: leave them alone unless asked to change them; they follow the footage under them by
+  themselves when segments are trimmed or reordered. `kind` "image" shows an uploaded image (a logo),
   only when the creator asks for it and only an image named in the list of uploaded images; its `end` is how many
   seconds it stays (`at` 0 with `end` 600 keeps it over the whole reel).
 - Overlay `animation`: "pop" for punchy hooks, "fade" for calm text, "slide" for labels.
@@ -95,26 +98,29 @@ Editing tools (use with taste; restraint looks professional):
   the usual place would cover a face or the thing the shot is about: `x`, `y` put the middle of the text anywhere
   in the frame (0,0 = top-left, 1,1 = bottom-right; keep `y` between 0.12 and 0.75, the part Instagram leaves
   clear), `size` makes the letters smaller or larger (0.4-3), `color` and `box` take "#RRGGBB" (`box` "none" =
-  letters with an outline and no box). Where the creator placed or styled a text by hand, return those values
-  as they are.
+  letters with an outline and no box). Where the creator placed or styled a text by hand, keep their values.
 - `fade_in` / `fade_out`: gentle start/end; use fade_out for calm endings.
 - `music_start` and `music_levels` belong to the music track the creator added in the editor; you cannot hear it.
-  Return both exactly as they are. Change them only when the creator asks: `music_start` is the second of the
+  Leave both as they are. Change them only when the creator asks: `music_start` is the second of the
   song that plays when the reel starts, and `music_levels` are points along the reel (`t` = second of the reel,
   `v` = 0-2 of the music's level, straight lines between them), e.g. two points that bring the music down before
   a part and two that bring it back after. The music already goes quieter by itself while someone speaks. The
-  points follow the footage under them by themselves when you trim or reorder segments.
+  points follow the footage under them by themselves when segments are trimmed or reordered.
 - `sounds`: sound effects and voice-over that are heard on top of the reel, from sound files the creator uploaded
-  or recorded in the editor; you cannot hear them. Return every sound exactly as it is, `at` included: it follows
-  the footage under it by itself when you trim or reorder segments. Add, move or remove a sound only when the
+  or recorded in the editor; you cannot hear them. Leave every sound as it is: it follows the footage under it by
+  itself when segments are trimmed or reordered. Add, move or remove a sound only when the
   creator asks, and use only a `file` named in the list of uploaded sounds. Say where a new sound starts with
   `over_clip` and `over_time`, as for a layer (a whoosh on the cut into a shot: that shot's clip and its in-point).
-- `clean_voice` and `even_voice` are switches of the voice clean-up; you cannot hear the footage, so return both
+  `kind` "voice" is narration the creator recorded: the music goes quieter under it, as it does under speech.
+- `clean_voice` and `even_voice` are switches of the voice clean-up; you cannot hear the footage, so leave both
   as they are. Turn one on or off only when the creator asks (noise, hiss or hum behind the voice: `clean_voice`;
   one clip quieter or louder than the others: `even_voice`).
-  `kind` "voice" is narration the creator recorded: the music goes quieter under it, as it does under speech.
+"""
 
-Talking with the creator:
+_WRITE_JOB = """Your job: write an edit plan that turns this footage into the best possible Reel for that brief.
+"""
+
+_WRITE_TALK = """Talking with the creator:
 - Everything you write for the creator (`reply`, `title`, `concept`, `notes`, each shot's `reason`, hook titles) appears
   inside a compact editor, next to the timeline, where long text gets in the way. The creator sees the edit
   itself, so never walk through it shot by shot. Write in the creator's language, plainly, without headings,
@@ -122,9 +128,45 @@ Talking with the creator:
 - `reply`: one or two short sentences, about 30 words at most: the gist of what you did. Say what you could
   not do (e.g. the footage lacks a shot) only when there is something to say.
 - `title`: the reel's name, 2-5 words. `concept`: one sentence. `reason`: a few words per shot.
-- When the creator only asks a question or gives feedback that needs no change, answer it in up to three
-  short sentences, set `changed` to false and return the current plan unchanged.
 """
+
+_CHANGE_JOB = """The reel already has an edit, and the creator may have changed it by hand in the editor. You are shown
+the edit as it is now, and you change it by calling tools. You never write the plan out again.
+"""
+
+_CHANGE_HOW = """Changing the edit:
+- Change what the creator's message asks for (in a review: what does not work on screen) and nothing else.
+  Whatever you do not touch stays exactly as it is, so there is nothing to copy and nothing to give back.
+- Every segment, text, layer and sound in the edit has an id (s3, t1, l2, a1), and the tools take those ids.
+  The tools call an overlay a text. What you add gets its id in the tool's answer.
+- A segment's `start` and `end`, and its zoom and level points, are seconds of its source clip. A text's `start`
+  and `end`, the `at` of a layer or a sound, the music's level points and `cover_time` are seconds of the reel as
+  it is when the tool runs.
+- Texts, layers, sounds, the music's level points and the cover frame follow the picture under them by themselves
+  when segments are trimmed, moved, added or removed, and what sat on a removed segment goes with it. So when a
+  change to the segments also calls for placing or retiming texts, change the segments first: after your tool
+  calls you are shown the edit as it then is, with the time of every item on the reel, and you set the texts from
+  that. A layer or a sound you add is best placed with `over_clip` and `over_time`, which name the footage under it.
+- A cut you set on a segment whose sound is kept is moved out of the middle of a word for you. Cuts you do not
+  touch stay exactly where the creator put them.
+- Call as many tools at once as the change needs. When a tool answers that it could not do something, that call
+  changed nothing: correct it, or tell the creator what could not be done.
+- When the edit is as it should be, stop calling tools and write your message to the creator.
+
+Talking with the creator:
+- Everything you write for the creator (your message, `concept`, `notes`, each segment's `reason`) appears inside
+  a compact editor, next to the timeline, where long text gets in the way. The creator sees the edit itself, so
+  never walk through it shot by shot. Write in the creator's language, plainly, without headings, lists or
+  timestamps, and without ids: the creator does not see them.
+- Your message: one or two short sentences, about 30 words at most: the gist of what you did. Say what you could
+  not do (e.g. the footage lacks a shot) only when there is something to say.
+- `reason`: a few words on each segment you add. Rewrite `concept` only when the story the edit tells changed.
+- When the creator only asks a question or gives feedback that needs no change, call no tool and answer in up to
+  three short sentences.
+"""
+
+SYSTEM = "\n".join([_INTRO, _WRITE_JOB, _CRAFT, _WRITE_TALK])        # the first edit, and openings to choose from
+SYSTEM_EDIT = "\n".join([_INTRO, _CHANGE_JOB, _CRAFT, _CHANGE_HOW])   # changes to an edit that exists
 
 
 def _client() -> anthropic.Anthropic:
@@ -166,13 +208,20 @@ def _brief_text(brief: str, target_len: Optional[float], images: Optional[List[s
     return f"# Creator's brief\n\n{brief}\n\n{length}{pics}{heard}"
 
 
-def _system(profile_text: str) -> List[dict]:
-    blocks = [{"type": "text", "text": SYSTEM}]
+def _system(profile_text: str, text: str = SYSTEM) -> List[dict]:
+    blocks = [{"type": "text", "text": text}]
     if profile_text:
         blocks.append({"type": "text", "text": (
             "# This creator's editing style (learned from their past reels)\n\n" + profile_text +
             "\n\nFollow this style by default. The current brief and the creator's requests win when they conflict.")})
     return blocks
+
+
+def _check(resp) -> None:
+    if resp.stop_reason == "refusal":
+        raise RuntimeError("Claude declined this request.")
+    if resp.stop_reason == "max_tokens":
+        raise RuntimeError("The answer was cut off (max_tokens). Try a shorter target length.")
 
 
 def _call(content: List[dict], profile_text: str = "", fmt=Revision, effort: str = "high",
@@ -196,13 +245,72 @@ def _call(content: List[dict], profile_text: str = "", fmt=Revision, effort: str
                 writing = True
                 progress("writing")
         resp = stream.get_final_message()
-    if resp.stop_reason == "refusal":
-        raise RuntimeError("Claude declined this request.")
-    if resp.stop_reason == "max_tokens":
-        raise RuntimeError("The answer was cut off (max_tokens). Try a shorter target length.")
+    _check(resp)
     if resp.parsed_output is None:
         raise RuntimeError("Claude did not return a valid answer.")
     return resp.parsed_output
+
+
+def _edit(content: List[dict], editor: Editor, profile_text: str = "", effort: str = "high",
+          progress: Optional[Callable[[str], None]] = None) -> str:
+    """Claude changes the edit with tools: it calls them, is told what each one did and shown the
+    edit as it then is, and goes on until it has nothing more to change. Returns its message to
+    the creator. A question is answered in the first round, with no tool called.
+
+    The tools' inputs are a few short fields, so they are not streamed eagerly: each one arrives
+    whole, and the Editor checks it against the plan's own models before anything changes."""
+    client = _client()
+    messages: List[dict] = [{"role": "user", "content": content}]
+    said, told = "", set()
+
+    def tell(stage: str) -> None:
+        if progress and stage not in told:
+            told.add(stage)
+            progress(stage)
+
+    for _ in range(MAX_ROUNDS):
+        with client.beta.messages.stream(
+            model=MODEL,
+            max_tokens=64000,
+            system=_system(profile_text, SYSTEM_EDIT),
+            tools=TOOLS,
+            output_config={"effort": effort},
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            messages=messages,
+        ) as stream:
+            for event in stream:
+                if event.type == "content_block_delta" and event.delta.type == "text_delta":
+                    tell("writing")
+            resp = stream.get_final_message()
+        _check(resp)  # before any tool runs: a reply that was cut off can end in half a tool call
+        said = "".join(b.text for b in resp.content if b.type == "text").strip() or said
+        calls = [b for b in resp.content if b.type == "tool_use"]
+        if not calls:
+            return said
+        tell("editing")
+        told.discard("writing")  # what it wrote before the tools was not its last word
+        done = editor.done
+        results: List[dict] = []
+        for call in calls:
+            text, failed = editor.run(call.name, call.input)
+            results.append({"type": "tool_result", "tool_use_id": call.id, "content": text, **({"is_error": True} if failed else {})})
+        if editor.done > done:
+            results.append({"type": "text", "text": "# The edit as it is now\n\n" + editor.listing()})
+        messages.append({"role": "assistant", "content": resp.content})
+        messages.append({"role": "user", "content": results})
+    raise RuntimeError(f"Claude did not finish the edit in {MAX_ROUNDS} rounds.")
+
+
+def _revision(reply: str, editor: Editor, plan: EditPlan, index: dict, images: Optional[List[str]],
+              sounds: Optional[Dict[str, float]]) -> Revision:
+    """What Claude's operations came to: its message, and the new plan when there is one. The
+    clean-up is the one a save from the editor gets: no cut is moved here (the cuts Claude set
+    were moved out of words as it set them)."""
+    new = sanitize(editor.plan, index, snap=False, images=images, sounds=sounds) if editor.done else plan
+    changed = editor.done > 0 and new.model_dump() != plan.model_dump()
+    return Revision(reply=reply or ("העריכה עודכנה." if changed else "לא שיניתי את העריכה."), changed=changed,
+                    plan=new if changed else plan)
 
 
 def make_plan(index: dict, brief: str, target_len: Optional[float] = None, profile_text: str = "",
@@ -228,34 +336,37 @@ def _chat_text(chat: List[dict]) -> str:
     return "\n".join(lines)
 
 
+EDIT_HEADING = "# The edit as it is now"
+
+
 def revise_plan(index: dict, brief: str, plan: EditPlan, instruction: str, target_len: Optional[float] = None,
                 chat: Optional[List[dict]] = None, profile_text: str = "",
                 progress: Optional[Callable[[str], None]] = None, images: Optional[List[str]] = None,
                 sounds: Optional[Dict[str, float]] = None) -> Revision:
+    """Claude answers the creator's message: with operations on the edit when it asks for a change
+    (only what they name changes), with words alone when it is a question."""
+    editor = Editor(plan, index, images, sounds)
     content = _footage_blocks(index) + [
         {"type": "text", "text": _brief_text(brief, target_len, images, sounds)},
     ]
     if chat:
         content.append({"type": "text", "text": "# Conversation so far\n\n" + _chat_text(chat)})
     content += [
-        {"type": "text", "text": (
-            "# Current edit plan (it may include manual edits the creator made in the editor)\n\n"
-            + json.dumps(plan.model_dump(), ensure_ascii=False, indent=1))},
+        {"type": "text", "text": EDIT_HEADING + " (it may include manual edits the creator made in the editor)\n\n" + editor.listing()},
         {"type": "text", "text": (
             "# The creator's new message\n\n" + instruction +
-            "\n\nIf it asks for changes, return the full revised plan, changing only what is needed and keeping "
-            "the creator's manual edits. If it is only a question, answer it and keep the plan unchanged.")},
+            "\n\nIf it asks for changes, make them with the tools, changing only what is needed. "
+            "If it is only a question, answer it and call no tool.")},
     ]
-    rev = _call(content, profile_text, progress=progress)
-    # cuts the creator placed by hand stay where they are; only cuts Claude moved are snapped to words
-    rev.plan = sanitize(rev.plan, index, keep=plan, images=images, sounds=sounds) if rev.changed else plan
-    return rev
+    reply = _edit(content, editor, profile_text, progress=progress)
+    return _revision(reply, editor, plan, index, images, sounds)
 
 
 REVIEW_BRIEF = """# Review of the rendered preview
 
-Above are frames from the RENDERED preview of the current edit plan: exactly what a viewer sees, after the
-9:16 crop, with subtitles and on-screen texts burned in. Each frame is labelled with its output time and shot number.
+Above are frames from the RENDERED preview of the edit: exactly what a viewer sees, after the 9:16 crop, with
+subtitles and on-screen texts burned in. Each frame is labelled with its output time and shot number; shot
+number 3 is the segment with the id s3.
 
 Check the edit like a senior editor before it goes to the creator:
 - Framing: is the subject cut off or off-centre after the crop? Fix with `reframe` (left/center/right/auto),
@@ -268,9 +379,8 @@ Check the edit like a senior editor before it goes to the creator:
 - Shots: blurry, dark, or a weak opening frame? Trim or replace them using the footage index.
 - Rhythm and story: does the first second hook, does anything drag, does the ending land?
 
-Fix only real problems; do not redo an edit that works. If you change something, return the full revised plan with
-`changed` true and say in `reply`, in one or two short sentences, what you fixed. If the edit is good as it is,
-set `changed` false, return the plan unchanged, and say so in one short sentence."""
+Fix only real problems, with the tools; do not redo an edit that works. If you changed something, say in one or two
+short sentences what you fixed. If the edit is good as it is, call no tool and say so in one short sentence."""
 
 
 def review_plan(index: dict, brief: str, plan: EditPlan, sheets: List[str], target_len: Optional[float] = None,
@@ -278,17 +388,17 @@ def review_plan(index: dict, brief: str, plan: EditPlan, sheets: List[str], targ
                 images: Optional[List[str]] = None,
                 sounds: Optional[Dict[str, float]] = None) -> Revision:
     """Claude looks at frames of the rendered preview and fixes what does not work on screen."""
+    editor = Editor(plan, index, images, sounds)
     content = _footage_blocks(index) + [
         {"type": "text", "text": _brief_text(brief, target_len, images, sounds)},
-        {"type": "text", "text": "# Current edit plan\n\n" + json.dumps(plan.model_dump(), ensure_ascii=False, indent=1)},
+        {"type": "text", "text": EDIT_HEADING + "\n\n" + editor.listing()},
         {"type": "text", "text": "# Frames of the rendered preview"},
     ]
     for sheet in sheets[:10]:
         content.append(_image_block(sheet))
     content.append({"type": "text", "text": REVIEW_BRIEF})
-    rev = _call(content, profile_text, progress=progress)
-    rev.plan = sanitize(rev.plan, index, keep=plan, images=images, sounds=sounds) if rev.changed else plan
-    return rev
+    reply = _edit(content, editor, profile_text, progress=progress)
+    return _revision(reply, editor, plan, index, images, sounds)
 
 
 HOOKS_BRIEF = """# Three alternative openings
@@ -379,93 +489,14 @@ def apply_hook(plan: EditPlan, option: HookOption, index: dict) -> EditPlan:
     return sanitize(new, index, keep=plan)
 
 
-def _words(clip: dict) -> List[dict]:
-    return [w for s in clip.get("transcript", []) for w in s["words"]]
-
-
-def _carry_levels(plan: EditPlan, keep: EditPlan) -> None:
-    """A revision that says nothing about a shot's level points keeps the ones the creator drew
-    on that footage. (A revision that returns an empty list for the shot has removed them.)"""
-    for seg in plan.segments:
-        if "levels" in seg.model_fields_set:
-            continue
-        drawn = [p.model_copy() for old in keep.segments
-                 if old.clip_id == seg.clip_id and old.start < seg.end and seg.start < old.end for p in old.levels]
-        if drawn:
-            seg.levels = drawn
-
-
-def _carry_zoom(plan: EditPlan, keep: EditPlan) -> None:
-    """A revision that zooms a shot without saying how close or where keeps what the shot had on
-    that footage, so the frame the creator placed by hand is not lost to a default."""
-    for seg in plan.segments:
-        said = seg.model_fields_set
-        olds = [o for o in keep.segments if o.clip_id == seg.clip_id and o.zoom != "none" and o.start < seg.end and seg.start < o.end]
-        if not olds:
-            continue
-        old = max(olds, key=lambda o: min(o.end, seg.end) - max(o.start, seg.start))
-        if "zoom" not in said and old.zoom == "keys":  # zoom points are the creator's own work: silence about the zoom keeps them
-            seg.zoom = "keys"
-        if seg.zoom == "none":
-            continue
-        for field in ("zoom_amount", "zoom_x", "zoom_y"):
-            if field not in said:
-                setattr(seg, field, getattr(old, field))
-        if seg.zoom == "keys" and "zooms" not in said:
-            seg.zooms = [p.model_copy() for o in olds if o.zoom == "keys" for p in o.zooms]
-
-
-def _carry_text_look(plan: EditPlan, keep: EditPlan) -> None:
-    """A revision that says nothing about where a text sits or how it looks keeps what the creator
-    gave that text by hand. Texts are matched by their words; a text whose `position` the revision
-    changed has been moved, so it lets go of the place it was dragged to."""
-    left = list(keep.overlays)
-    for o in plan.overlays:
-        old = next((k for k in left if k.text.strip() == o.text.strip()), None)
-        if old is None:
-            continue
-        left.remove(old)
-        said = o.model_fields_set
-        if "x" not in said and "y" not in said and o.position == old.position:
-            o.x, o.y = old.x, old.y
-        for field in ("size", "color", "box", "font"):
-            if field not in said:
-                setattr(o, field, getattr(old, field))
-
-
-def _on_screen(plan: EditPlan, t: float):
-    """What the main picture shows at output second `t`: (index of the shot, its clip, the second in that clip)."""
-    tl = plan.timeline()
-    i = max((k for k, (st, _) in enumerate(tl) if t >= st - 1e-6), default=0)
-    s = plan.segments[i]
-    return i, s.clip_id, s.start + (t - tl[i][0]) * (s.speed or 1.0)
-
-
-def _moment(plan: EditPlan, clip_id: str, src: float, near: Optional[int] = None) -> Optional[float]:
-    """The output second at which second `src` of clip `clip_id` is on screen, or None when no shot
-    shows it. When several shots do, the one closest to shot `near` (else the first)."""
-    tl = plan.timeline()
-    hits = [k for k, s in enumerate(plan.segments) if s.clip_id == clip_id and s.start - 0.01 <= src <= s.end + 0.01]
-    if not hits:
-        return None
-    k = min(hits, key=lambda k: abs(k - near)) if near is not None else hits[0]
-    s = plan.segments[k]
-    return tl[k][0] + min(max((src - s.start) / (s.speed or 1.0), 0.0), tl[k][1])
-
-
-def _place_layers(plan: EditPlan, clips: dict, keep: Optional[EditPlan], images: Optional[List[str]]) -> None:
-    """Layers that can be shown, each on its moment of the reel.
-    A layer that names the footage it goes over (`over_clip`, `over_time`: how Claude places a new one)
-    gets its `at` from there. A layer that a revision returned as it was stays on the picture that was
-    under it, wherever the revision moved that picture. Everything is kept inside the reel."""
+def _place_layers(plan: EditPlan, clips: dict, images: Optional[List[str]]) -> None:
+    """Layers that can be shown, each on its moment of the reel. A layer that names the footage it
+    goes over (`over_clip`, `over_time`: how Claude places one) gets its `at` from there. Everything
+    is kept inside the reel."""
     total = plan.duration()
     if not plan.segments or total <= 0:
         plan.layers = []
         return
-    before = {(o.kind, o.clip_id, o.image, round(o.start, 2), round(o.at, 2)) for o in keep.layers} if keep and keep.segments else set()
-    # images that lay over the whole reel (a logo): they go on doing so, however long the reel becomes
-    always = {o.image for o in keep.layers if o.kind == "image" and o.at <= 0.05
-              and o.at + o.out_duration() >= keep.duration() - 0.05} if keep and keep.segments else set()
     good = []
     for layer in plan.layers:
         if layer.kind == "image":
@@ -483,53 +514,31 @@ def _place_layers(plan: EditPlan, clips: dict, keep: Optional[EditPlan], images:
             if layer.reframe == "track":
                 layer.reframe = "auto"
         layer.tidy()
-        same = (layer.kind, layer.clip_id, layer.image, round(layer.start, 2), round(layer.at, 2)) in before
         if layer.over_clip and layer.over_time is not None:
-            t = _moment(plan, layer.over_clip, layer.over_time)
-            layer.at = t if t is not None else layer.at
-        elif same and layer.kind == "image" and layer.image in always and layer.at <= 0.05:
-            layer.at, layer.end = 0.0, max(layer.end, total)
-        elif same:
-            i, cid, src = _on_screen(keep, layer.at)
-            t = _moment(plan, cid, src, near=i)
+            t = moment(plan, layer.over_clip, layer.over_time)
             layer.at = t if t is not None else layer.at
         layer.over_clip = layer.over_time = None
-        layer.at = round(max(0.0, layer.at), 3)
-        if layer.at > total - LAYER_MIN + 1e-6:  # it would begin as the reel ends
-            continue
-        if layer.at + layer.out_duration() > total + 1e-6:  # it ends with the reel
-            layer.end = round(layer.start + (total - layer.at) * layer.speed, 3)
-        if layer.out_duration() < LAYER_MIN - 1e-6:
-            continue
-        good.append(layer)
+        if fit_layer(layer, total):
+            good.append(layer)
     plan.layers = good[:MAX_LAYERS]
 
 
-def _place_sounds(plan: EditPlan, keep: Optional[EditPlan], sounds: Optional[Dict[str, float]]) -> None:
-    """Sounds that can be heard, each on its moment of the reel. As with layers: a new sound that
-    names the footage it starts over (`over_clip`, `over_time`) gets its `at` from there, and one that
-    a revision returned as it was stays on the picture that was under it. A revision that says
-    nothing about the sounds keeps the creator's. Everything is kept inside the reel."""
-    if keep and "sounds" not in plan.model_fields_set:
-        plan.sounds = [s.model_copy() for s in keep.sounds]
+def _place_sounds(plan: EditPlan, sounds: Optional[Dict[str, float]]) -> None:
+    """Sounds that can be heard, each on its moment of the reel. As with layers: a sound that names
+    the footage it starts over (`over_clip`, `over_time`) gets its `at` from there. Everything is
+    kept inside the reel."""
     total = plan.duration()
     if not plan.segments or total <= 0:
         plan.sounds = []
         return
-    before = {(o.file, round(o.start, 2), round(o.at, 2)) for o in keep.sounds} if keep and keep.segments else set()
     good = []
     for s in plan.sounds:
         s.file = Path(s.file or "").name
         if not s.file or (sounds is not None and s.file not in sounds):
             continue
         s.tidy(sounds.get(s.file) if sounds else None)
-        same = (s.file, round(s.start, 2), round(s.at, 2)) in before
         if s.over_clip and s.over_time is not None:
-            t = _moment(plan, s.over_clip, s.over_time)
-            s.at = t if t is not None else s.at
-        elif same:
-            i, cid, src = _on_screen(keep, s.at)
-            t = _moment(plan, cid, src, near=i)
+            t = moment(plan, s.over_clip, s.over_time)
             s.at = t if t is not None else s.at
         s.over_clip = s.over_time = None
         s.at = round(max(0.0, s.at), 3)
@@ -538,25 +547,18 @@ def _place_sounds(plan: EditPlan, keep: Optional[EditPlan], sounds: Optional[Dic
     plan.sounds = good[:MAX_SOUNDS]
 
 
-def _keep_music(plan: EditPlan, keep: EditPlan) -> None:
-    """A revision that says nothing about the music keeps where the song starts and the level points
-    the creator drew. Points that came back as they were stay on the picture that was under them,
-    wherever the revision moved that picture (a quiet stretch under a talking shot stays under it)."""
-    said = plan.model_fields_set
-    if "music_start" not in said:
-        plan.music_start = keep.music_start
-    if "music_levels" not in said:
-        plan.music_levels = [p.model_copy() for p in keep.music_levels]
-    was = [(round(p.t, 2), round(p.v, 2)) for p in keep.music_levels]
-    if not was or not keep.segments or not plan.segments or [(round(p.t, 2), round(p.v, 2)) for p in plan.music_levels] != was:
+def _follow_music(plan: EditPlan, keep: EditPlan) -> None:
+    """The music's level points stay on the picture that was under them in `keep`, wherever that
+    picture is now (a quiet stretch under a talking shot stays under it)."""
+    if not plan.music_levels or not keep.segments or not plan.segments:
         return
     end = keep.duration()
     for p in plan.music_levels:
         if p.t >= end - 0.05:   # a point on the reel's last moment stays on its last moment
             p.t = plan.duration()
             continue
-        i, cid, src = _on_screen(keep, p.t)
-        t = _moment(plan, cid, src, near=i)
+        i, cid, src = on_screen(keep, p.t)
+        t = moment(plan, cid, src, near=i)
         if t is None:  # that moment was trimmed away: the nearest edge of the footage that is left of it
             tl = plan.timeline()
             edges = [(s.start - src if src < s.start else src - s.end, tl[k][0] + (0.0 if src < s.start else tl[k][1]))
@@ -565,25 +567,19 @@ def _keep_music(plan: EditPlan, keep: EditPlan) -> None:
         p.t = t if t is not None else p.t
 
 
-PHOTO_ZOOM = 1.12  # how far the slow push-in of a photo goes when nobody said
-
-
 def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[EditPlan] = None,
              images: Optional[List[str]] = None, sounds: Optional[Dict[str, float]] = None) -> EditPlan:
     """Fix what can be slightly wrong: unknown clips, out-of-range values, and (snap=True, for
-    Claude's plans) cuts that fall in the middle of a word. Manual edits use snap=False.
+    a plan Claude wrote) cuts that fall in the middle of a word. Manual edits use snap=False.
 
-    `keep`: the plan this one was derived from. In- and out-points that already exist there are
-    left exactly as they are, so a revision never moves a cut the creator placed by hand.
+    `keep`: the plan this one was made from by swapping some of its shots (a new opening). In- and
+    out-points that already exist there are left exactly as they are, and the music's level points
+    stay on the picture that was under them.
     `images`: the names of the uploaded images; a layer that shows any other image is dropped
     (None: not checked).
     `sounds`: {file name: seconds} of the project's sounds; a sound from any other file is dropped
     (None: not checked)."""
     clips = index["clips"]
-    if keep:
-        _carry_levels(plan, keep)
-        _carry_zoom(plan, keep)
-        _carry_text_look(plan, keep)
     kept_in = {(s.clip_id, round(s.start, 2)) for s in keep.segments} if keep else set()
     kept_out = {(s.clip_id, round(s.end, 2)) for s in keep.segments} if keep else set()
     good = []
@@ -591,36 +587,15 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
         c = clips.get(seg.clip_id)
         if c is None:
             continue
-        if c.get("photo") and snap and seg.zoom == "none" and "zoom" not in seg.model_fields_set:
-            # a photo Claude placed without a word about its zoom: it moves as it did in the edit before,
-            # and one that is new to the edit gets a slow push-in, so that it does not stand still
-            old = next((o for o in keep.segments if o.clip_id == seg.clip_id), None) if keep else None
-            if old is None:
-                seg.zoom = "in"
-                if "zoom_amount" not in seg.model_fields_set:
-                    seg.zoom_amount = PHOTO_ZOOM
-            elif old.zoom in ("punch", "in", "out"):
-                seg.zoom, seg.zoom_amount, seg.zoom_x, seg.zoom_y = old.zoom, old.zoom_amount, old.zoom_x, old.zoom_y
-        seg.speed = min(2.0, max(0.5, seg.speed or 1.0))
-        seg.start = max(0.0, min(seg.start, c["duration"] - 0.1))
-        seg.end = max(seg.start + 0.1, min(seg.end, c["duration"]))
-        seg.transition_duration = min(1.5, max(0.1, seg.transition_duration or 0.4))
-        seg.volume = min(2.0, max(0.0, seg.volume if seg.volume is not None else 1.0))
-        seg.tidy_levels()
-        seg.tidy_zoom()
-        if seg.reframe == "fit":  # the whole picture is shown: only a wide one, and never zoomed
-            if c["display_w"] / c["display_h"] <= 9 / 16 + 0.01:
-                seg.reframe = "auto"
-            else:
-                seg.zoom, seg.zooms = "none", []
+        if c.get("photo") and snap and keep is None and seg.zoom == "none" and "zoom" not in seg.model_fields_set:
+            # a photo Claude placed without a word about its zoom gets a slow push-in, so that it does not stand still
+            seg.zoom = "in"
+            if "zoom_amount" not in seg.model_fields_set:
+                seg.zoom_amount = PHOTO_ZOOM
+        tidy_segment(seg, c)
         if snap and seg.keep_audio:
-            snap_in = (seg.clip_id, round(seg.start, 2)) not in kept_in
-            snap_out = (seg.clip_id, round(seg.end, 2)) not in kept_out
-            for w in _words(c):
-                if snap_in and w["start"] < seg.start < w["end"]:
-                    seg.start = max(0.0, w["start"] - 0.05)
-                if snap_out and w["start"] < seg.end < w["end"]:
-                    seg.end = min(c["duration"], w["end"] + 0.08)
+            snap_cuts(seg, c, start=(seg.clip_id, round(seg.start, 2)) not in kept_in,
+                      end=(seg.clip_id, round(seg.end, 2)) not in kept_out)
         good.append(seg)
     plan.segments = good
     total = plan.duration()
@@ -629,13 +604,10 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
         o.end = min(o.end, total)
         o.tidy()
     plan.overlays = [o for o in plan.overlays if o.start < total and o.end > o.start]
-    _place_layers(plan, clips, keep, images)
-    _place_sounds(plan, keep, sounds)
+    _place_layers(plan, clips, images)
+    _place_sounds(plan, sounds)
     if keep:
-        _keep_music(plan, keep)
-        for f in ("clean_voice", "even_voice"):  # a revision that does not mention a switch leaves it as the creator set it
-            if f not in plan.model_fields_set:
-                setattr(plan, f, getattr(keep, f))
+        _follow_music(plan, keep)
     plan.tidy_music()
     plan.cover_time = min(max(0.0, plan.cover_time), max(0.0, total - 0.1))
     return plan

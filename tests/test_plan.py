@@ -1,4 +1,4 @@
-"""Timing of the edit plan, and the clean-up Claude's plans go through."""
+"""Timing of the edit plan, and the clean-up a plan goes through (changes to an edit: test_edits.py)."""
 import pytest
 
 from reelcut.director import apply_hook, lead_count, sanitize
@@ -55,21 +55,7 @@ def test_level_points_draw_the_sound_of_a_shot(index):
     assert sanitize(make_plan([seg(start=1, end=4)], []), index, snap=False).segments[0].levels == []
 
 
-def test_a_revision_keeps_the_level_points_it_does_not_mention(index):
-    fade = [{"t": 4.7, "v": 0.0}, {"t": 5.2, "v": 1.0}]
-    mine = make_plan([seg(start=0.4, end=2.05), seg(start=4.7, end=6.4, levels=fade)], [])
-    # Claude returns the second shot a little shorter and says nothing about its levels: they stay
-    silent = sanitize(make_plan([seg(start=0.4, end=2.05), seg(start=4.7, end=6.0)], []), index, keep=mine)
-    assert points(silent.segments[1]) == pytest.approx([4.7, 0, 5.2, 1]) and silent.segments[0].levels == []
-    # an empty list is an answer: the fade was removed on request
-    cleared = sanitize(make_plan([seg(start=0.4, end=2.05), seg(start=4.7, end=6.4, levels=[])], []), index, keep=mine)
-    assert cleared.segments[1].levels == []
-    # and new points replace the old ones
-    redrawn = sanitize(make_plan([seg(start=4.7, end=6.4, levels=[{"t": 5.0, "v": 0.5}])], []), index, keep=mine)
-    assert points(redrawn.segments[0]) == pytest.approx([5.0, 0.5])
-
-
-def test_a_zoom_keeps_within_its_limits_and_keeps_what_the_creator_set(index):
+def test_a_zoom_keeps_within_its_limits(index):
     zoom = lambda s: (s.zoom, s.zoom_amount, s.zoom_x, s.zoom_y)  # noqa: E731
     # a plan from before zooms had an amount and a focus: the same gentle zoom on the middle as then
     old = make_plan([seg(start=0.4, end=2.05, zoom="punch")], [])
@@ -78,17 +64,6 @@ def test_a_zoom_keeps_within_its_limits_and_keeps_what_the_creator_set(index):
                       seg(start=4.7, end=6.4, zoom="punch", zoom_amount=0.2, zoom_x=float("nan"), zoom_y=0.25)], [])
     p = sanitize(wild, index)
     assert zoom(p.segments[0]) == ("in", 3.0, 0.0, 1.0) and zoom(p.segments[1]) == ("punch", 1.05, 0.5, 0.25)
-    # the creator dragged the frame of the second shot; Claude trims the shot and zooms without saying where or how far
-    mine = make_plan([seg(start=0.4, end=2.05), seg(start=4.7, end=6.4, zoom="punch", zoom_amount=2.2, zoom_x=0.3, zoom_y=0.8)], [])
-    silent = sanitize(make_plan([seg(start=0.4, end=2.05, zoom="punch"), seg(start=4.7, end=6.0, zoom="in")], []), index, keep=mine)
-    assert zoom(silent.segments[1]) == ("in", 2.2, 0.3, 0.8)
-    assert zoom(silent.segments[0]) == ("punch", 1.15, 0.5, 0.5)       # a shot that had no zoom gets the default
-    # what the revision does say is what counts
-    said = sanitize(make_plan([seg(start=4.7, end=6.0, zoom="punch", zoom_amount=1.4, zoom_y=0.5)], []), index, keep=mine)
-    assert zoom(said.segments[0]) == ("punch", 1.4, 0.3, 0.5)
-    # and a shot whose zoom was taken away stays without one
-    off = sanitize(make_plan([seg(start=4.7, end=6.0)], []), index, keep=mine)
-    assert off.segments[0].zoom == "none"
 
 
 def test_a_wide_shot_shown_whole_has_no_zoom_and_claude_knows_it(index):
@@ -153,34 +128,11 @@ def test_zoom_points_draw_a_zoom_that_changes_along_a_shot(index):
     assert (whole.segments[0].zoom, whole.segments[0].zooms) == ("none", [])
 
 
-def test_a_revision_keeps_the_zoom_points_the_creator_placed(index):
-    flat = [x for p in WORD for x in (p["t"], p["v"])]
-    mine = sanitize(make_plan([seg(start=0.4, end=3.2, zoom="keys", zooms=WORD, zoom_x=0.3), seg(start=4.7, end=6.4)], []), index, snap=False)
-    # Claude shortens the shot and says nothing about its zoom: the points stay, and so does where the zoom closes in
-    silent = sanitize(make_plan([seg(start=0.4, end=2.05), seg(start=4.7, end=6.0)], []), index, keep=mine)
-    assert silent.segments[0].zoom == "keys" and zooms(silent.segments[0]) == pytest.approx(flat)
-    assert (silent.segments[0].zoom_amount, silent.segments[0].zoom_x) == (1.25, 0.3) and silent.segments[1].zoom == "none"
-    # "keys" with no points is not an answer about the points either
-    named = sanitize(make_plan([seg(start=0.4, end=3.2, zoom="keys")], []), index, keep=mine)
-    assert zooms(named.segments[0]) == pytest.approx(flat)
-    # a shot that is cut into the word keeps the zoom that is seen in what is left of it
-    cut = sanitize(make_plan([seg(start=0.4, end=1.3)], []), index, keep=mine, snap=False)
-    assert zooms(cut.segments[0]) == pytest.approx([0.93, 1, 1.05, 1.25, 1.3, 1.25])
-    # new points replace the old ones
-    drawn = sanitize(make_plan([seg(start=0.4, end=3.2, zoom="keys", zooms=[{"t": 1.6, "v": 1}, {"t": 2.0, "v": 1.5}])], []), index, keep=mine)
-    assert zooms(drawn.segments[0]) == pytest.approx([1.6, 1, 2.0, 1.5]) and drawn.segments[0].zoom_amount == 1.5
-    # and a zoom that is named is the answer: a plain zoom has no points, and "none" takes the zoom away
-    plain = sanitize(make_plan([seg(start=0.4, end=3.2, zoom="punch")], []), index, keep=mine)
-    assert (plain.segments[0].zoom, plain.segments[0].zooms, plain.segments[0].zoom_amount) == ("punch", [], 1.25)
-    off = sanitize(make_plan([seg(start=0.4, end=3.2, zoom="none")], []), index, keep=mine)
-    assert (off.segments[0].zoom, off.segments[0].zooms) == ("none", [])
-
-
 def test_claude_is_told_about_zoom_points():
     from reelcut.director import SYSTEM
     from reelcut.plan import EditPlan
 
-    assert '"keys"' in SYSTEM and "`zooms`" in SYSTEM and "on a word" in SYSTEM and "exactly as they are" in SYSTEM
+    assert '"keys"' in SYSTEM and "`zooms`" in SYSTEM and "on a word" in SYSTEM and "are theirs: leave them alone" in SYSTEM
     defs = EditPlan.model_json_schema()["$defs"]
     field = defs["Segment"]["properties"]
     assert "keys" in field["zoom"]["enum"] and "keys" in field["zoom"]["description"]
@@ -218,25 +170,6 @@ def test_layers_are_put_on_their_footage_and_kept_inside_the_reel(index):
     assert len(sanitize(make_plan(layers=[layer(at=k * 0.1) for k in range(60)]), index).layers) == 40
 
 
-def test_a_revision_leaves_layers_on_the_picture_they_were_put_over(index):
-    old = sanitize(make_plan(layers=[layer(at=3.55, end=2.0), layer(at=0.6, end=1.6),
-                                     {"kind": "image", "image": "logo.png", "at": 0, "end": 600}]), index, images=["logo.png"])
-    assert old.layers[2].out_duration() == pytest.approx(old.duration())
-    same = [x.model_dump() for x in old.layers]
-    # Claude trims half a second off the opening, makes the ending longer, and returns the layers as they were
-    new = sanitize(make_plan([seg("c1", 0.97, 2.05, role="hook"), seg("c2", 1.0, 3.0, role="broll", keep_audio=False, transition="fade"),
-                              seg("c1", 4.7, 7.4, role="payoff")], layers=same), index, keep=old, images=["logo.png"])
-    cut = new.segments[0].start - 0.4
-    assert cut > 0.4 and new.duration() > old.duration()
-    assert new.layers[0].at == pytest.approx(3.55 - cut, abs=0.002)     # still 0.3s into the third shot
-    assert new.layers[1].at == pytest.approx(0.6 - cut, abs=0.002)      # still on the same words of the opening
-    logo = new.layers[2]
-    assert logo.at == 0 and logo.out_duration() == pytest.approx(new.duration())   # a logo over the whole reel stays over all of it
-    # a layer Claude moved on purpose is put where it said
-    moved = sanitize(make_plan(layers=[{**same[0], "at": 1.0}]), index, keep=old)
-    assert moved.layers[0].at == 1.0
-
-
 def test_claude_is_told_about_layers():
     from reelcut.director import REVIEW_BRIEF, SYSTEM
     from reelcut.plan import EditPlan
@@ -247,7 +180,7 @@ def test_claude_is_told_about_layers():
     assert all(f.get("description") for f in schema["$defs"]["Layer"]["properties"].values())
 
 
-def test_a_text_keeps_the_place_and_the_look_the_creator_gave_it(index):
+def test_a_text_placed_and_styled_by_hand_can_be_drawn(index):
     look = lambda o: (o.x, o.y, o.size, o.color, o.box, o.font)  # noqa: E731
     text = {"text": "כותרת", "start": 0, "end": 1.5, "position": "top", "style": "hook"}
     # a plan from before texts could be moved: every text where its `position` says, as its style looks
@@ -258,16 +191,6 @@ def test_a_text_keeps_the_place_and_the_look_the_creator_gave_it(index):
                                         {**text, "text": "חצי", "x": 0.4, "size": 0, "box": "none", "color": "#ABCDEF"}]), index)
     assert look(wild.overlays[0]) == (0.98, 0.02, 3.0, None, None, "Rubik  Bold")
     assert look(wild.overlays[1]) == (None, None, 1.0, "#ABCDEF", "none", None)      # half a place is no place
-    # the creator dragged the title and made it larger; Claude rewrites the plan and says nothing about either
-    mine = make_plan(overlays=[{**text, "x": 0.3, "y": 0.62, "size": 1.4, "color": "#FFE500"}, {**text, "text": "עקבו", "position": "bottom", "style": "cta"}])
-    silent = sanitize(make_plan(overlays=[{**text, "end": 1.2}, {**text, "text": "חדש"}]), index, keep=mine)
-    assert look(silent.overlays[0]) == (0.3, 0.62, 1.4, "#FFE500", None, None)
-    assert look(silent.overlays[1]) == (None, None, 1.0, None, None, None)           # a new text starts plain
-    # what the revision does say is what counts, and a text it moved lets go of the place it was dragged to
-    said = sanitize(make_plan(overlays=[{**text, "size": 0.8, "x": 0.5, "y": 0.2}]), index, keep=mine)
-    assert look(said.overlays[0]) == (0.5, 0.2, 0.8, "#FFE500", None, None)
-    moved = sanitize(make_plan(overlays=[{**text, "position": "center"}]), index, keep=mine)
-    assert look(moved.overlays[0]) == (None, None, 1.4, "#FFE500", None, None)
 
 
 def test_claude_is_told_about_placing_and_styling_texts():
@@ -279,7 +202,7 @@ def test_claude_is_told_about_placing_and_styling_texts():
     assert all(fields[k].get("description") for k in ("x", "y", "size", "color", "box", "font"))
 
 
-def test_the_music_keeps_its_start_and_its_level_points(index):
+def test_the_music_has_a_start_and_level_points_that_stay_on_their_picture(index):
     pts = lambda p: [(q.t, q.v) for q in p.music_levels]  # noqa: E731
     two = [seg(start=0.4, end=2.4), seg(start=4.0, end=6.0)]                                  # 2 + 2 seconds
     # a plan from before the music had either: the song from its beginning, at one level
@@ -290,18 +213,13 @@ def test_the_music_keeps_its_start_and_its_level_points(index):
                                                                     {"t": float("nan"), "v": 1}, {"t": 6.0, "v": 0.0}]), index, snap=False)
     assert wild.music_start == 0 and pts(wild) == [(1.0, 0.5), (3.0, 2.0), (4.0, 1.333)]
     assert wild.music_level_at(0.2) == 0.5 and wild.music_level_at(2.0) == pytest.approx(1.25) and wild.music_level_at(9) == pytest.approx(1.333)
-    # the creator lowered the music under the second shot and chose where the song starts; Claude trims the first shot
-    # by half a second and says nothing about the music: the points stay under the picture they were drawn on
-    mine = make_plan(two, [], music_start=12.5, music_levels=[{"t": 1.8, "v": 1.0}, {"t": 2.2, "v": 0.3}, {"t": 4.0, "v": 0.3}])
-    silent = sanitize(make_plan([seg(start=0.4, end=1.9), seg(start=4.0, end=6.0)], []), index, snap=False, keep=mine)
-    assert silent.music_start == 12.5 and pts(silent) == [(1.5, 1.0), (1.7, 0.3), (3.5, 0.3)]
-    # the same when the revision returns them as they were
-    echo = sanitize(make_plan([seg(start=0.4, end=1.9), seg(start=4.0, end=6.0)], [], music_start=12.5, music_levels=[q.model_dump() for q in mine.music_levels]),
-                    index, snap=False, keep=mine)
-    assert pts(echo) == pts(silent)
-    # what the revision changes is what counts
-    said = sanitize(make_plan(two, [], music_start=30, music_levels=[]), index, snap=False, keep=mine)
-    assert said.music_start == 30 and said.music_levels == []
+    # the creator lowered the music under the second shot and chose where the song starts; a new, shorter opening
+    # leaves the points under the picture they were drawn on
+    mine = make_plan([seg(start=0.4, end=2.4, role="hook"), seg(start=4.0, end=6.0)], [], music_start=12.5,
+                     music_levels=[{"t": 2.2, "v": 0.3}, {"t": 3.0, "v": 1.0}, {"t": 4.0, "v": 0.3}])
+    option = HookOption.model_validate({"title": "קצר", "why": "מהיר", "segments": [seg("c2", 0.0, 1.0, role="hook", keep_audio=False)], "overlay": None})
+    new = apply_hook(mine, option, index)
+    assert new.music_start == 12.5 and pts(new) == [(1.2, 0.3), (2.0, 1.0), (3.0, 0.3)]
 
 
 def test_claude_is_told_about_the_music():
@@ -341,24 +259,6 @@ def test_sounds_are_put_on_their_moment_and_kept_inside_the_reel(index):
     assert len(sanitize(make_plan(sounds=[{"file": "other.m4a", "at": 1.0, "end": 2.0}]), index, snap=False).sounds) == 1
 
 
-def test_a_revision_keeps_the_sounds_and_leaves_them_on_their_picture(index):
-    at = lambda p: [(s.at, s.volume) for s in p.sounds]  # noqa: E731
-    mine = sanitize(make_plan(sounds=[{"file": "whoosh.m4a", "at": 1.65}, {"file": "whoosh.m4a", "at": 3.6, "volume": 0.5}]),
-                    index, snap=False, sounds=SOUNDS)
-    # Claude takes half a second off the first shot and says nothing about the sounds: each stays on its picture
-    shorter = [seg("c1", 0.4, 1.55, role="hook"), seg("c2", 1.0, 3.0, role="broll", keep_audio=False, transition="fade", transition_duration=0.4),
-               seg("c1", 4.7, 6.4, role="payoff")]
-    silent = sanitize(make_plan(shorter), index, snap=False, keep=mine, sounds=SOUNDS)
-    assert at(silent) == [(1.15, 1.0), (3.1, 0.5)]
-    # the same when it returns them as they were
-    echo = sanitize(make_plan(shorter, sounds=[s.model_dump() for s in mine.sounds]), index, snap=False, keep=mine, sounds=SOUNDS)
-    assert at(echo) == at(silent)
-    # one it moved stays where it put it; an empty list removes them
-    moved = sanitize(make_plan(shorter, sounds=[{"file": "whoosh.m4a", "at": 2.0}]), index, snap=False, keep=mine, sounds=SOUNDS)
-    assert at(moved) == [(2.0, 1.0)]
-    assert sanitize(make_plan(shorter, sounds=[]), index, snap=False, keep=mine, sounds=SOUNDS).sounds == []
-
-
 def test_claude_is_told_about_sounds():
     from reelcut.director import SYSTEM, _brief_text
     from reelcut.plan import Sound
@@ -375,10 +275,9 @@ def test_the_voice_clean_up_stays_as_the_creator_set_it(index):
 
     mine = sanitize(make_plan(clean_voice=True), index, snap=False)
     assert mine.clean_voice and not mine.even_voice
-    # a revision that says nothing about the switches keeps them; one that names a switch sets it
-    assert sanitize(make_plan(), index, snap=False, keep=mine).clean_voice
-    asked = sanitize(make_plan(clean_voice=False, even_voice=True), index, snap=False, keep=mine)
-    assert not asked.clean_voice and asked.even_voice
+    # a new opening keeps the switches as the creator set them
+    option = HookOption.model_validate({"title": "קצר", "why": "מהיר", "segments": [seg("c2", 0.0, 1.0, role="hook", keep_audio=False)], "overlay": None})
+    assert apply_hook(mine, option, index).clean_voice
     assert not sanitize(make_plan(), index, snap=False).clean_voice          # a first edit has neither
     assert "`clean_voice`" in SYSTEM and "`even_voice`" in SYSTEM and "cannot hear" in SYSTEM
     assert all(EditPlan.model_json_schema()["properties"][f].get("description") for f in ("clean_voice", "even_voice"))
@@ -392,7 +291,7 @@ def test_sanitize_moves_cuts_out_of_words(index):
 
 def test_sanitize_leaves_cuts_the_creator_placed(index):
     mine = make_plan([seg(start=0.7, end=1.3)], [])
-    # a revision that keeps the creator's in-point and moves the out-point into another word
+    # a plan made out of the creator's (a new opening): their in-point is kept, and a new out-point inside a word is moved
     p = sanitize(make_plan([seg(start=0.7, end=1.8)], []), index, keep=mine)
     assert p.segments[0].start == 0.7                   # kept exactly
     assert p.segments[0].end == pytest.approx(2.08)     # a new cut: moved to the end of "היום"
