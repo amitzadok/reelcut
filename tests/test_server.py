@@ -70,7 +70,7 @@ def test_project_detail(client, project):
     assert d["render_key"] == project.render_key() and d["duration"] == pytest.approx(4.95)
     assert d["versions"][0]["label"] == LABEL_FIRST and d["outputs"] == {} and d["review"] is True
     assert d["clip_info"]["c1"] == {"duration": 10.0, "display_w": 1280, "display_h": 720, "has_audio": True,
-                                    "file": "talk.mp4", "hdr": False}
+                                    "file": "talk.mp4", "photo": False, "hdr": False}
     idx = client.get(API + "/index").json()
     assert [w["word"] for w in idx["clips"]["c1"]["words"]][:2] == ["שלום", "לכולם,"]
 

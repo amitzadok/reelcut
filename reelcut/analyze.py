@@ -123,6 +123,50 @@ def preview_sheets(video: Path, plan, out_dir: Path, max_frames: int = 48) -> Li
     return sheets
 
 
+def analyze_clip(work: Path, cid: str, c: dict, language: str = "he", whisper_model: Optional[str] = None,
+                 step: float = 1.5, log: Callable[[str], None] = print) -> dict:
+    """What the index says about one clip: its scene changes, silences, speech, sampled frames and
+    contact sheets. A photo is one picture: nothing to listen to or to look for, and one frame."""
+    (work / "frames").mkdir(parents=True, exist_ok=True)
+    (work / "sheets").mkdir(parents=True, exist_ok=True)
+    src = Path(c["path"])
+    photo = bool(c.get("photo"))
+    cuts: List[float] = []
+    silences: list = []
+    transcript: List[dict] = []
+    if photo:
+        log(f"[{cid}] {Path(c['photo']).name}: a photo")
+    else:
+        log(f"[{cid}] {src.name}: scenes & silences")
+        cuts = media.detect_scenes(src)
+        silences = media.detect_silences(src) if c["has_audio"] else []
+        if c["has_audio"]:
+            log(f"[{cid}] transcribing ({language})")
+            wav = work / f"{cid}.wav"
+            media.extract_audio(src, wav)
+            transcript = transcribe(wav, language, whisper_model)
+        log(f"[{cid}] sampling frames")
+    frames = []
+    for t in ([round(min(1.0, c["duration"] / 2), 2)] if photo else _sample_times(c["duration"], cuts, step)):
+        fp = work / "frames" / f"{cid}_{t:08.2f}.jpg"
+        if not fp.exists():
+            media.extract_frame(src, t, fp, THUMB_W)
+        img = cv2.imread(str(fp))
+        if img is None:
+            continue
+        frames.append({"t": t, "path": str(fp), **_quality(img)})
+
+    sheets = _contact_sheets(frames, cid, work / "sheets") if frames else []
+    return {
+        **c,
+        "scene_cuts": [round(x, 2) for x in cuts],
+        "silences": [[round(a, 2), round(b, 2) if math.isfinite(b) else c["duration"]] for a, b in silences],
+        "transcript": transcript,
+        "frames": frames,
+        "sheets": sheets,
+    }
+
+
 def analyze_project(
     proj: Path,
     clips: Dict[str, dict],
@@ -134,43 +178,12 @@ def analyze_project(
     (work / "frames").mkdir(parents=True, exist_ok=True)
     (work / "sheets").mkdir(parents=True, exist_ok=True)
 
-    total = sum(c["duration"] for c in clips.values())
+    total = sum(c["duration"] for c in clips.values() if not c.get("photo"))
     step = max(1.5, total / MAX_FRAMES_TOTAL)
     index: dict = {"language": language, "clips": {}}
 
     for cid, c in clips.items():
-        src = Path(c["path"])
-        log(f"[{cid}] {src.name}: scenes & silences")
-        cuts = media.detect_scenes(src)
-        silences = media.detect_silences(src) if c["has_audio"] else []
-
-        transcript: List[dict] = []
-        if c["has_audio"]:
-            log(f"[{cid}] transcribing ({language})")
-            wav = work / f"{cid}.wav"
-            media.extract_audio(src, wav)
-            transcript = transcribe(wav, language, whisper_model)
-
-        log(f"[{cid}] sampling frames")
-        frames = []
-        for t in _sample_times(c["duration"], cuts, step):
-            fp = work / "frames" / f"{cid}_{t:08.2f}.jpg"
-            if not fp.exists():
-                media.extract_frame(src, t, fp, THUMB_W)
-            img = cv2.imread(str(fp))
-            if img is None:
-                continue
-            frames.append({"t": t, "path": str(fp), **_quality(img)})
-
-        sheets = _contact_sheets(frames, cid, work / "sheets") if frames else []
-        index["clips"][cid] = {
-            **c,
-            "scene_cuts": [round(x, 2) for x in cuts],
-            "silences": [[round(a, 2), round(b, 2) if math.isfinite(b) else c["duration"]] for a, b in silences],
-            "transcript": transcript,
-            "frames": frames,
-            "sheets": sheets,
-        }
+        index["clips"][cid] = analyze_clip(work, cid, c, language, whisper_model, step, log)
 
     tmp = proj / "index.json.tmp"
     tmp.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -184,6 +197,12 @@ def index_as_text(index: dict) -> str:
     for cid, c in index["clips"].items():
         w, h = c["display_w"], c["display_h"]
         orient = "vertical" if h > w else "horizontal" if w > h else "square"
+        if c.get("photo"):  # a still picture: nothing happens in it, and any stretch of it is the same
+            lines.append(f"## Clip {cid}  ({Path(c['photo']).name})")
+            lines.append(f"a PHOTO, {w}x{h} {orient}: a still picture without sound. Any stretch of its "
+                         f"{c['duration']:.0f}s shows the same picture; see `Photos` in your instructions")
+            lines.append("")
+            continue
         lines.append(f"## Clip {cid}  ({Path(c['path']).name})")
         lines.append(f"duration {c['duration']:.1f}s, {w}x{h} {orient}, audio: {'yes' if c['has_audio'] else 'no'}")
         if c["scene_cuts"]:

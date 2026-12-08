@@ -61,15 +61,7 @@ class Project:
                target_len: Optional[float] = None) -> "Project":
         p = cls(name)
         p.dir.mkdir(parents=True, exist_ok=True)
-        info = {}
-        for i, c in enumerate(clips, 1):
-            pi = media.probe(c)
-            dw, dh = pi.display_size
-            info[f"c{i}"] = {
-                "path": str(Path(c).resolve()), "duration": round(pi.duration, 3),
-                "display_w": dw, "display_h": dh, "fps": round(pi.fps, 3), "has_audio": pi.has_audio,
-                "transfer": pi.transfer,
-            }
+        info = {f"c{i}": p.clip_info(f"c{i}", Path(c)) for i, c in enumerate(clips, 1)}
         from . import profile as style_profile
 
         meta = {"name": name, "brief": brief, "language": language, "target_len": target_len, "clips": info}
@@ -80,6 +72,46 @@ class Project:
                 meta["font"] = brand["font"]
         p.save_meta(meta)
         return p
+
+    def clip_info(self, cid: str, src: Path) -> dict:
+        """What the project keeps about one file of raw footage. A photo becomes a clip of its own
+        first (a still picture, see media.photo_clip): `path` is that clip, `photo` the photo."""
+        photo = media.is_photo(src)
+        if photo:
+            still = self.dir / "stills" / f"{cid}.mp4"
+            media.photo_clip(src, still)
+        pi = media.probe(still if photo else src)
+        dw, dh = pi.display_size
+        info = {
+            "path": str((still if photo else Path(src)).resolve()), "duration": round(pi.duration, 3),
+            "display_w": dw, "display_h": dh, "fps": round(pi.fps, 3), "has_audio": pi.has_audio,
+            "transfer": pi.transfer,
+        }
+        if photo:
+            info["photo"] = str(Path(src).resolve())
+        return info
+
+    def add_photos(self, photos: List[Path], log=lambda m: None) -> List[str]:
+        """Photos added to a project that is already being edited: each becomes a new clip, in the
+        project's list and, once the footage was analyzed, in its index. -> the new clip ids."""
+        from .analyze import analyze_clip
+
+        with _meta_lock:
+            m = self.meta()
+            n = max([int(c[1:]) for c in m["clips"] if c[1:].isdigit()], default=0)
+            new = {}
+            for k, src in enumerate(photos, 1):
+                if not media.is_photo(src):
+                    raise ValueError(f"{Path(src).name} is not a photo")
+                new[f"c{n + k}"] = self.clip_info(f"c{n + k}", Path(src))
+            if self.analyzed:
+                idx = self.index()
+                for cid, c in new.items():
+                    idx["clips"][cid] = analyze_clip(self.dir / "work", cid, c, m.get("language", "he"), log=log)
+                self.save_index(idx)
+            m["clips"].update(new)
+            self.save_meta(m)
+        return list(new)
 
     # --- metadata ----------------------------------------------------------
     def meta(self) -> dict:

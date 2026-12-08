@@ -6,6 +6,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8799 ANTHROPIC_API_KEY=x
 """
 import copy
 import json
+import re
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -93,6 +94,16 @@ def answer(system: str, texts: list, schema: str = "") -> dict:
         p["clean_voice"] = True
         told = "`clean_voice`" in system and "clean_voice" in schema and "even_voice" in schema
         return {"reply": "הפעלתי את הפחתת רעש הרקע." if told else "לא סופר לי על ניקוי קול.", "changed": True, "plan": p}
+    if "את התמונה מ" in msg:
+        # a photo of the footage goes in at the end, with not a word about its zoom (the clean-up gives a photo that is
+        # new to the edit a slow push-in). Said only when Claude was told about photos, and which clip is one.
+        p = copy.deepcopy(current)
+        found = re.search(r"## Clip (c\d+)  \([^)]*\)\na PHOTO", "\n".join(texts))
+        if found:
+            p["segments"].append({"clip_id": found.group(1), "start": 0, "end": 2.5, "role": "beat", "reframe": "auto",
+                                  "keep_audio": False, "speed": 1, "reason": "התמונה מהחופשה"})
+        told = "PHOTO in the footage list" in system and found is not None
+        return {"reply": "הכנסתי את התמונה בסוף." if told else "לא סופר לי על תמונות.", "changed": True, "plan": p}
     if "זום על המילה" in msg:
         # a zoom on a word of the last piece of c1, drawn with zoom points: a quick move in, held for the word, and back
         # out. A piece the creator drew zoom points on comes back with nothing said about its zoom (they stay).

@@ -37,6 +37,11 @@ Editing principles:
   (~0.1s) around words, choose the best take when the creator repeats themselves, and cut out filler,
   false starts and dead air.
 - B-roll / visual shots: usually 0.8-3s each; vary rhythm; avoid frames flagged blurry or dark.
+- Photos: a clip marked PHOTO in the footage list is a still picture without sound; any stretch of it shows
+  the same picture. Use it like B-roll, 1.5-4s of it, as a shot of its own or as a layer over speech. A photo
+  that stands still looks dead, so give it a slow move: zoom "in" or "out" with `zoom_amount` 1.08-1.2 and
+  `zoom_x` / `zoom_y` on its subject; when photos follow each other, alternate "in" and "out". Leave a photo
+  without a zoom only where the creator took its zoom away.
 - Source times must lie inside the clip's duration. Segments play in the order you list them.
 - Overlay times are on the OUTPUT timeline. Keep overlays short (max ~6 words) and in the language of
   the brief. Do not duplicate what the subtitles already say.
@@ -560,6 +565,9 @@ def _keep_music(plan: EditPlan, keep: EditPlan) -> None:
         p.t = t if t is not None else p.t
 
 
+PHOTO_ZOOM = 1.12  # how far the slow push-in of a photo goes when nobody said
+
+
 def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[EditPlan] = None,
              images: Optional[List[str]] = None, sounds: Optional[Dict[str, float]] = None) -> EditPlan:
     """Fix what can be slightly wrong: unknown clips, out-of-range values, and (snap=True, for
@@ -583,6 +591,16 @@ def sanitize(plan: EditPlan, index: dict, snap: bool = True, keep: Optional[Edit
         c = clips.get(seg.clip_id)
         if c is None:
             continue
+        if c.get("photo") and snap and seg.zoom == "none" and "zoom" not in seg.model_fields_set:
+            # a photo Claude placed without a word about its zoom: it moves as it did in the edit before,
+            # and one that is new to the edit gets a slow push-in, so that it does not stand still
+            old = next((o for o in keep.segments if o.clip_id == seg.clip_id), None) if keep else None
+            if old is None:
+                seg.zoom = "in"
+                if "zoom_amount" not in seg.model_fields_set:
+                    seg.zoom_amount = PHOTO_ZOOM
+            elif old.zoom in ("punch", "in", "out"):
+                seg.zoom, seg.zoom_amount, seg.zoom_x, seg.zoom_y = old.zoom, old.zoom_amount, old.zoom_x, old.zoom_y
         seg.speed = min(2.0, max(0.5, seg.speed or 1.0))
         seg.start = max(0.0, min(seg.start, c["duration"] - 0.1))
         seg.end = max(seg.start + 0.1, min(seg.end, c["duration"]))

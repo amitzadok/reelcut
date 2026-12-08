@@ -113,7 +113,7 @@ def new(
     proj = Project.create(name, [c.resolve() for c in clips], text, lang, length)
     p = proj.dir
     for cid, c in proj.meta()["clips"].items():
-        console.print(f"  {cid}: {Path(c['path']).name}  {c['duration']:.1f}s  {c['display_w']}x{c['display_h']}"
+        console.print(f"  {cid}: {Path(c.get('photo') or c['path']).name}  {c['duration']:.1f}s  {c['display_w']}x{c['display_h']}"
                       f"{'' if c['has_audio'] else '  (no audio)'}")
     console.print(f"[green]Project ready:[/green] {p}")
 

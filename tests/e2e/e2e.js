@@ -67,7 +67,11 @@ const NAME = 'boker-bayam';
   await page.goto(BASE + '/');
   await page.fill('input[placeholder^="שם"]', NAME);
   await page.fill('textarea', 'רילז על הבוקר שלי בים, מהקפה הראשון ועד הגל הראשון');
-  await page.setInputFiles('input[type=file]', [`${MEDIA}/h.mp4`, `${MEDIA}/v.mp4`]);
+  await page.setInputFiles('input[type=file]', [`${MEDIA}/h.mp4`, `${MEDIA}/photo.jpg`, `${MEDIA}/v.mp4`]);
+  const chosen = await page.locator('.drop .chip').allInnerTexts();
+  check('the new project form takes photos with the footage, and names them as photos', chosen.length === 3 && chosen[1].includes('photo.jpg') && chosen[1].includes('תמונה'), JSON.stringify(chosen));
+  await page.locator('.drop .chip:has-text("photo.jpg") a').click();   // this reel starts from the two videos; a photo is added to it later
+  check('a file can be taken out of the list', (await page.locator('.drop .chip').count()) === 2);
   await shot('01-home');
   await page.click('button[type=submit]');
   await page.click('button:has-text("התחלת הניתוח")');
@@ -1447,6 +1451,116 @@ const NAME = 'boker-bayam';
     await page.evaluate(([i, j, was]) => edit((pl) => [i, j].forEach((k, n) => Object.assign(pl.segments[k], { zoom: was[n].zoom, zoom_amount: was[n].amount, zoom_x: was[n].x, zooms: was[n].zooms }))), [i, j, was]);
     await saved();
     check('and nothing else of them is left in the edit', (await project()).render_key === keyWas);
+  }
+
+  // ---------------------------------------------------------------- photos: a photo becomes a piece that stands still and moves in slowly
+  {
+    const piece = (i) => page.evaluate((i) => { const s = S.plan.segments[i]; return s && { clip: s.clip_id, start: s.start, end: s.end, zoom: s.zoom, amount: s.zoom_amount, sound: s.keep_audio, photo: !!S.index.clips[s.clip_id].photo }; }, i);
+    // how much of the piece's 9:16 window is on screen at second t of the reel: 1 = all of it
+    const part = async (t) => { await seek(t); return page.evaluate(() => { const d = S.live.debug(); return d.shown.w / d.window.w; }); };
+    await page.keyboard.press('Escape');
+    await view('live');
+    await tool('media');
+    await saved();
+    const n0 = await clips(), files0 = await page.locator('.mclip:not(#images)').count(), key0 = (await project()).render_key;
+    check('the raw footage tool offers to add photos', (await page.locator('#addphoto').count()) === 1 && (await page.locator('.mclip .chip:has-text("תמונה")').count()) === 0);
+    await seek(0.5);
+    await page.setInputFiles('#photofile', `${MEDIA}/photo.jpg`);
+    await page.waitForFunction((n) => S.plan.segments.length === n + 1, n0, { timeout: 60000 });
+    const i = await page.evaluate(() => S.sel.i);
+    let s = await piece(i);
+    check('an uploaded photo goes into the reel after the playhead, as a piece of 3 seconds with a slow push-in and no sound',
+      i === 1 && s.photo && s.start === 0 && s.end === 3 && s.zoom === 'in' && s.amount === 1.12 && s.sound === false && (await toastText()).includes('התמונה נכנסה לסרטון'), JSON.stringify(s));
+    const info = await page.evaluate((c) => ({ ...S.project.clip_info[c], frames: S.index.clips[c].frames.length, files: document.querySelectorAll('.mclip:not(#images)').length,
+      chips: document.querySelectorAll('.mclip .chip').length }), s.clip);
+    check('it is listed with the footage, as a photo', info.file === 'photo.jpg' && info.photo === true && info.duration === 10 && info.display_w === 1200 && info.display_h === 1600
+      && info.frames === 1 && info.files === files0 + 1 && (await page.locator('.mclip .chip:has-text("תמונה")').count()) === 1, JSON.stringify(info));
+    await liveReady();
+    const t0 = await startOf(i);
+    const seen = [await part(t0 + 0.05), await part(t0 + 1.5), await part(t0 + 2.9)];
+    check('the live view shows the photo moving in slowly: all of it at first, 112% at the end',
+      Math.abs(seen[0] - 1) < 0.01 && Math.abs(seen[1] - 1 / Math.sqrt(1.12)) < 0.01 && Math.abs(seen[2] - 1 / 1.12) < 0.01, JSON.stringify(seen));
+    // the green square of the photo is where it should be in the live picture (the photo fills the height; 9:16 of a 3:4 picture is its middle 3/4)
+    await seek(t0 + 0.05);
+    const px = await liveColours([[(0.7 - 0.125) / 0.75, 0.35], [0.15, 0.2], [0.15, 0.8]]);
+    check('and it is the photo that is on screen', px[0][1] > 200 && px[0][0] < 80 && px[1][0] > 150 && px[1][2] < 110 && Math.abs(px[2][0] - px[2][2]) < 25, JSON.stringify(px));
+    await shot('13g-photo');
+
+    // ---- the piece of a photo: how long it stays, instead of a beginning, an end and a pace
+    check('a photo piece asks how long it stays on screen, and has no speed and nothing to play',
+      (await page.locator('#photolen input').inputValue()) === '3.0' && (await page.locator('#photonote').count()) === 1 && (await page.locator('[data-f="speed"]').count()) === 0
+      && (await page.locator('button:has-text("ניגון הקטע")').count()) === 0);
+    await page.fill('#photolen input', '4.5');
+    await page.locator('#photolen input').blur();
+    await page.waitForFunction((i) => S.plan.segments[i].end === 4.5, i);
+    check('typing a length makes the piece that long', (await piece(i)).start === 0 && (await piece(i)).end === 4.5);
+    await page.keyboard.press('Control+KeyZ');
+    check('and ⌘Z brings back the 3 seconds', (await piece(i)).end === 3);
+    // the look tool moves it another way
+    await page.locator('.tclip').nth(i).click();
+    await tool('look');
+    await page.click('.tbody .segc button:has-text("התרחקות איטית")');
+    await saved();
+    let pr = await project();
+    check('the zoom of a photo is chosen in the look tool like any zoom, and saved', pr.plan.segments[i].zoom === 'out' && pr.plan.segments[i].zoom_amount === 1.12 && pr.render_key !== key0);
+    const out = [await part(t0 + 0.05), await part(t0 + 2.9)];
+    check('a slow pull-out starts close and ends on the whole photo', Math.abs(out[0] - 1 / 1.12) < 0.01 && Math.abs(out[1] - 1) < 0.01, JSON.stringify(out));
+
+    // ---- a click on the photo in the footage puts it in again; over the picture it is a layer like any footage
+    await tool('media');
+    await page.click('#addwhere .segc button:has-text("לסרטון, כקטע")');   // the layers part of this run left "over the picture" chosen
+    await seek(t0 + 1);
+    await page.locator('.mclip:has(.chip:has-text("תמונה")) .mframe').first().click();
+    await page.waitForFunction((n) => S.plan.segments.length === n + 2, n0);
+    const again = await piece(i + 1);
+    check('a click on the photo in the footage puts another piece of it in, moving in slowly', again.photo && again.end - again.start === 3 && again.zoom === 'in' && again.amount === 1.12, JSON.stringify(again));
+    await page.keyboard.press('Control+KeyZ');
+    const layers0 = await page.evaluate(() => S.plan.layers.length);
+    await page.click('#addwhere .segc button:has-text("מעל התמונה")');
+    await page.locator('.mclip:has(.chip:has-text("תמונה")) .mframe').first().click();
+    await page.waitForFunction((n) => S.plan.layers.length === n + 1, layers0);
+    const lay = await page.evaluate(() => { const L = S.plan.layers[S.plan.layers.length - 1]; return { kind: L.kind, clip: L.clip_id, len: L.end - L.start }; });
+    check('and with "over the picture" chosen it is laid over the reel', lay.kind === 'clip' && lay.clip === s.clip && lay.len === 3 && (await clips()) === n0 + 1, JSON.stringify(lay));
+    await page.keyboard.press('Control+KeyZ');
+    await page.click('#addwhere .segc button:has-text("לסרטון, כקטע")');
+    check('one ⌘Z takes the layer off', (await page.evaluate(() => S.plan.layers.length)) === layers0);
+
+    // ---- the video is made with the photo, moving as the live view shows it
+    await saved();
+    await page.evaluate(() => doRender(true));
+    await idle();
+    pr = await project();
+    const url = `${pr.outputs.preview.url}?v=${pr.outputs.preview.mtime}`;
+    await view('live');
+    await seek(t0 + 0.2);
+    const nearLive = await liveColours(), nearFile = await fileColours(url, t0 + 0.2);
+    await seek(t0 + 2.8);
+    const farLive = await liveColours(), farFile = await fileColours(url, t0 + 2.8);
+    check('the rendered video is fresh and shows the photo as the live view does, close at first', pr.outputs.preview.key === pr.render_key && apart(nearLive, nearFile) < 8, `${apart(nearLive, nearFile).toFixed(1)} levels apart`);
+    check('and on the whole photo at the end of the pull-out', apart(farLive, farFile) < 8 && apart(nearFile, farFile) > 5 && apart(nearLive, farFile) > apart(nearLive, nearFile) + 2,
+      `${apart(farLive, farFile).toFixed(1)} levels apart; the two moments of the video: ${apart(nearFile, farFile).toFixed(1)}`);
+
+    // ---- Claude knows what a photo is: one it puts in without a word about its zoom moves in slowly
+    await page.locator('.tclip').nth(i).click();
+    await page.keyboard.press('Delete');
+    await saved();
+    check('with its piece deleted the photo stays in the footage, out of the reel', (await clips()) === n0 && (await project()).render_key === key0
+      && (await page.evaluate(() => Object.values(S.index.clips).filter((c) => c.photo).length)) === 1, JSON.stringify([await clips(), n0, (await project()).render_key, key0, errs]));
+    await tool('chat');
+    await page.fill('.composer textarea', 'תכניס גם את התמונה מהחופשה בסוף');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.msg.ai:has-text("את התמונה בסוף")', { timeout: 60000 });
+    await page.waitForFunction((n) => S.plan.segments.length === n + 1, n0, { timeout: 20000 });
+    const theirs = await piece(n0);
+    check('Claude, told which clip is a photo, puts it in, and it moves in slowly though Claude said nothing about a zoom',
+      (await page.locator('.msg.ai').last().innerText()).includes('הכנסתי את התמונה בסוף') && theirs.photo && theirs.clip === s.clip && theirs.end === 2.5 && theirs.zoom === 'in' && theirs.amount === 1.12, JSON.stringify(theirs));
+    // out again: the reel is the reel from before the photo
+    await page.keyboard.press('Escape');
+    await view('live');
+    await page.locator('.tclip').nth(n0).click();
+    await page.keyboard.press('Delete');
+    await saved();
+    check('and with that piece deleted the edit is what it was', (await clips()) === n0 && (await project()).render_key === key0);
   }
 
   // ---------------------------------------------------------------- post: CSV import, learning, export

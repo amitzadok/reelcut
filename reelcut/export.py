@@ -91,7 +91,7 @@ def fcp7_xml(plan: EditPlan, index: dict, name: str) -> str:
             if kind == "audio" and not (seg.keep_audio and clip.get("has_audio")):
                 continue
             ci = ET.SubElement(track, "clipitem", id=f"clipitem-{kind[0]}{n}")
-            ET.SubElement(ci, "name").text = f"{n:02d} {seg.role} {Path(clip['path']).name}"
+            ET.SubElement(ci, "name").text = f"{n:02d} {seg.role} {Path(clip.get('photo') or clip['path']).name}"
             ET.SubElement(ci, "enabled").text = "TRUE"
             ET.SubElement(ci, "duration").text = str(int(round(clip["duration"] * fps)))
             _rate(ci, fps)

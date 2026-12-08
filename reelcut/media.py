@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from functools import lru_cache
@@ -108,6 +109,76 @@ def probe(path: Path) -> ProbeInfo:
     duration = float(data["format"].get("duration") or v.get("duration") or 0)
     return ProbeInfo(duration, int(v["width"]), int(v["height"]), fps or 30.0, abs(rotation), has_audio,
                      v.get("color_transfer") or "", v.get("color_space") or "")
+
+
+# ---- photos: a photo in the raw footage becomes a clip of its own, a still picture without sound
+PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
+PHOTO_SECONDS = 10.0   # how long that clip is: the longest a photo can stay on screen as one piece
+PHOTO_LONG = 3840      # its long side at most, in pixels: room for a zoom on a detail
+PHOTO_FPS = 10         # a picture that stands still needs few frames; whatever shows it brings it to its own pace
+SRGB_PROFILE = Path("/System/Library/ColorSync/Profiles/sRGB Profile.icc")   # macOS
+
+
+def is_photo(path) -> bool:
+    return Path(path).suffix.lower() in PHOTO_EXT
+
+
+def read_photo(src: Path):
+    """The pixels of a photo (BGR, 8 bits), the right way up. HEIC, which OpenCV does not read,
+    goes through macOS's `sips` first (and into sRGB, so an iPhone's wide colours come out as shot)."""
+    import cv2
+    import numpy as np
+
+    def pixels(f: Path):
+        try:
+            return cv2.imdecode(np.fromfile(str(f), np.uint8), cv2.IMREAD_COLOR)   # turns the picture as the camera noted
+        except (OSError, ValueError, cv2.error):
+            return None
+
+    img = pixels(src)
+    if img is None and src.suffix.lower() in (".heic", ".heif") and shutil.which("sips"):
+        with tempfile.TemporaryDirectory() as tmp:
+            jpg = Path(tmp) / "photo.jpg"
+            cmd = ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "95"]
+            cmd += ["--matchTo", str(SRGB_PROFILE)] if SRGB_PROFILE.is_file() else []
+            try:
+                subprocess.run(cmd + [str(src), "--out", str(jpg)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            img = pixels(jpg) if jpg.is_file() else None
+    if img is None:
+        heic = src.suffix.lower() in (".heic", ".heif") and not shutil.which("sips")
+        raise FFmpegError(f"cannot read the photo {src.name}" + (" (HEIC photos are read on macOS only; export it as JPEG)" if heic else ""))
+    return img
+
+
+def photo_clip(src: Path, dst: Path) -> None:
+    """Make the clip a photo is edited as: the picture standing still for PHOTO_SECONDS, without
+    sound, at the photo's own size (up to PHOTO_LONG on its long side). From there on it is footage
+    like any other: framed, zoomed, shown live and rendered by the same code."""
+    import cv2
+
+    img = read_photo(src)
+    h, w = img.shape[:2]
+    f = min(1.0, PHOTO_LONG / max(h, w))
+    nw, nh = max(2, int(w * f) // 2 * 2), max(2, int(h * f) // 2 * 2)
+    if (nw, nh) != (w, h):
+        img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    png, part = dst.with_suffix(".png"), dst.with_name(dst.stem + ".part.mp4")
+    try:
+        if not cv2.imwrite(str(png), img, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+            raise FFmpegError(f"cannot write {png}")
+        # a photo's colours are full range RGB; video is bt709 in the narrow range, and says so
+        run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-framerate", str(PHOTO_FPS), "-i", str(png), "-t", f"{PHOTO_SECONDS}",
+             "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
+             "-tune", "stillimage", "-crf", "16", "-g", str(PHOTO_FPS // 2),   # a key frame every half second, for seeking
+             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+             "-movflags", "+faststart", "-an", str(part)])
+        part.replace(dst)
+    finally:
+        png.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
 
 
 def sound_length(path: Path) -> float:

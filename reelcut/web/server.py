@@ -260,7 +260,7 @@ def create_project(
     if not brief.strip():
         raise HTTPException(400, "חסר תיאור של הרעיון")
     for up in files:
-        if Path(up.filename or "").suffix.lower() not in VIDEO_EXT:
+        if Path(up.filename or "").suffix.lower() not in VIDEO_EXT | media.PHOTO_EXT:
             raise HTTPException(400, f"קובץ לא נתמך: {up.filename}")
     try:
         saved = [_save_upload(up, p.dir / "media") for up in files]
@@ -268,6 +268,8 @@ def create_project(
     except Exception as e:
         shutil.rmtree(p.dir, ignore_errors=True)
         if isinstance(e, media.FFmpegError):
+            if "HEIC" in str(e):
+                raise HTTPException(400, "תמונות HEIC נקראות רק ב-Mac. אפשר לייצא את התמונה כ-JPEG ולהעלות שוב.")
             raise HTTPException(400, f"לא הצלחתי לקרוא את אחד הקבצים: {e}")
         raise
     return _summary(p)
@@ -291,7 +293,8 @@ def project_detail(name: str):
         "font": style["font"],
         "style": style,
         "clip_info": {cid: {k: c[k] for k in ("duration", "display_w", "display_h", "has_audio")}
-                      | {"file": Path(c["path"]).name, "hdr": c.get("transfer") in media.HDR_TRANSFERS}
+                      | {"file": Path(c.get("photo") or c["path"]).name, "photo": bool(c.get("photo")),
+                         "hdr": c.get("transfer") in media.HDR_TRANSFERS}
                       for cid, c in m["clips"].items()},
         "plan": plan.model_dump() if plan else None,
         "render_key": p.render_key(plan),
@@ -352,6 +355,31 @@ def update_settings(name: str, body: SettingsIn):
     return {"ok": True, "style": p.style(), "render_key": p.render_key()}
 
 
+@app.post("/api/projects/{name}/photos")
+def add_photos(name: str, files: List[UploadFile] = File(...)):
+    """Photos added to the raw footage while the reel is being edited: each becomes a clip of its
+    own (a still picture), ready to be put in the reel like any other footage."""
+    p = get_project(name)
+    if not p.analyzed:
+        raise HTTPException(409, "אפשר להוסיף תמונות אחרי שניתוח החומר מסתיים")
+    job = JOBS.get(name)
+    if job and job.status == "running":   # an analysis or an edit that is under way works from the list of clips it began with
+        raise HTTPException(409, "יש פעולה שרצה בפרויקט הזה. נסו שוב כשהיא תסתיים.")
+    for up in files:
+        if Path(up.filename or "").suffix.lower() not in media.PHOTO_EXT:
+            raise HTTPException(400, f"זה לא קובץ תמונה: {up.filename} (JPG, PNG, WebP או HEIC)")
+    saved = [_save_upload(up, p.dir / "media") for up in files]
+    try:
+        added = p.add_photos(saved)
+    except media.FFmpegError as e:
+        for f in saved:
+            f.unlink(missing_ok=True)
+        heic = "HEIC" in str(e)
+        raise HTTPException(400, "תמונות HEIC נקראות רק ב-Mac. אפשר לייצא את התמונה כ-JPEG ולהעלות שוב." if heic else "לא הצלחתי לקרוא את אחת התמונות")
+    start_proxies(p)
+    return {"clips": added}
+
+
 @app.get("/api/projects/{name}/index")
 def project_index(name: str):
     p = get_project(name)
@@ -361,7 +389,7 @@ def project_index(name: str):
     clips = {}
     for cid, c in idx["clips"].items():
         clips[cid] = {
-            "file": Path(c["path"]).name, "duration": c["duration"],
+            "file": Path(c.get("photo") or c["path"]).name, "photo": bool(c.get("photo")), "duration": c["duration"],
             "display_w": c["display_w"], "display_h": c["display_h"], "has_audio": c["has_audio"],
             "src": f"/clip/{p.name}/{cid}",
             "frames": [{"t": f["t"], "url": _rel_url(p, f["path"]), "weak": f["sharpness"] < 40 or f["brightness"] < 35}

@@ -251,17 +251,18 @@ async function renderHome() {
               p.outputs.final ? h("span", { class: "chip ok" }, "מוכן") : p.has_plan ? h("span", { class: "chip" }, "בעריכה") : h("span", { class: "chip" }, "חדש")))))) : null);
 }
 
+const PHOTO_FILE = /\.(jpe?g|png|webp|heic|heif)$/i;   // a photo in the raw footage becomes a piece that stands still (and moves slowly)
 function newProjectForm() {
   let files = [];
   const list = h("div", { class: "row", style: { justifyContent: "center", marginTop: "8px" } });
-  const input = h("input", { type: "file", multiple: true, accept: "video/*", class: "hidden", onchange: () => add(input.files) });
-  const drop = h("div", { class: "drop", onclick: () => input.click() }, h("div", {}, "גררו לכאן את חומר הגלם, או לחצו לבחירת קבצים"), list, input);
+  const input = h("input", { type: "file", multiple: true, accept: "video/*,image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif", class: "hidden", onchange: () => add(input.files) });
+  const drop = h("div", { class: "drop", onclick: () => input.click() }, h("div", {}, "גררו לכאן את חומר הגלם (סרטונים ותמונות), או לחצו לבחירת קבצים"), list, input);
   ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
   ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
   drop.addEventListener("drop", (e) => add(e.dataTransfer.files));
   function add(fl) {
-    files = files.concat([...fl].filter((f) => f.type.startsWith("video/") || /\.(mp4|mov|m4v|mkv|webm|avi|mts)$/i.test(f.name)));
-    fill(list, ...files.map((f, i) => h("span", { class: "chip" }, `${f.name} · ${(f.size / 1e6).toFixed(0)}MB`,
+    files = files.concat([...fl].filter((f) => f.type.startsWith("video/") || /\.(mp4|mov|m4v|mkv|webm|avi|mts)$/i.test(f.name) || PHOTO_FILE.test(f.name)));
+    fill(list, ...files.map((f, i) => h("span", { class: "chip" }, PHOTO_FILE.test(f.name) ? `${f.name} · תמונה` : `${f.name} · ${(f.size / 1e6).toFixed(0)}MB`,
       h("a", { href: "#", title: "הסרה", onclick: (e) => { e.preventDefault(); e.stopPropagation(); files.splice(i, 1); add([]); } }, "✕"))));
   }
   const name = h("input", { placeholder: "שם הפרויקט, באנגלית", class: "ltr", dir: "ltr" });
@@ -832,24 +833,57 @@ function mediaTool() {
       segc([["seg", "לסרטון, כקטע"], ["over", "מעל התמונה"]], over ? "over" : "seg", (v) => { S.addOver = v === "over"; renderTools(); })),
     h("div", { class: "small muted" }, over ? "מה שנוסף מעל התמונה מכסה אותה במקום הסמן, והקטעים שמתחת ממשיכים להישמע. מתאים לתמונות המחשה מעל דיבור, או לחלון קטן בפינה."
       : `בסרטון ${mmss(used)} מתוך ${mmss(raw)} שצולמו. הקטע החדש נכנס אחרי הסמן.`),
+    photosRow(),
     clips.map(([cid, c]) => {
       const u = usedOf(cid);
       return h("div", { class: "mclip" },
-        h("div", { class: "row" }, h("strong", { class: "one grow", title: c.file }, c.file), h("span", { class: "small muted" }, mmss(c.duration)),
+        h("div", { class: "row" }, h("strong", { class: "one grow", title: c.file }, c.file),
+          c.photo ? h("span", { class: "chip", title: `תמונה נכנסת לסרטון כקטע שעומד במקום, עד ${Math.round(c.duration)} שניות, עם התקרבות איטית` }, "תמונה") : h("span", { class: "small muted" }, mmss(c.duration)),
           (S.project.clip_info[cid] || {}).hdr ? h("span", { class: "chip", title: "צולם ב-HDR. הצבעים מומרים אוטומטית כדי שלא ייראו דהויים." }, "HDR") : null,
           (S.project.targets || {})[cid] ? h("span", { class: "chip", title: "בקובץ הזה סומן פריט למעקב" }, icon("target", 11), "מעקב") : null),
-        h("div", { class: "usage", title: "החלקים הצבועים נמצאים בסרטון" }, S.plan.segments.map((s, i) => s.clip_id !== cid ? null :
+        c.photo ? null : h("div", { class: "usage", title: "החלקים הצבועים נמצאים בסרטון" }, S.plan.segments.map((s, i) => s.clip_id !== cid ? null :
           h("i", { title: `קטע ${i + 1}`, style: { left: `${100 * s.start / c.duration}%`, width: `${Math.max(1, 100 * (s.end - s.start) / c.duration)}%`, background: `var(--${s.role})` },
             onclick: () => { select({ kind: "seg", i }); setPlayhead(timeline(S.plan)[i].start + 0.01); } }))),
-        h("div", { class: "small muted" }, u > 0.05 ? `בסרטון: ${mmss(u)} מתוך ${mmss(c.duration)}` : "לא נכנס לסרטון"),
-        h("div", { class: "mframes" }, c.frames.map((f) => h("div", { class: "mframe" + (f.weak ? " weak" : ""), title: tip, onclick: () => insertAtPlayhead(cid, f.t, f.t + 2) },
-          h("img", { src: f.url, loading: "lazy" }), h("span", { class: "t" }, fmt(f.t))))),
+        h("div", { class: "small muted" }, c.photo ? (u > 0.05 ? "נמצאת בסרטון" : "לא נכנסה לסרטון") : u > 0.05 ? `בסרטון: ${mmss(u)} מתוך ${mmss(c.duration)}` : "לא נכנס לסרטון"),
+        h("div", { class: "mframes" }, c.frames.map((f) => h("div", { class: "mframe" + (f.weak && !c.photo ? " weak" : ""), title: tip,
+          onclick: () => (c.photo ? insertAtPlayhead(cid, 0, PHOTO_LEN) : insertAtPlayhead(cid, f.t, f.t + 2)) },
+          h("img", { src: f.url, loading: "lazy" }), c.photo ? null : h("span", { class: "t" }, fmt(f.t))))),
         c.lines && c.lines.length ? h("details", {}, h("summary", { class: "small muted" }, "תמלול"),
           h("div", { class: "lines" }, c.lines.map((l) => h("div", { class: "line", title: tip, onclick: () => insertAtPlayhead(cid, Math.max(0, l.start - 0.05), l.end + 0.1) },
             h("span", { class: "ts" }, fmt(l.start)), h("span", {}, l.text))))) : null);
     }),
     imagesBox()];
 }
+// photos for the reel itself: each becomes footage (a piece that stands still and moves in slowly), and goes in after the playhead
+const PHOTO_LEN = 3, PHOTO_ZOOM = 1.12;   // how long a photo stays on screen when it is put in, and how far its slow push-in goes
+function photosRow() {
+  const file = h("input", { type: "file", id: "photofile", multiple: true, accept: "image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif", hidden: true,
+    onchange: () => { if (file.files.length) uploadPhotos([...file.files]); file.value = ""; } });
+  return h("div", { class: "row", id: "addphotos" }, h("span", { class: "small muted grow" }, "תמונה נכנסת לסרטון כקטע, עם התקרבות איטית."),
+    h("button", { class: "btn sm", id: "addphoto", title: "תמונות (JPG, PNG, HEIC) נוספות לחומר הגלם ונכנסות לסרטון אחרי הסמן", onclick: () => file.click() }, icon("plus", 13), "הוספת תמונות"), file);
+}
+async function uploadPhotos(files) {
+  if (claudeBusy()) return toast(BUSY, true);
+  const fd = new FormData();
+  files.forEach((f) => fd.append("files", f));
+  toast(files.length === 1 ? "מכין את התמונה…" : `מכין ${files.length} תמונות…`);
+  try {
+    const r = await api("POST", `/api/projects/${enc()}/photos`, fd);
+    S.index = await api("GET", `/api/projects/${enc()}/index`);
+    await refreshMeta();          // the list of files, and the light copies the live view plays
+    insertPhotos(r.clips);
+  } catch (e) { toast(e.message, true); }
+}
+// the new photos as pieces, one after the other, after the piece under the playhead: one step for ⌘Z
+function insertPhotos(cids) {
+  const i = segAt(S.playhead), at = i < 0 ? S.plan.segments.length : i + 1;
+  edit((p) => {
+    cids.forEach((cid, k) => p.segments.splice(at + k, 0, newPiece(cid, 0, PHOTO_LEN)));
+    S.sel = { kind: "seg", i: at };
+  });
+  toast(cids.length === 1 ? `התמונה נכנסה לסרטון, כקטע ${at + 1}` : `${cids.length} תמונות נכנסו לסרטון, מקטע ${at + 1}`);
+}
+
 // the images of the project (a logo, a sticker, a still): a click puts one over the picture
 function imagesBox() {
   const mine = S.project.images || {}, names = Object.keys(mine), kept = (S.brandImages || []).filter((b) => !mine[b.name]);
@@ -1624,8 +1658,9 @@ function pieceView(i) {
   const zbox = zoomOn ? h("div", { class: "zoombox" + (tracked ? " auto" : ""), id: "zoombox", title: tracked ? "הזום עוקב אחרי הפריט המסומן" : "גוררים כדי לבחור במה הזום מתמקד" },
     h("span", {}, pct(s.zoom_amount))) : null;
   const placeZoom = () => {
-    if (!zbox) return;
-    const seg = S.plan.segments[i], b = baseNow();
+    const seg = S.plan.segments[i];
+    if (!zbox || !seg) return;   // the piece can be gone while its player still reports (a seek that ends after a delete)
+    const b = baseNow();
     const item = tracked && trk && trk.points.length ? { x: interp(trk.points, video.currentTime), y: interp(trk.points, video.currentTime, 2) } : null;
     const r = M.zoomRect(b, M.zoomFocus(seg, b, item), seg.zoom_amount, seg.zoom_amount);
     Object.assign(zbox.style, { left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%` });
@@ -1711,7 +1746,8 @@ function pieceView(i) {
     s.reason ? h("div", { class: "why", title: s.reason }, s.reason) : null,
     h("div", { class: "piece" },
       h("div", { class: "stack" }, h("div", { class: "srcwrap" }, srcBox),
-        h("div", { class: "row" },
+        clip.photo ? h("div", { class: "small muted", id: "photonote" }, "זו תמונה: היא עומדת במקום, והזום נותן לה תנועה איטית. את סוג התנועה ואת העוצמה שלה קובעים ",
+          act("בכלי ״מראה״", () => openTool("look")), ".") : h("div", { class: "row" },
           h("button", { class: "btn sm", onclick: () => { video.currentTime = s.start; P.stopAt = s.end; video.play(); } }, icon("play", 12), "ניגון הקטע"),
           h("button", { class: "btn sm", title: "הקטע יתחיל במקום שבו הנגן עומד", onclick: () => set("start", Math.min(r2(video.currentTime), s.end - 0.1)) }, "התחלה כאן"),
           h("button", { class: "btn sm", title: "הקטע יסתיים במקום שבו הנגן עומד", onclick: () => set("end", Math.max(r2(video.currentTime), s.start + 0.1)) }, "סיום כאן")),
@@ -1722,10 +1758,16 @@ function pieceView(i) {
           target ? h("button", { class: "btn sm ghost danger", title: "הפסקת המעקב בקובץ הזה", onclick: () => clearTarget(s.clip_id) }, "ביטול המעקב") : null),
         whole ? null : trackNote),
       h("div", { class: "stack" },
-        h("div", { class: "grid2" },
-          h("div", { class: "field" }, "מתחיל בשנייה", num("start", 0.05, 0, clip.duration)),
-          h("div", { class: "field" }, "מסתיים בשנייה", num("end", 0.05, 0, clip.duration))),
-        h("div", { class: "field", "data-f": "speed" }, "מהירות", segc(SPEEDS, s.speed, (v) => set("speed", +v))),
+        // a photo has no beginning, end or pace: only how long it stays on screen
+        clip.photo ? h("div", { class: "field", id: "photolen" }, `כמה זמן התמונה על המסך, בשניות (עד ${Math.round(clip.duration)})`,
+          h("input", { type: "number", step: 0.1, min: 0.3, max: clip.duration, value: outDur(s).toFixed(1), onchange: (e) => edit((p) => {
+            const q = p.segments[i], len = clamp(parseFloat(e.target.value) || PHOTO_LEN, 0.3, clip.duration);
+            q.speed = 1; q.start = r2(Math.min(q.start, clip.duration - len)); q.end = r2(q.start + len);
+          }) })) : [
+          h("div", { class: "grid2" },
+            h("div", { class: "field" }, "מתחיל בשנייה", num("start", 0.05, 0, clip.duration)),
+            h("div", { class: "field" }, "מסתיים בשנייה", num("end", 0.05, 0, clip.duration))),
+          h("div", { class: "field", "data-f": "speed" }, "מהירות", segc(SPEEDS, s.speed, (v) => set("speed", +v)))],
         side ? h("div", { class: "field", "data-f": "reframe" }, "מסגור: איזה חלק מהתמונה נשאר בפורמט האנכי",
           segc(REFRAME, s.reframe, (v) => {
             if (v === "track" && !target) return toast("קודם מסמנים את הפריט: ״סימון פריט למעקב״, מתחת לסרטון");
@@ -2915,13 +2957,19 @@ function addLayer(base) {
   edit((p) => { p.layers.push(L); S.sel = { kind: "ly", i: p.layers.length - 1 }; });
   toast(L.kind === "image" ? "התמונה נוספה מעל התמונה. גוררים אותה בתצוגה החיה כדי למקם." : "נוסף מעל התמונה. הקטעים שמתחת ממשיכים להישמע.");
 }
+// a piece put in by hand. A photo would stand still, so it comes with a slow push-in (the look tool changes it or takes it off)
+function newPiece(cid, start, end) {
+  const c = S.index.clips[cid];
+  return { clip_id: cid, start: r2(start), end: r2(Math.min(c.duration, end)), role: "beat", reframe: "auto", keep_audio: c.has_audio,
+    speed: 1, reason: "נוסף ידנית", transition: "cut", transition_duration: 0.4, zoom: c.photo ? "in" : "none", zoom_amount: c.photo ? PHOTO_ZOOM : 1.15,
+    zoom_x: 0.5, zoom_y: 0.5, zooms: [], look: "none", volume: 1, levels: [] };
+}
 function insertPiece(cid, start, end) {
   const c = S.index.clips[cid];
   const i = segAt(S.playhead);
   const at = i < 0 ? S.plan.segments.length : i + 1;
   edit((p) => {
-    p.segments.splice(at, 0, { clip_id: cid, start: r2(start), end: r2(Math.min(c.duration, end)), role: "beat", reframe: "auto", keep_audio: c.has_audio,
-      speed: 1, reason: "נוסף ידנית", transition: "cut", transition_duration: 0.4, zoom: "none", zoom_amount: 1.15, zoom_x: 0.5, zoom_y: 0.5, look: "none", volume: 1, levels: [] });
+    p.segments.splice(at, 0, newPiece(cid, start, end));
     S.sel = { kind: "seg", i: at };
   });
   toast(`נוסף לסרטון, כקטע ${at + 1}`);

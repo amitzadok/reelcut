@@ -6,6 +6,7 @@ v.mp4      vertical 720x1280, 6s, no sound
 music.wav  a 120 BPM click track, 30s (something for the beat detector to find)
 ding.wav   0.6s of a 2500 Hz tone (an effect to put on a moment of the reel)
 logo.png   300x300, a yellow disc with a dark rim on a see-through background (something to lay over the picture)
+photo.jpg  an upright photo, 1200x1600: a colour in every quarter and a green square (footage that stands still)
 posts.csv  a spreadsheet export with performance numbers
 """
 import struct
@@ -58,6 +59,13 @@ logo[far <= 118] = (250, 210, 40, 255)
 chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
 (out / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 300, 300, 8, 6, 0, 0, 0))
                                + chunk(b"IDAT", zlib.compress(b"".join(b"\x00" + row.tobytes() for row in logo))) + chunk(b"IEND", b""))
+
+photo = np.zeros((1600, 1200, 3), np.uint8)            # RGB
+photo[:800, :600], photo[:800, 600:] = (200, 70, 60), (60, 160, 200)
+photo[800:, :600], photo[800:, 600:] = (90, 90, 90), (230, 190, 190)
+photo[460:660, 740:940] = (0, 255, 0)
+subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "1200x1600", "-i", "-", "-frames:v", "1", "-q:v", "2",
+                str(out / "photo.jpg")], input=photo.tobytes(), check=True)
 
 (out / "posts.csv").write_text(
     "sep=,\nPost ID,Description,Publish time,Permalink,Views,Reach,Likes,Comments,Saves,Shares,Follows,Average watch time\n"
