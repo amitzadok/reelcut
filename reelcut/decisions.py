@@ -105,11 +105,12 @@ def word_range(clip: dict, a: float, b: float) -> Span:
 
 
 # ----------------------------------------------------------------------------- changing the reel
-def role_at(plan: Optional[EditPlan], cid: str, t: float) -> Optional[str]:
-    """The part in the reel of the segment that shows second t of clip `cid`, or None."""
+def role_at(plan: Optional[EditPlan], cid: str, t: float) -> Tuple[Optional[str], Optional[str]]:
+    """(role, part of the video type) of the segment that shows second t of clip `cid`; (None, None) without one."""
     if plan is None:
-        return None
-    return next((s.role for s in plan.segments if s.clip_id == cid and s.start - 1e-6 <= t <= s.end + 1e-6), None)
+        return None, None
+    s = next((s for s in plan.segments if s.clip_id == cid and s.start - 1e-6 <= t <= s.end + 1e-6), None)
+    return (s.role, s.part) if s is not None else (None, None)
 
 
 def cut_span(plan: EditPlan, cid: str, a: float, b: float) -> Span:
@@ -235,18 +236,19 @@ def _lengthen(plan: EditPlan, seg: Segment, a: float, b: float, joined: Optional
 
 def put_back(plan: EditPlan, index: dict, cid: str, a: float, b: float, at: Optional[int] = None,
              role: Optional[str] = None, reason: str = "", like: Optional[Segment] = None,
-             joined: Optional[dict] = None) -> Segment:
+             joined: Optional[dict] = None, part: Optional[str] = None) -> Segment:
     """Put seconds a-b of clip `cid` into the reel: at place `at`, or else where it was in the footage (an
     opening, `role` "hook", at the start). A stretch that goes on right where a segment ends (or begins)
-    lengthens that segment. A long stretch without speech comes in with its middle part only. Returns the
-    segment that shows it."""
+    lengthens that segment. A long stretch without speech comes in with its middle part only. `part`: the part
+    of the video type it serves. Returns the segment that shows it."""
     clip = index["clips"][cid]
     if not said(clip, a, b) and b - a > VISUAL_MAX + 1.0:
         mid = (a + b) / 2
         a, b = round(mid - VISUAL_MAX / 2, 3), round(mid + VISUAL_MAX / 2, 3)
     # a stretch that continues a piece of the reel, or leads into one, makes it longer; when it comes back with a
     # part of its own (the one it had), only a piece with that part
-    same = lambda s: s.clip_id == cid and s.speed == 1.0 and (role is None or s.role == role)
+    same = lambda s: (s.clip_id == cid and s.speed == 1.0 and (role is None or s.role == role)
+                      and (part is None or s.part == part))
     if at is None:
         for s in plan.segments:
             if same(s) and abs(s.end - a) <= MIN_PIECE:
@@ -265,7 +267,7 @@ def put_back(plan: EditPlan, index: dict, cid: str, a: float, b: float, at: Opti
     talk = bool(spoken(clip))   # a pause of a talking clip keeps its sound too
     model = like or prev or nxt
     seg = Segment(clip_id=cid, start=round(a, 3), end=round(b, 3),
-                  role=role or ("beat" if said(clip, a, b) else "broll"),
+                  role=role or ("beat" if said(clip, a, b) else "broll"), part=part,
                   reframe=model.reframe if model is not None and model.clip_id == cid and model.reframe != "fit" else "auto",
                   keep_audio=(talk or bool(like and like.keep_audio)) and clip.get("has_audio", True), speed=1.0, reason=reason,
                   look=model.look if model is not None else "none")
@@ -348,13 +350,15 @@ def settle(plan: EditPlan, index: dict, before: Optional[EditPlan] = None, who: 
             kept.append(piece)
             taken.setdefault(d.clip_id, []).append((a, b))
 
-    def add(cid: str, a: float, b: float, kind: Optional[str], uncertain: bool, by: str, role: Optional[str] = None) -> None:
+    def add(cid: str, a: float, b: float, kind: Optional[str], uncertain: bool, by: str,
+            was_in: Tuple[Optional[str], Optional[str]] = (None, None)) -> None:
         for x, y in subtract((a, b), shown(plan, cid) + taken.get(cid, [])):
             k = (cid, round(x, 2), round(y, 2), kind, uncertain)
             d = known.get(k) if by == "auto" else None
             if d is None:
+                by_hand = by == "creator"   # what the creator took out of the reel remembers its place there
                 d = Dropped(clip_id=cid, start=round(x, 3), end=round(y, 3), kind=kind, reason="", uncertain=uncertain, by=by,
-                            role=role if by == "creator" else None)
+                            role=was_in[0] if by_hand else None, part=was_in[1] if by_hand else None)
             kept.append(d)
             taken.setdefault(cid, []).append((x, y))
 
@@ -373,9 +377,9 @@ def settle(plan: EditPlan, index: dict, before: Optional[EditPlan] = None, who: 
                 elif _inside(m, was):
                     label.append(("creator", None, False, role_at(before, cid, m)))
                 elif any(t.start - 1e-6 <= m <= t.end + 1e-6 for t in other):
-                    label.append(("auto", "repeat", False, None))
+                    label.append(("auto", "repeat", False, (None, None)))
                 else:
-                    label.append(("auto", None, True, None))
+                    label.append(("auto", None, True, (None, None)))
             k = 0
             while k < len(ws):
                 if label[k] is None:
@@ -384,9 +388,9 @@ def settle(plan: EditPlan, index: dict, before: Optional[EditPlan] = None, who: 
                 j = k
                 while j + 1 < len(ws) and label[j + 1] == label[k]:
                     j += 1
-                by, kind, unsure, role = label[k]
+                by, kind, unsure, was_in = label[k]
                 a, b = word_range(c, ws[k]["start"], ws[j]["end"])
-                add(cid, a, b, kind, unsure, who if by == "creator" else "auto", role)
+                add(cid, a, b, kind, unsure, who if by == "creator" else "auto", was_in)
                 k = j + 1
             # pauses: before the first word, between words, after the last
             edges = [0.0] + [x for w in ws for x in (w["start"], w["end"])] + [c["duration"]]
@@ -397,15 +401,15 @@ def settle(plan: EditPlan, index: dict, before: Optional[EditPlan] = None, who: 
                     if y - x < SILENCE_MIN:
                         continue
                     mine = _overlap((x, y), was) * 2 >= y - x
-                    add(cid, x, y, "silence", False, who if mine else "auto", role_at(before, cid, (x + y) / 2) if mine else None)
+                    add(cid, x, y, "silence", False, who if mine else "auto", role_at(before, cid, (x + y) / 2) if mine else (None, None))
         else:
             seen = shown(plan, cid, layers=True)
             for a, b in scenes(c):
                 if _overlap((a, b), seen + taken.get(cid, [])) >= min(0.3, 0.5 * (b - a)):
                     continue
                 mine = _overlap((a, b), was) >= min(0.3, 0.5 * (b - a))
-                role = next((s.role for s in before.segments if s.clip_id == cid and s.end > a and s.start < b), None) if mine else None
-                add(cid, a, b, None, not mine, who if mine else "auto", role)
+                s = next((s for s in before.segments if s.clip_id == cid and s.end > a and s.start < b), None) if mine else None
+                add(cid, a, b, None, not mine, who if mine else "auto", (s.role, s.part) if s is not None else (None, None))
 
     kept.sort(key=lambda d: (order.index(d.clip_id), d.start))
     plan.dropped = kept
@@ -420,7 +424,7 @@ def pieces(plan: EditPlan, index: dict) -> dict:
 
     {"clips": [{"clip_id", "photo", "speech", "items": [...]}], "counts": {...}}, where an item is
     {"type": "piece", ...} or {"type": "takes", ...}, in the order filmed. A piece:
-      status "in" (with `seg`, the place of its segment in the reel, and `role`/`reason`),
+      status "in" (with `seg`, the place of its segment in the reel, and `role`/`part`/`reason`),
       "out" (with `drop`, the place of its decision in `dropped`, and `kind`/`reason`/`by`) or
       "unsure" (out, and someone should look at it); `text` is what is said ("" without speech)."""
     plan = settle(plan.model_copy(deep=True), index)
@@ -446,7 +450,7 @@ def pieces(plan: EditPlan, index: dict) -> dict:
             item.update(status="unsure", kind=None, reason="", by="auto")
         elif key[0] == "in":
             s = plan.segments[key[1]]
-            item.update(status="in", seg=key[1], role=s.role, reason=s.reason)
+            item.update(status="in", seg=key[1], role=s.role, part=s.part, reason=s.reason)
         elif key[0] == "over":
             item.update(status="in", layer=key[1], role="broll", reason="")
         else:

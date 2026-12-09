@@ -94,6 +94,8 @@ def new(
     brief_file: Optional[Path] = typer.Option(None, "--brief-file", exists=True, help="Read the brief from a text file"),
     length: Optional[float] = typer.Option(None, "--length", "-l", help="Target length in seconds"),
     lang: str = typer.Option("he", "--lang", help="Spoken language (he, en, ...)"),
+    video_type: Optional[str] = typer.Option(None, "--type", "-t", help="The kind of reel: one of your video types, "
+                                             "by key or name (review, tips, story, unboxing, ...)"),
 ):
     """Create a project from raw clips and a brief."""
     media.require_ffmpeg()
@@ -101,16 +103,23 @@ def new(
     if not text:
         console.print("[red]Give a brief with --brief or --brief-file.[/red]")
         raise typer.Exit(1)
+    from . import templates
     from .project import Project, valid_name
+
+    os.environ["REELCUT_HOME"] = str(_home().resolve())
+    vtype = templates.find(video_type) if video_type else None
+    if video_type and vtype is None:
+        names = ", ".join(f"{t['key']} ({t['name']})" for t in templates.all_templates())
+        console.print(f"[red]No video type '{video_type}'. Yours: {names}.[/red]")
+        raise typer.Exit(1)
 
     if not valid_name(name):
         console.print("[red]Project names may use letters, digits, '-' and '_' only (no spaces or dots).[/red]")
         raise typer.Exit(1)
-    os.environ["REELCUT_HOME"] = str(_home().resolve())
     if Project(name).exists:
         console.print(f"[red]A project named '{name}' already exists.[/red]")
         raise typer.Exit(1)
-    proj = Project.create(name, [c.resolve() for c in clips], text, lang, length)
+    proj = Project.create(name, [c.resolve() for c in clips], text, lang, length, video_type=vtype)
     p = proj.dir
     for cid, c in proj.meta()["clips"].items():
         console.print(f"  {cid}: {Path(c.get('photo') or c['path']).name}  {c['duration']:.1f}s  {c['display_w']}x{c['display_h']}"
@@ -165,7 +174,8 @@ def plan(name: str):
     from . import profile as style_profile
     from .project import LABEL_FIRST, Project
 
-    rev = _api_guard(make_plan, _index(p), d["brief"], d.get("target_len"), style_profile.prompt_text())
+    rev = _api_guard(make_plan, _index(p), d["brief"], d.get("target_len"), style_profile.prompt_text(),
+                     template=d.get("video_type"))
     result = rev.plan
     v = _store_plan(p, result, LABEL_FIRST)
     Project(name).add_chat("assistant", rev.reply, version=v.stem)
@@ -226,7 +236,7 @@ def revise(
     index = _index(p)
     proj.add_chat("user", instruction)
     rev = _api_guard(revise_plan, index, d["brief"], current, instruction, d.get("target_len"),
-                     history, style_profile.prompt_text())
+                     history, style_profile.prompt_text(), template=d.get("video_type"))
     console.print(f"\n[bold]Claude:[/bold] {rev.reply}")
     if not rev.changed:
         proj.add_chat("assistant", rev.reply, changed=False)
@@ -306,9 +316,10 @@ def make(
     music: Optional[Path] = typer.Option(None, "--music", "-m", exists=True),
     font: Optional[str] = typer.Option(None),
     whisper_model: Optional[str] = typer.Option(None),
+    video_type: Optional[str] = typer.Option(None, "--type", "-t", help="The kind of reel: one of your video types, by key or name"),
 ):
     """All in one: new + analyze + plan + render."""
-    new(name, clips, brief, brief_file, length, lang)
+    new(name, clips, brief, brief_file, length, lang, video_type)
     analyze(name, whisper_model)
     plan(name)
     render(name, music=music, font=font, out=None, music_volume=None)
@@ -326,7 +337,7 @@ def _print_plan(pl: EditPlan) -> None:
             s.look if s.look != "none" else "",
             f"→ {s.transition}" if s.transition != "cut" and i < len(pl.segments) else "",
         ) if x]
-        t.add_row(str(i), s.clip_id, f"{s.start:.2f}", f"{s.end:.2f}", s.role, s.reframe,
+        t.add_row(str(i), s.clip_id, f"{s.start:.2f}", f"{s.end:.2f}", s.role + (f" · {s.part}" if s.part else ""), s.reframe,
                   "✓" if s.keep_audio else "", ", ".join(fx), s.reason)
     console.print(t)
     for o in pl.overlays:

@@ -2,7 +2,8 @@
 
 Speaks just enough of the Messages API for reelcut: streamed (SSE) replies for the director
 calls and a plain JSON reply for the style-profile call. A first edit (a selection: what goes in,
-what stays out and why, and which take of a line said twice) and the openings come back as JSON;
+what stays out and why, and which take of a line said twice; with a video type in the request, the
+part of the type each piece serves) and the openings come back as JSON;
 a change to an edit comes back as tool calls (drop, edit_segments, add_layer, ...), and the
 request that follows them, with the tools' answers, gets the message for the creator. Run it,
 then start reelcut with
@@ -52,13 +53,26 @@ LEARNED = {"summary": "קצב מהיר, פתיחה בפנים, טקסט הוק �
 reviews = 0
 
 
+def video_parts(texts: list) -> list:
+    """The parts of the reel's video type, as reelcut lists them under "# Video type" ([] without one)."""
+    brief = next((t for t in texts if t.startswith("# Creator's brief")), "")
+    if "# Video type:" not in brief:
+        return []
+    block = brief.split("# Video type:", 1)[1].split("How to use it:", 1)[0]
+    return [re.sub(r" \(optional\)$", "", m.group(1)).split(": ", 1)[0] for m in re.finditer(r"^\d+\. (.+)$", block, re.M)]
+
+
 def answer(system: str, texts: list) -> dict:
-    """The JSON of a first edit, of the openings, or of the learned style."""
+    """The JSON of a first edit, of the openings, or of the learned style. With a video type, the opening serves its
+    first part and every other piece its second (for tips: the opening, then the tips; the summary is optional)."""
     if "editing fingerprint" in system:
         return LEARNED
     if any(t.startswith("# Three alternative openings") for t in texts):
         return HOOKS
-    return SELECTION
+    parts = video_parts(texts)
+    keep = [{**k, "part": (parts[0] if i == 0 else parts[min(1, len(parts) - 1)]) if parts else None}
+            for i, k in enumerate(SELECTION["keep"])]
+    return {**SELECTION, "keep": keep}
 
 
 def listed(texts: list) -> dict:

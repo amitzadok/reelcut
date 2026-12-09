@@ -211,6 +211,7 @@ const S = {
   addOver: false, brandImages: [], keepImages: false, // the raw-footage tool: a click puts footage over the picture; the images kept for every project
   brandSounds: [], keepSounds: false,                 // and the sounds (effects) kept for every project
   rec: null,                                         // a voice-over being recorded: {mr (the recorder), at (where in the reel it began), project}
+  templates: null,                                   // the creator's video types (templates.py), once loaded
 };
 
 window.addEventListener("hashchange", route);
@@ -281,6 +282,19 @@ function newProjectForm() {
   }
   add([]);
   const brief = h("textarea", { rows: 3, placeholder: "על מה הריל? למשל: הבוקר שלי בים, מהקפה הראשון ועד הגל הראשון. רגוע, ונגמר בקריאה לעקוב" });
+  // the kind of reel: one of the creator's types (its parts are shown under it), or none. The last choice is remembered.
+  let vtype = (() => { try { return localStorage.getItem(TYPE_KEY) || ""; } catch { return ""; } })();
+  const types = h("div", { class: "types", id: "types" });
+  const drawTypes = (list) => {
+    if (vtype && !list.some((t) => t.key === vtype)) vtype = "";
+    const pick = (k) => { vtype = k; try { localStorage.setItem(TYPE_KEY, k); } catch {} drawTypes(list); };
+    fill(types,
+      h("div", { class: "typechips", role: "radiogroup", "aria-label": "סוג הסרטון" }, h("span", { class: "small muted" }, "סוג הסרטון"),
+        [...list.map((t) => [t.key, t.name]), ["", "בלי תבנית"]].map(([k, n]) => h("button", {
+          type: "button", class: "pick" + (k === vtype ? " on" : ""), role: "radio", "aria-checked": String(k === vtype), "data-type": k, onclick: () => pick(k) }, n))),
+      partsLine(list.find((t) => t.key === vtype)));
+  };
+  loadTemplates(true).then(drawTypes);
   const length = h("select", { onchange: () => sayOpts() }, LENGTHS.map(([v, l]) => h("option", { value: v }, l)));
   const lang = h("select", { onchange: () => sayOpts() }, Object.entries(LANGS).map(([v, l]) => h("option", { value: v }, l)));
   const opts = h("div", { class: "opts", hidden: true },
@@ -302,6 +316,7 @@ function newProjectForm() {
     if (!brief.value.trim()) { brief.focus(); return toast("כתבו במשפט אחד על מה הריל", true); }
     const fd = new FormData();
     fd.append("brief", brief.value); fd.append("lang", lang.value); fd.append("start", "true");
+    if (vtype) fd.append("video_type", vtype);
     if (length.value) fd.append("length", length.value);
     files.forEach((f) => fd.append("files", f));
     const xhr = new XMLHttpRequest();
@@ -321,8 +336,120 @@ function newProjectForm() {
     xhr.onerror = () => failed("ההעלאה לא הצליחה: השרת לא עונה. בדקו שהוא עדיין רץ, ונסו שוב.");
     xhr.send(fd);
   } },
-    h("h1", {}, "מה צילמתם היום?"), drop, brief,
+    h("h1", {}, "מה צילמתם היום?"), drop, brief, types,
     h("div", { class: "startrow" }, submit, h("div", { class: "grow" }), optsBtn), opts, prog);
+}
+
+// ================================================================== video types (templates.py)
+// A type is a short template: the parts of a reel, in the order they play. The creator picks one for a new
+// reel; Claude builds the reel along it and says which part each piece serves.
+const TYPE_KEY = "reelcut.type";   // the type chosen last on the new-reel form, on this computer
+async function loadTemplates(force) {
+  if (!S.templates || force) {
+    try { S.templates = (await api("GET", "/api/templates")).templates; } catch (e) { S.templates = S.templates || []; }
+  }
+  return S.templates;
+}
+// the parts of a type in a line, in the order they play (an optional one in brackets)
+function partsLine(t) {
+  return h("div", { class: "typeparts small" },
+    t ? t.parts.map((p, k) => [k ? h("span", { class: "arrow" }, "←") : null,
+      h("span", { class: "tpart" + (p.required ? "" : " opt"), title: [p.about, p.required ? "" : "לא חובה"].filter(Boolean).join(" · ") },
+        p.required ? p.name : `(${p.name})`)])
+      : h("span", { class: "muted" }, "בלי תבנית: Claude יבנה את הסדר לבד, לפי הרעיון."));
+}
+// the reel's type, to change: Claude's next changes follow the new one, and "עריכה חדשה מאפס" rebuilds the reel by it
+function typeSelect() {
+  const cur = S.project.video_type, list = S.templates || [];
+  if (!S.templates) loadTemplates().then(() => { if (S.project) { renderTools(); renderDecisions(); } });
+  const opts = [["", "בלי תבנית"], ...list.map((t) => [t.key, t.name])];
+  if (cur && !list.some((t) => t.key === cur.key)) opts.push([cur.key, cur.name]);   // a type deleted since: still this reel's
+  return h("select", { class: "typesel", "aria-label": "סוג הסרטון", "data-k": "vtype", disabled: claudeBusy(), onchange: async (e) => {
+    const r = await putSettings({ video_type: e.target.value || null });
+    if (!r) { e.target.value = cur ? cur.key : ""; return; }
+    S.project.video_type = r.video_type;
+    toast(r.video_type ? `הסוג עכשיו ${r.video_type.name}. Claude יעבוד לפיו מעכשיו. ״עריכה חדשה מאפס״ בונה את הריל מחדש לפיו.` : "הריל בלי תבנית עכשיו.");
+    renderTools(); renderDecisions();
+  } }, opts.map(([k, n]) => h("option", { value: k, selected: (cur ? cur.key : "") === k }, n)));
+}
+// on the decisions page: the parts of the reel's type in order, how much of the reel each one has, and the
+// required ones with nothing in them. A click on a part plays the reel from its first piece and shows it.
+function partsStrip() {
+  const t = S.project.video_type, pl = S.plan;
+  const head = h("div", { class: "pshead" }, h("span", { class: "small muted" }, "סוג הסרטון"), typeSelect());
+  if (!t) return h("div", { class: "pstrip", id: "pstrip" }, head);
+  const tl = timeline(pl), names = t.parts.map((p) => p.name);
+  const loose = pl.segments.reduce((a, s, k) => a + (names.includes(s.part) ? 0 : tl[k].dur), 0);
+  return h("div", { class: "pstrip", id: "pstrip" }, head,
+    h("div", { class: "pparts" }, t.parts.map((p) => {
+      const sec = pl.segments.reduce((a, s, k) => a + (s.part === p.name ? tl[k].dur : 0), 0);
+      const k = pl.segments.findIndex((s) => s.part === p.name);
+      const state = k >= 0 ? "has" : p.required ? "missing" : "none";
+      const say = state === "has" ? "לחיצה מנגנת את הריל מהחלק הזה" : state === "missing" ? "חלק חובה שאין לו קטע בריל" : "לא חובה, ואין לו קטע בריל";
+      return h("button", { class: "ppart " + state, "data-part": p.name, disabled: k < 0, title: [p.about, say].filter(Boolean).join(" · "),
+        onclick: () => { setPlayhead(tl[k].start); showRowAt(tl[k].start + 0.01); } },
+      h("span", { class: "pname" }, p.name), h("span", { class: "psec" }, state === "has" ? secs(sec) : state === "missing" ? "חסר" : "אין"));
+    }),
+    loose > 0.05 ? h("span", { class: "ppart loose", title: "קטעים בריל שלא שייכים לאף חלק של התבנית" },
+      h("span", { class: "pname" }, "בלי חלק"), h("span", { class: "psec" }, secs(loose))) : null));
+}
+// the part of a piece in the reel, when it is one of the reel's type
+const partOf = (s) => (S.project.video_type && s.part && S.project.video_type.parts.some((p) => p.name === s.part) ? s.part : null);
+
+// the creator's types, on the style page: rename them, add, remove and move parts, add a type, go back to the default
+async function typesEditor(card) {
+  let data;
+  try { data = await api("GET", "/api/templates"); } catch (e) { return fill(card, h("h2", {}, "סוגי סרטונים"), h("p", {}, e.message)); }
+  let list = clone(data.templates), open = null;
+  const defs = data.defaults;
+  const flag = h("span", { class: "chip warn", hidden: true }, "לא נשמר");
+  const saveBtn = h("button", { class: "btn primary sm", id: "savetypes", disabled: true, onclick: async () => {
+    try {
+      const r = await api("PUT", "/api/templates", { templates: list });
+      list = clone(r.templates); S.templates = clone(r.templates);
+      saveBtn.disabled = true; flag.hidden = true; toast("הסוגים נשמרו"); draw();
+    } catch (e) { toast(e.message, true); }
+  } }, "שמירת הסוגים");
+  const touch = () => { saveBtn.disabled = false; flag.hidden = false; };
+  const change = () => { touch(); draw(); };
+  const move = (a, k, d) => { const [x] = a.splice(k, 1); a.splice(k + d, 0, x); };
+  const newName = () => { let n = "סוג חדש", k = 2; while (list.some((t) => t.name === n)) n = `סוג חדש ${k++}`; return n; };
+  const block = (t, i) => {
+    const isOpen = open === t.key, def = defs.find((d) => d.key === t.key);
+    return h("div", { class: "ttype" + (isOpen ? " open" : ""), "data-type": t.key },
+      h("button", { class: "tthead", "aria-expanded": String(isOpen), onclick: () => { open = isOpen ? null : t.key; draw(); } },
+        h("strong", {}, t.name || "בלי שם"), partsLine(t), h("span", { class: "small muted" }, isOpen ? "סגירה ▴" : "עריכה ▾")),
+      isOpen ? h("div", { class: "ttbody stack" },
+        h("label", { class: "field" }, "שם הסוג", h("input", { value: t.name, maxlength: 40, "data-k": "tname", oninput: (e) => { t.name = e.target.value; touch(); } })),
+        h("div", { class: "small muted" }, "החלקים, לפי הסדר שבו הם מופיעים בסרטון. החלק הראשון הוא הפתיחה."),
+        t.parts.map((p, k) => h("div", { class: "tpartrow", "data-part": k },
+          h("span", { class: "num" }, k + 1),
+          h("input", { value: p.name, maxlength: 40, placeholder: "שם החלק", "data-k": "pname", oninput: (e) => { p.name = e.target.value; touch(); } }),
+          h("input", { value: p.about, maxlength: 200, placeholder: "מה נכנס בו (לא חובה)", "data-k": "pabout", oninput: (e) => { p.about = e.target.value; touch(); } }),
+          h("label", { class: "tchk small", title: "כשאין לחלק חובה קטע בצילומים, הוא מסומן ״חסר״" },
+            h("input", { type: "checkbox", checked: p.required, "data-k": "preq", onchange: (e) => { p.required = e.target.checked; touch(); } }), "חובה"),
+          h("button", { class: "btn icon ghost", title: "להזיז למעלה", disabled: k === 0, onclick: () => { move(t.parts, k, -1); change(); } }, "↑"),
+          h("button", { class: "btn icon ghost", title: "להזיז למטה", disabled: k === t.parts.length - 1, onclick: () => { move(t.parts, k, 1); change(); } }, "↓"),
+          h("button", { class: "btn icon ghost danger", title: "מחיקת החלק", disabled: t.parts.length < 2, onclick: () => { t.parts.splice(k, 1); change(); } }, icon("x")))),
+        h("div", { class: "row" },
+          h("button", { class: "btn sm", "data-k": "addpart", disabled: t.parts.length >= 12, onclick: () => { t.parts.push({ name: "", about: "", required: true }); change(); } }, icon("plus"), "חלק"),
+          h("div", { class: "grow" }),
+          def ? h("button", { class: "btn sm ghost", "data-k": "reset", disabled: JSON.stringify(def) === JSON.stringify(t),
+            onclick: () => { list[i] = clone(def); change(); } }, "החזרה לברירת המחדל") : null,
+          h("button", { class: "btn sm ghost danger", "data-k": "deltype", disabled: list.length < 2,
+            onclick: () => { if (confirm(`למחוק את הסוג ״${t.name}״? רילים שכבר נוצרו בו לא משתנים.`)) { list.splice(i, 1); open = null; change(); } } }, "מחיקת הסוג"))) : null);
+  };
+  const draw = () => fill(card,
+    h("div", { class: "row" }, h("h2", { class: "grow" }, "סוגי סרטונים"), flag),
+    h("p", { class: "muted", style: { margin: 0 } }, "לכל סוג יש תבנית: החלקים של הסרטון, לפי הסדר. כשיוצרים ריל בוחרים סוג, ו-Claude בונה את הריל לפי החלקים ואומר מה חסר. שינוי כאן חל על רילים חדשים."),
+    list.map(block),
+    h("div", { class: "row" },
+      h("button", { class: "btn sm", id: "addtype", onclick: () => {
+        const t = { key: "t" + Date.now().toString(36), name: newName(), parts: [{ name: "פתיחה", about: "", required: true }] };
+        list.push(t); open = t.key; change();
+      } }, icon("plus"), "סוג חדש"),
+      h("div", { class: "grow" }), saveBtn));
+  draw();
 }
 
 // ================================================================== style profile page
@@ -333,6 +460,8 @@ async function renderStyle() {
   let prof;
   try { prof = await api("GET", "/api/profile"); } catch (e) { return toast(e.message, true); }
   const page = $(".page");
+  const typesCard = h("div", { class: "card stack", id: "typescard" }, h("h2", {}, "סוגי סרטונים"), h("div", { class: "muted" }, "טוען…"));
+  typesEditor(typesCard);
   const draw = () => {
     const summary = h("textarea", { rows: 3, value: prof.summary || "", placeholder: "עוד אין תיאור. הוא ייכתב אחרי הייצוא הראשון.", oninput: (e) => (prof.summary = e.target.value) });
     const newRule = h("input", { placeholder: "כלל משלכם, למשל: תמיד לפתוח בתקריב על הפנים" });
@@ -343,6 +472,7 @@ async function renderStyle() {
         sw("למידה מהעריכות שלי", prof.enabled !== false, (v) => { prof.enabled = v; })),
       h("p", { class: "muted", style: { margin: 0 } }, "אחרי כל ייצוא, Claude משווה בין העריכה שהציע לבין מה שאישרתם, ומעדכן כאן את הכללים. הם משמשים אותו בכל עריכה חדשה."),
       h("div", { class: "card stack" }, h("h2", {}, "הסגנון בקצרה"), summary),
+      typesCard,
       h("div", { class: "card" },
         h("div", { class: "row", style: { marginBottom: "6px" } }, h("h2", { class: "grow" }, "כללים"), h("span", { class: "small muted" }, `נלמדו מ-${(prof.learned || []).length} פרויקטים`)),
         (prof.rules || []).length ? prof.rules.map((r, i) => h("div", { class: "rule" },
@@ -680,7 +810,8 @@ async function loadDecisions() {
 // what a piece says about itself: its part in the reel, or why it is out
 function decWhy(it) {
   if (it.status === "in") {
-    const tag = it.layer != null ? h("span", { class: "tag", style: { color: "var(--broll)" } }, "מעל התמונה") : h("span", { class: "tag", style: { color: `var(--${it.role})` } }, ROLES[it.role] || "");
+    const tag = it.layer != null ? h("span", { class: "tag", style: { color: "var(--broll)" } }, "מעל התמונה")
+      : h("span", { class: "tag", style: { color: `var(--${it.role})` } }, partOf(it) || ROLES[it.role] || "");
     return [tag, it.reason ? ` · ${it.reason}` : null];
   }
   const undecided = it.by === "auto" && !it.kind;
@@ -753,6 +884,7 @@ function renderDecisions() {
     h("div", { class: "ihead" }, h("h2", {}, pl.title || "הסרטון"),
       h("span", { class: "chip", id: "declen" }, `${secs(totalDur(pl))} · ${pl.segments.length} קטעים`)),
     pl.concept ? h("p", { class: "concept", title: pl.concept }, pl.concept) : null,
+    partsStrip(),
     h("div", { class: "deccount", id: "deccount" },
       h("span", { class: "chip in" }, `${c.in} בפנים`),
       h("span", { class: "chip out" }, `${c.out} בחוץ`),
@@ -850,7 +982,7 @@ function renderReelBar() {
     h("div", { class: "rbtrack", id: "rbtrack", onpointerdown: reelBarPointer },
       pl.segments.map((s, k) => h("div", { class: "rbseg" + (k === S.nowSeg ? " now" : ""), "data-seg": k,
         style: { left: X(tl[k].start), width: `calc(${X(tl[k].dur)} - 1px)`, background: `var(--${s.role})` },
-        title: `${k + 1}. ${ROLES[s.role] || ""}` + (said(s) ? ` · ״${said(s).slice(0, 90)}״` : "") })),
+        title: `${k + 1}. ${partOf(s) || ROLES[s.role] || ""}` + (said(s) ? ` · ״${said(s).slice(0, 90)}״` : "") })),
       n && n.mark ? h("div", { class: "rbmark" + (n.fresh ? " fresh" : ""), id: "rbmark", style: { left: X(n.mark[0]), width: X(Math.max(0.15, n.mark[1] - n.mark[0])) } }) : null,
       n && n.cut != null ? h("div", { class: "rbcut" + (n.fresh ? " fresh" : ""), id: "rbcut", style: { left: X(n.cut) } }) : null,
       h("div", { class: "rbph", id: "rbph", style: { left: X(S.playhead) } })),
@@ -1744,6 +1876,7 @@ function projectTool() {
     h("div", { class: "field" }, "שם הריל", h("input", { "data-k": "title", value: d.title, oninput: (e) => (d.title = e.target.value) })),
     h("div", { class: "field" }, "על מה הסרטון", h("textarea", { rows: 5, "data-k": "brief", value: d.brief, oninput: (e) => (d.brief = e.target.value) })),
     h("div", { class: "field" }, "אורך רצוי (שניות)", h("input", { type: "number", min: 5, max: 90, "data-k": "len", value: d.len, placeholder: "לפי שיקול דעתו של Claude", oninput: (e) => (d.len = e.target.value) })),
+    h("div", { class: "field" }, "סוג הסרטון", typeSelect(), partsLine(p.video_type)),
     h("div", { class: "row" },
       h("button", { class: "btn sm", onclick: async () => {
         if (await putSettings({ title: d.title, brief: d.brief, target_len: d.len ? +d.len : null }, "נשמר")) { S.draft.settings = null; await refreshMeta(); renderTop(); }

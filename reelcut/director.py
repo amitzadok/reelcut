@@ -14,7 +14,7 @@ from typing import Callable, Dict, List, Optional
 
 import anthropic
 
-from . import decisions
+from . import decisions, templates
 from .analyze import index_as_text
 from .edits import PHOTO_ZOOM, TOOLS, Editor, fit_layer, moment, on_screen, snap_cuts, tidy_segment
 from .plan import (DROP_KINDS, LAYER_MIN, MAX_LAYERS, MAX_SOUNDS, Dropped, EditPlan, HookIdeas, HookOption, HookOptions,
@@ -162,14 +162,15 @@ def _footage_blocks(index: dict) -> List[dict]:
 
 
 def _brief_text(brief: str, target_len: Optional[float], images: Optional[List[str]] = None,
-                sounds: Optional[Dict[str, float]] = None) -> str:
+                sounds: Optional[Dict[str, float]] = None, template: Optional[dict] = None) -> str:
     length = f"Target length: about {target_len:.0f} seconds." if target_len else (
         "Target length: whatever serves the idea best, usually 15-45 seconds."
     )
     pics = ("\n\nUploaded images (for `layers` of kind \"image\", only when the creator asks): " + ", ".join(images)) if images else ""
     heard = ("\n\nUploaded sounds (for `sounds`, only when the creator asks): "
              + ", ".join(f"{n} ({d:.1f}s)" for n, d in sounds.items())) if sounds else ""
-    return f"# Creator's brief\n\n{brief}\n\n{length}{pics}{heard}"
+    kind = ("\n\n" + templates.prompt_text(template)) if template else ""
+    return f"# Creator's brief\n\n{brief}\n\n{length}{pics}{heard}{kind}"
 
 
 def _system(profile_text: str, text: str = SYSTEM) -> List[dict]:
@@ -281,14 +282,15 @@ def _revision(reply: str, editor: Editor, plan: EditPlan, index: dict, images: O
 
 
 def plan_from(sel: Selection, index: dict, images: Optional[List[str]] = None,
-              sounds: Optional[Dict[str, float]] = None) -> EditPlan:
+              sounds: Optional[Dict[str, float]] = None, template: Optional[dict] = None) -> EditPlan:
     """The edit plan of Claude's choice of moments: its pieces in order, with every polish field at its
     default (cuts, no texts, no music points, no subtitles: most reels are finished in CapCut, which makes
     its own; they are one switch away in the polish), and the cover frame in the middle of the opening.
-    Then the decisions are made whole."""
+    Then the decisions are made whole. A part of the video type is kept only when it is one of `template`'s."""
     clips = index["clips"]
-    segs = [Segment(clip_id=k.clip_id, start=k.start, end=k.end, role=k.role, reframe=k.reframe,
-                    keep_audio=k.keep_audio and bool(clips.get(k.clip_id, {}).get("has_audio", True)),
+    parts = templates.part_names(template)
+    segs = [Segment(clip_id=k.clip_id, start=k.start, end=k.end, role=k.role, part=templates.known(k.part, parts),
+                    reframe=k.reframe, keep_audio=k.keep_audio and bool(clips.get(k.clip_id, {}).get("has_audio", True)),
                     speed=1.0, reason=k.reason) for k in sel.keep]
     dropped = [Dropped(clip_id=d.clip_id, start=d.start, end=d.end, kind=d.kind, reason=d.reason, uncertain=d.uncertain, by="claude")
                for d in sel.dropped]
@@ -304,16 +306,17 @@ def plan_from(sel: Selection, index: dict, images: Optional[List[str]] = None,
 
 def make_plan(index: dict, brief: str, target_len: Optional[float] = None, profile_text: str = "",
               progress: Optional[Callable[[str], None]] = None, images: Optional[List[str]] = None,
-              sounds: Optional[Dict[str, float]] = None) -> Revision:
+              sounds: Optional[Dict[str, float]] = None, template: Optional[dict] = None) -> Revision:
+    """The first edit. `template`: the reel's video type (templates.py), or None."""
     content = _footage_blocks(index) + [
-        {"type": "text", "text": _brief_text(brief, target_len, images, sounds)},
+        {"type": "text", "text": _brief_text(brief, target_len, images, sounds, template)},
         {"type": "text", "text": (
             "Choose the moments: what goes into the reel, in order, and what of the footage stays out and why. In `reply`, "
             "tell the creator in one or two short sentences what story you built; mention weak or missing footage only if "
             "they need to do something about it.")},
     ]
     sel: Selection = _call(content, profile_text, fmt=Selection, progress=progress)
-    plan = plan_from(sel, index, images=images, sounds=sounds)
+    plan = plan_from(sel, index, images=images, sounds=sounds, template=template)
     if not plan.segments:
         raise RuntimeError("Claude did not choose any moment of the footage that exists.")
     return Revision(reply=sel.reply, changed=True, plan=plan)
@@ -333,12 +336,12 @@ EDIT_HEADING = "# The edit as it is now"
 def revise_plan(index: dict, brief: str, plan: EditPlan, instruction: str, target_len: Optional[float] = None,
                 chat: Optional[List[dict]] = None, profile_text: str = "",
                 progress: Optional[Callable[[str], None]] = None, images: Optional[List[str]] = None,
-                sounds: Optional[Dict[str, float]] = None) -> Revision:
+                sounds: Optional[Dict[str, float]] = None, template: Optional[dict] = None) -> Revision:
     """Claude answers the creator's message: with operations on the edit when it asks for a change
     (only what they name changes), with words alone when it is a question."""
-    editor = Editor(plan, index, images, sounds)
+    editor = Editor(plan, index, images, sounds, parts=templates.part_names(template))
     content = _footage_blocks(index) + [
-        {"type": "text", "text": _brief_text(brief, target_len, images, sounds)},
+        {"type": "text", "text": _brief_text(brief, target_len, images, sounds, template)},
     ]
     if chat:
         content.append({"type": "text", "text": "# Conversation so far\n\n" + _chat_text(chat)})
@@ -364,6 +367,8 @@ Check the choice of moments like a senior editor before it goes to the creator:
 - The story: does anything drag, repeat or stray from the idea? Does the ending land? Is a moment the story needs
   among the dropped stretches?
 - Takes: is the take in the reel the best one of each line said more than once?
+- The video type, when there is one: does each piece serve its part, in the template's order? A required part with
+  nothing in it that the footage (also what was dropped) could fill?
 - Shots: blurry, dark, or a weak frame? Trim, drop or replace them using the footage index.
 - Framing: is the subject cut off or off-centre after the crop? Fix with `reframe` (left/center/right/auto), or "fit"
   when what matters is wider than the vertical frame.
@@ -376,11 +381,11 @@ short sentences what you fixed. If the edit is good as it is, call no tool and s
 def review_plan(index: dict, brief: str, plan: EditPlan, sheets: List[str], target_len: Optional[float] = None,
                 profile_text: str = "", progress: Optional[Callable[[str], None]] = None,
                 images: Optional[List[str]] = None,
-                sounds: Optional[Dict[str, float]] = None) -> Revision:
+                sounds: Optional[Dict[str, float]] = None, template: Optional[dict] = None) -> Revision:
     """Claude looks at frames of the rendered preview and fixes what does not work on screen."""
-    editor = Editor(plan, index, images, sounds)
+    editor = Editor(plan, index, images, sounds, parts=templates.part_names(template))
     content = _footage_blocks(index) + [
-        {"type": "text", "text": _brief_text(brief, target_len, images, sounds)},
+        {"type": "text", "text": _brief_text(brief, target_len, images, sounds, template)},
         {"type": "text", "text": EDIT_HEADING + "\n\n" + editor.listing()},
         {"type": "text", "text": "# Frames of the rendered preview"},
     ]
@@ -404,12 +409,15 @@ current opening (the leading 'hook' segments) and nothing else; the rest of the 
 
 
 def hook_options(index: dict, brief: str, plan: EditPlan, target_len: Optional[float] = None,
-                 profile_text: str = "", progress: Optional[Callable[[str], None]] = None) -> HookOptions:
+                 profile_text: str = "", progress: Optional[Callable[[str], None]] = None,
+                 template: Optional[dict] = None) -> HookOptions:
     """Three other openings, for the creator to choose from. Claude names the pieces; the code makes
-    them opening shots (with the polish at its defaults) and the hook text."""
+    them opening shots (with the polish at its defaults) and the hook text. With a video type, they
+    are its first part."""
+    parts = templates.part_names(template)
     content = _footage_blocks(index) + [
-        {"type": "text", "text": _brief_text(brief, target_len)},
-        {"type": "text", "text": EDIT_HEADING + "\n\n" + Editor(plan, index).listing()},
+        {"type": "text", "text": _brief_text(brief, target_len, template=template)},
+        {"type": "text", "text": EDIT_HEADING + "\n\n" + Editor(plan, index, parts=parts).listing()},
         {"type": "text", "text": HOOKS_BRIEF},
     ]
     res: HookIdeas = _call(content, profile_text, fmt=HookIdeas, effort="medium", progress=progress)
@@ -424,6 +432,7 @@ def hook_options(index: dict, brief: str, plan: EditPlan, target_len: Optional[f
         head = probe.segments[:2]
         for seg in head:
             seg.role = "hook"
+            seg.part = parts[0] if parts else None
         text = " ".join(idea.text.split())
         length = sum(seg.out_duration() for seg in head)
         overlay = TextOverlay(text=text, start=0.0, end=round(max(0.8, min(2.5, length)), 2), position="top",

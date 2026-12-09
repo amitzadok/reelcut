@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .. import audio, decisions, media, perfcsv, proxy
+from .. import audio, decisions, media, perfcsv, proxy, templates
 from .. import profile as style_profile
 from ..captions import clean_style
 from ..plan import EditPlan, HookOption, Segment
@@ -291,12 +291,17 @@ def create_project(
     length: Optional[float] = Form(None),
     lang: str = Form("he"),
     start: bool = Form(False),
+    video_type: Optional[str] = Form(None),
 ):
     """A new project. Without a name, its folder is named by the date and the screen shows a title
     taken from the idea (Claude's name for the reel replaces it after the first edit). With start, the
-    reel starts being made at once (see run_make): the page may be closed while it is."""
+    reel starts being made at once (see run_make): the page may be closed while it is. `video_type`: the
+    key of one of the creator's types; the project keeps a copy of its template."""
     if not brief.strip():
         raise HTTPException(400, "כתבו במשפט אחד על מה הריל")
+    vtype = templates.find(video_type) if video_type else None
+    if video_type and vtype is None:
+        raise HTTPException(400, "סוג הסרטון לא נמצא")
     for up in files:
         if Path(up.filename or "").suffix.lower() not in VIDEO_EXT | media.PHOTO_EXT:
             raise HTTPException(400, f"הקובץ {up.filename} הוא לא סרטון או תמונה שאפשר לקרוא. אפשר להעלות MP4, MOV, JPEG, PNG או HEIC.")
@@ -310,7 +315,7 @@ def create_project(
         p = Project(_new_name())
     try:
         saved = [_save_upload(up, p.dir / "media") for up in files]
-        Project.create(p.name, saved, brief.strip(), lang, length or None)
+        Project.create(p.name, saved, brief.strip(), lang, length or None, video_type=vtype)
         if not name:
             with p.edit_meta() as m:
                 m["title"], m["title_auto"] = title_from_brief(brief), True
@@ -337,6 +342,7 @@ def project_detail(name: str):
         **_summary(p),
         "language": m.get("language", "he"),
         "target_len": m.get("target_len"),
+        "video_type": m.get("video_type"),
         "music": Path(m["music"]).name if m.get("music") else None,
         "use_music": m.get("use_music", True),
         "music_volume": p.music_volume(),
@@ -379,6 +385,7 @@ class SettingsIn(BaseModel):
     music_volume: Optional[float] = Field(default=None, ge=0, le=1)
     review: Optional[bool] = None
     style: Optional[dict] = None
+    video_type: Optional[str] = None   # the key of one of the creator's types; "" or null: none
 
 
 @app.put("/api/projects/{name}/settings")
@@ -386,6 +393,9 @@ def update_settings(name: str, body: SettingsIn):
     """Only the fields that were sent change."""
     p = get_project(name)
     sent = body.model_fields_set
+    vtype = templates.find(body.video_type) if body.video_type else None
+    if "video_type" in sent and body.video_type and vtype is None:
+        raise HTTPException(400, "סוג הסרטון לא נמצא")
     with p.edit_meta() as m:
         if body.title and body.title.strip():
             m["title"], m["title_auto"] = body.title.strip()[:80], False   # named by the creator: Claude no longer names it
@@ -393,6 +403,8 @@ def update_settings(name: str, body: SettingsIn):
             m["brief"] = body.brief.strip()
         if "target_len" in sent:
             m["target_len"] = body.target_len or None
+        if "video_type" in sent:   # a copy of the template as it is now; Claude's next changes follow it
+            m["video_type"] = vtype
         if body.use_music is not None:
             m["use_music"] = body.use_music
         if body.music_volume is not None:
@@ -406,7 +418,7 @@ def update_settings(name: str, body: SettingsIn):
         if body.style is not None:
             st = clean_style(body.style, body.style.get("font") or m.get("font") or "Arial")
             m["style"], m["font"] = st, st["font"]
-    return {"ok": True, "style": p.style(), "render_key": p.render_key()}
+    return {"ok": True, "style": p.style(), "render_key": p.render_key(), "video_type": p.meta().get("video_type")}
 
 
 @app.post("/api/projects/{name}/photos")
@@ -648,7 +660,8 @@ def decide(name: str, body: DecideIn):
         raise HTTPException(400, "עוד אין עריכה")
     _no_claude_edit_running(name)
     idx = p.index()
-    ed = Editor(plan, idx, list(p.images()), p.sound_lengths(), by="creator")
+    ed = Editor(plan, idx, list(p.images()), p.sound_lengths(), by="creator",
+                parts=templates.part_names(p.meta().get("video_type")))
     if body.op in ("out", "in") and (body.clip_id not in idx["clips"] or body.start is None or body.end is None):
         raise HTTPException(400, "חסר איזה קטע")
     if body.op == "out":
@@ -1232,7 +1245,8 @@ def _review(p: Project, job: Job, auto: bool) -> None:
     job.log("Claude צופה בתצוגה המקדימה ובודק את העריכה…")
     sheets = preview_sheets(p.output(True), plan, p.dir / "work" / "review")
     rev = review_plan(p.index(), m["brief"], plan, sheets, m.get("target_len"),
-                      style_profile.prompt_text(), progress=_claude_progress(job), images=list(p.images()), sounds=p.sound_lengths())
+                      style_profile.prompt_text(), progress=_claude_progress(job), images=list(p.images()), sounds=p.sound_lengths(),
+                      template=m.get("video_type"))
     if not rev.changed:
         p.add_chat("assistant", rev.reply, changed=False, review=True)
         job.log("הבדיקה לא מצאה מה לתקן")
@@ -1253,7 +1267,8 @@ def _first_edit(p: Project, job: Job) -> None:
     job.log("Claude צופה בחומר ומתכנן את העריכה…")
     try:
         rev = make_plan(p.index(), m["brief"], m.get("target_len"), style_profile.prompt_text(),
-                        progress=_claude_progress(job), images=list(p.images()), sounds=p.sound_lengths())
+                        progress=_claude_progress(job), images=list(p.images()), sounds=p.sound_lengths(),
+                        template=m.get("video_type"))
     except Exception as e:
         p.add_chat("assistant", "לא הצלחתי לבנות עריכה: " + friendly_error(e), error=True)
         raise
@@ -1320,7 +1335,7 @@ def run_revise(name: str, body: ReviseIn):
         try:
             rev = revise_plan(p.index(), m["brief"], current, instruction, m.get("target_len"),
                               chat=history, profile_text=style_profile.prompt_text(), progress=_claude_progress(job),
-                              images=list(p.images()), sounds=p.sound_lengths())
+                              images=list(p.images()), sounds=p.sound_lengths(), template=m.get("video_type"))
         except Exception as e:
             p.add_chat("assistant", "נתקלתי בבעיה ולא שיניתי כלום: " + friendly_error(e), error=True)
             raise
@@ -1362,7 +1377,7 @@ def run_hooks(name: str):
         job.log("Claude מחפש בחומר שלוש פתיחות אחרות…")
         try:
             res = hook_options(p.index(), m["brief"], plan, m.get("target_len"), style_profile.prompt_text(),
-                               progress=_claude_progress(job))
+                               progress=_claude_progress(job), template=m.get("video_type"))
             if not res.options:
                 raise RuntimeError("לא מצאתי בחומר פתיחות חלופיות טובות.")
         except Exception as e:
@@ -1515,6 +1530,29 @@ def put_profile(body: ProfileIn):
         prof["rules"] = [r.model_dump() for r in body.rules if r.text.strip()]
         style_profile.save(prof)
     return prof
+
+
+class TemplatesIn(BaseModel):
+    templates: List[dict]
+
+
+@app.get("/api/templates")
+def get_templates():
+    """The creator's video types, and the four every creator starts from (to go back to one)."""
+    return {"templates": templates.all_templates(), "defaults": templates.defaults()}
+
+
+@app.put("/api/templates")
+def put_templates(body: TemplatesIn):
+    with _learn_lock:
+        try:
+            saved = templates.save_all(body.templates)
+        except ValueError as e:   # pydantic's ValidationError is one
+            why = str(e)
+            raise HTTPException(400, "לשני סוגים יש אותו מזהה" if "same key" in why else "לשני סוגים יש אותו שם" if "same name" in why
+                                else "צריך לפחות סוג אחד" if "no types" in why
+                                else "לכל סוג ולכל חלק צריך שם משלו, ולכל סוג לפחות חלק אחד") from e
+    return {"templates": saved, "defaults": templates.defaults()}
 
 
 class BrandIn(BaseModel):

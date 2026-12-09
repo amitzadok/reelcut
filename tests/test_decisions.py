@@ -222,10 +222,10 @@ def test_another_take_goes_in_where_the_first_was(index):
 def test_the_first_edit_is_a_choice_of_moments(index, monkeypatch):
     sel = Selection(
         reply="בניתי", title="בוקר", concept="איך עורכים", notes="", ig_caption="נסו", hashtags=["רילז"],
-        keep=[Keep(clip_id="c1", start=4.75, end=6.35, role="hook", reframe="auto", keep_audio=True, reason="שורה חזקה"),
-              Keep(clip_id="c2", start=1.0, end=3.0, role="broll", reframe="center", keep_audio=True, reason="ים"),
-              Keep(clip_id="c1", start=0.45, end=2.03, role="payoff", reframe="left", keep_audio=True, reason="סיום"),
-              Keep(clip_id="c9", start=0, end=1, role="beat", reframe="auto", keep_audio=True, reason="לא קיים")],
+        keep=[Keep(clip_id="c1", start=4.75, end=6.35, role="hook", reframe="auto", keep_audio=True, part=None, reason="שורה חזקה"),
+              Keep(clip_id="c2", start=1.0, end=3.0, role="broll", reframe="center", keep_audio=True, part=None, reason="ים"),
+              Keep(clip_id="c1", start=0.45, end=2.03, role="payoff", reframe="left", keep_audio=True, part=None, reason="סיום"),
+              Keep(clip_id="c9", start=0, end=1, role="beat", reframe="auto", keep_audio=True, part=None, reason="לא קיים")],
         dropped=[Drop(clip_id="c1", start=2.05, end=2.35, kind="filler", reason="אה", uncertain=False),
                  Drop(clip_id="c1", start=2.35, end=3.68, kind="off_topic", reason="הקדמה", uncertain=True)],
         takes=[TakeChoice(line="שלום", takes=[Take(clip_id="c1", start=0.45, end=1.55), Take(clip_id="c1", start=4.75, end=6.38)],

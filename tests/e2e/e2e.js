@@ -75,6 +75,15 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   check('the new project form takes photos with the footage, and names them as photos', chosen.length === 3 && chosen[1].includes('photo.jpg') && chosen[1].includes('תמונה'), JSON.stringify(chosen));
   await page.locator('.drop .chip:has-text("photo.jpg") a').click();   // this reel starts from the two videos; a photo is added to it later
   check('a file can be taken out of the list', (await page.locator('.drop .chip').count()) === 2);
+  // the kind of reel: the four types every creator starts with, and none
+  await page.waitForSelector('#types .pick');
+  const typeChips = await page.locator('#types .pick').allInnerTexts();
+  check('the form offers the video types, and a reel without one', typeChips.join('|') === 'סקירה|טיפים|סיפור|פתיחת קופסה|בלי תבנית', typeChips.join('|'));
+  check('with none picked at first', (await page.locator('#types .pick.on').innerText()) === 'בלי תבנית');
+  await page.click('#types .pick[data-type="tips"]');
+  const tipParts = await page.locator('#types .typeparts').innerText();
+  check('a type picked shows its parts, in order', (await page.locator('#types .pick.on').innerText()) === 'טיפים'
+    && /פתיחה.*הטיפים.*\(סיכום\)/.test(tipParts.replace(/\n/g, ' ')), tipParts);
   await shot('01-home');
   await page.click('button[type=submit]');
   // one button: the footage is looked through, and Claude edits and reviews, with no other click
@@ -94,6 +103,9 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   check('automatic review answered in the chat', (await page.locator('.msg.ai').count()) === 2 && (await page.locator('.msg.ai .chip:has-text("בדיקה")').count()) === 1);
   check('review fix became its own version', p.versions.length === 2 && p.versions[1].label === 'תיקונים אחרי בדיקה', JSON.stringify(p.versions.map((v) => v.label)));
   check('review fix is in the plan', p.plan.segments[1].reframe === 'right');
+  check('the reel keeps a copy of its type', !!p.video_type && p.video_type.key === 'tips' && p.video_type.parts.length === 3, JSON.stringify(p.video_type));
+  check('Claude says which part of the type each piece serves', JSON.stringify(p.plan.segments.map((s) => s.part)) === '["פתיחה","הטיפים","הטיפים"]',
+    JSON.stringify(p.plan.segments.map((s) => s.part)));
   check('the first edit is a choice of moments, with no polish', !p.plan.overlays.length && !p.plan.layers.length && !p.plan.sounds.length
     && p.plan.segments.every((s) => s.zoom === 'none' && s.look === 'none' && s.speed === 1) && p.plan.captions === false,
     JSON.stringify(p.plan.segments.map((s) => [s.transition, s.zoom, s.look])));
@@ -118,7 +130,15 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
     JSON.stringify(quiet));
   const inRows = R.filter((r) => r.status === 'in' && r.unit === 'speech');
   check('what is in the reel says its part in it and why', inRows.some((r) => r.say.includes('שלום לכולם') && r.why.includes('פתיחה') && r.why.includes('פנייה לצופים'))
-    && inRows.some((r) => r.say.includes('לכם איך') && r.why.includes('שיא') && r.why.includes('המשפט המרכזי')), JSON.stringify(inRows));
+    && inRows.some((r) => r.say.includes('לכם איך') && r.why.includes('הטיפים') && r.why.includes('המשפט המרכזי')), JSON.stringify(inRows));
+  // the parts of the type, in order: how much of the reel each one has; the optional summary has none
+  const strip = () => page.locator('#pstrip .ppart').evaluateAll((els) => els.map((e) => ({ part: e.dataset.part || '', cls: e.className, text: e.innerText.replace(/\n/g, ' ') })));
+  let PS = await strip();
+  check('above the list, the parts of the type in order, with the seconds of each', PS.length === 3 && PS[0].part === 'פתיחה' && PS[0].cls.includes('has')
+    && PS[1].part === 'הטיפים' && /\d/.test(PS[1].text) && PS[2].part === 'סיכום' && PS[2].cls.includes('none') && PS[2].text.includes('אין'), JSON.stringify(PS));
+  await page.locator('#pstrip .ppart[data-part="הטיפים"]').click();
+  const tipsAt = await page.evaluate(() => RC.timeline(S.plan)[1].start);
+  check('a click on a part moves the reel to its first piece', Math.abs((await page.evaluate(() => S.playhead)) - tipsAt) < 0.05);
   check('nothing of the speech is left without a decision', R.filter((r) => r.unit === 'speech').every((r) => r.why.trim().length > 0));
   const sceneRow = R.find((r) => r.clip === 'c2');
   check('a shot without speech is a picture in the same list', !!sceneRow && sceneRow.unit === 'scene' && sceneRow.status === 'in'
@@ -192,6 +212,8 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   const outRow = R.find((r) => r.say.includes('שלום לכולם'));
   check('a click takes a piece out of the reel, marked as taken out by the creator', p.plan.segments.length === 2 && !!outRow && outRow.status === 'out'
     && outRow.why.includes('הוצא על ידך') && p.plan.dropped.some((d) => d.by === 'creator'), JSON.stringify(outRow));
+  PS = await strip();
+  check('without its opening, the reel shows the opening as missing', PS[0].part === 'פתיחה' && PS[0].cls.includes('missing') && PS[0].text.includes('חסר'), JSON.stringify(PS));
   B = await bar();
   check('the note says it went out and how much shorter the reel is, and the bar marks where', B.note.includes('הוצא מהריל') && B.note.includes('התקצר') && B.cut && B.segs === 2,
     JSON.stringify(B));
@@ -203,6 +225,8 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await decided();
   p = await project();
   check('and a second click puts it back where it was', segsNow(p.plan) === segs0, `${segs0} -> ${segsNow(p.plan)}`);
+  PS = await strip();
+  check('as the opening of the type again', p.plan.segments[0].part === 'פתיחה' && PS[0].cls.includes('has'), JSON.stringify(PS));
   // the other take
   await page.locator('.dtake:not(.in)').click();
   await decided();
@@ -588,7 +612,8 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await box0.locator('.wplus').click();
   await page.keyboard.type('חברים');
   await page.keyboard.press('Enter');
-  await page.waitForFunction(() => [...document.querySelectorAll('.wedit .wd.added')].some((e) => e.value === 'חברים'));
+  // (the box it was typed in has the same look: wait for the list of words that came back with it)
+  await page.waitForFunction(() => [...document.querySelectorAll('.wedit .wbox:not(.wnew) .wd.added')].some((e) => e.value === 'חברים'));
   idx = await get(`/api/projects/${NAME}/index`);
   const nw = idx.clips.c1.words[1];
   check('+ adds a word after the word, in the second half of its time', nw.word === 'חברים' && nw.added
@@ -1894,14 +1919,56 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await page.waitForTimeout(500);
   const prof = await get('/api/profile');
   check('my own rule is kept, and so is the brand kit', prof.rules.some((r) => r.source === 'user') && !!prof.brand);
+  // the video types: a part renamed, one added and moved up, one made optional; a type added; one back to its default
+  const review = page.locator('.ttype[data-type="review"]');
+  await review.locator('.tthead').click();
+  await review.locator('[data-part="2"] [data-k="pname"]').fill('מה אהבתי');
+  await review.locator('[data-k="addpart"]').click();
+  await review.locator('[data-part="5"] [data-k="pname"]').fill('מחיר');
+  await review.locator('[data-part="5"] [data-k="pabout"]').fill('כמה זה עולה');
+  await review.locator('[data-part="5"] button[title="להזיז למעלה"]').click();
+  await review.locator('[data-part="1"] [data-k="preq"]').uncheck();
+  await page.click('#addtype');
+  await page.locator('.ttype.open [data-k="tname"]').fill('ולוג');
+  await page.click('#savetypes');
+  await page.waitForSelector('#toast:has-text("הסוגים נשמרו")');
+  let T = (await get('/api/templates')).templates;
+  const rv = T.find((t) => t.key === 'review');
+  check('the types are edited and saved', JSON.stringify(rv.parts.map((x) => x.name)) === '["פתיחה","מה זה","מה אהבתי","מה פחות טוב","מחיר","שורה תחתונה"]'
+    && rv.parts[4].about === 'כמה זה עולה' && rv.parts[1].required === false && T.length === 5 && T[4].name === 'ולוג', JSON.stringify(T.map((t) => [t.name, t.parts.map((x) => x.name)])));
+  await page.locator('.ttype[data-type="review"] .tthead').click();
+  await page.locator('.ttype[data-type="review"] [data-k="reset"]').click();
+  await page.locator('.ttype:has-text("ולוג") .tthead').click();
+  await page.locator('.ttype.open [data-k="deltype"]').click();   // the page says yes to the question
+  await page.click('#savetypes');
+  await page.waitForSelector('#toast:has-text("הסוגים נשמרו")');
+  T = (await get('/api/templates')).templates;
+  check('a type goes back to its default, and a type can be deleted', T.length === 4
+    && JSON.stringify(T.find((t) => t.key === 'review')) === JSON.stringify((await get('/api/templates')).defaults[0]), JSON.stringify(T.map((t) => t.name)));
+  const bad = await page.request.put(BASE + '/api/templates', { data: { templates: [{ key: 'x', name: 'x', parts: [] }] } });
+  check('a type without parts is refused', bad.status() === 400);
   await shot('14-style');
   await page.goto(BASE + '/');
   await page.waitForSelector('.pcard');
+  await page.waitForSelector('#types .pick.on');
+  check('the form remembers the type picked last', (await page.locator('#types .pick.on').innerText()) === 'טיפים');
 
   // ---------------------------------------------------------------- the windows can be resized, the timeline most of all
   await page.goto(`${BASE}/#/p/${NAME}`);
   await page.waitForSelector('#dec .dp');
   check('a reel opens on its decisions', (await page.locator('#tab-decide.on').count()) === 1);
+  // the reel's type can be changed: without one there are no parts, and each piece says its part in the story again
+  await page.waitForSelector('#pstrip select option[value="tips"]', { state: 'attached' });
+  await page.selectOption('#pstrip select', '');
+  await page.waitForFunction(() => !S.project.video_type && !document.querySelector('#pstrip .ppart'));
+  check('a reel without a type: no parts above the list', (await get(`/api/projects/${NAME}`)).video_type === null);
+  const tags = await page.locator('#dec .dp.in .why .tag').allInnerTexts();
+  check('and the pieces say their part in the story', tags.length > 0 && await page.evaluate((t) => t.every((x) => Object.values(ROLES).includes(x) || x === 'מעל התמונה'), tags),
+    JSON.stringify(tags));
+  await page.selectOption('#pstrip select', 'tips');
+  await page.waitForSelector('#pstrip .ppart[data-part="פתיחה"]');
+  check('and back to tips, with its parts as they were', (await get(`/api/projects/${NAME}`)).video_type.key === 'tips'
+    && (await page.locator('#pstrip .ppart.has').count()) >= 2);
   await page.click('#tab-polish');
   await page.waitForSelector('.tclip');
   const size = (sel) => page.evaluate((q) => { const r = document.querySelector(q).getBoundingClientRect(); return [r.width, r.height]; }, sel);

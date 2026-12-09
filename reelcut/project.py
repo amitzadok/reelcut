@@ -59,13 +59,15 @@ class Project:
 
     @classmethod
     def create(cls, name: str, clips: List[Path], brief: str, language: str = "he",
-               target_len: Optional[float] = None) -> "Project":
+               target_len: Optional[float] = None, video_type: Optional[dict] = None) -> "Project":
+        """`video_type`: a copy of the creator's template for the kind of reel (templates.py), or None."""
         p = cls(name)
         p.dir.mkdir(parents=True, exist_ok=True)
         info = {f"c{i}": p.clip_info(f"c{i}", Path(c)) for i, c in enumerate(clips, 1)}
         from . import profile as style_profile
 
-        meta = {"name": name, "brief": brief, "language": language, "target_len": target_len, "clips": info}
+        meta = {"name": name, "brief": brief, "language": language, "target_len": target_len, "video_type": video_type,
+                "clips": info}
         brand = style_profile.load().get("brand")
         if brand:  # the creator's saved look becomes the starting point of every new project
             meta["style"] = brand
@@ -194,7 +196,7 @@ class Project:
         m = self.meta()
         d = plan.model_dump()
         # zoom points only where a shot has them, so the key of an edit without any stays what it was
-        segs = [{k: v for k, v in s.items() if k not in ("reason", "role") and not (k == "zooms" and not v)} for s in d["segments"]]
+        segs = [{k: v for k, v in s.items() if k not in ("reason", "role", "part") and not (k == "zooms" and not v)} for s in d["segments"]]
         words = [[w["word"], round(w["start"], 2)] for w in output_words(plan, self.index())] if plan.captions else []
         music = [Path(m["music"]).name, round(self.music_volume(), 2)] if m.get("music") and m.get("use_music", True) else None
         if music and (d["music_start"] or d["music_levels"]):  # only then, so the key of an edit that has neither stays what it was

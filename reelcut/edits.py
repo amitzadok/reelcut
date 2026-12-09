@@ -268,8 +268,14 @@ class Editor:
     edit as Claude is shown it."""
 
     def __init__(self, plan: EditPlan, index: dict, images: Optional[List[str]] = None,
-                 sounds: Optional[Dict[str, float]] = None, by: str = "claude"):
+                 sounds: Optional[Dict[str, float]] = None, by: str = "claude", parts: Optional[List[str]] = None):
         self.plan = plan.model_copy(deep=True)
+        # the parts of the reel's video type (templates.py), [] without one: a part that is not one of them (the
+        # creator chose another type, or none) is forgotten
+        self.parts = list(parts or [])
+        for x in self.plan.segments + self.plan.dropped:
+            if x.part is not None and x.part not in self.parts:
+                x.part = None
         self.index = index
         self.clips: dict = index["clips"]
         self.images = images
@@ -430,8 +436,18 @@ class Editor:
         st, d = self.plan.timeline()[i]
         return f"{self._id(seg)}: {seg.clip_id} {_sec(seg.start)}-{_sec(seg.end)}, on the reel {_sec(st)}-{_sec(st + d)}"
 
+    def _part(self, part) -> None:
+        if part is None:
+            return
+        if not self.parts:
+            raise EditError("This reel has no video type: leave `part` out.")
+        if part not in self.parts:
+            raise EditError("`part` is one of the parts of the video type, exactly as written: " + ", ".join(self.parts) + ".")
+
     def _ready(self, seg: Segment, clip: dict, given: dict, was: Optional[Tuple[float, float]] = None) -> None:
         """Make a segment Claude wrote or changed fit its clip. Only the cuts Claude set are moved out of words."""
+        if "part" in given:
+            self._part(seg.part)
         if seg.start >= seg.end:
             raise EditError(f"`start` ({seg.start}) must be before `end` ({seg.end}); both are seconds of {seg.clip_id}.")
         if seg.start >= clip["duration"]:
@@ -654,14 +670,15 @@ class Editor:
         # the part it had there, so that it comes back as it was. Around it, what was decided before stays.
         a0, b0 = decisions.cut_span(self.plan, cid, a, b)
         mine = [s for s in self.plan.segments if s.clip_id == cid and s.end > a0 + 1e-6 and s.start < b0 - 1e-6]
-        role = max((min(s.end, b) - max(s.start, a), s.role) for s in mine)[1] if mine else None
+        most = max(mine, key=lambda s: min(s.end, b) - max(s.start, a)) if mine else None
         if mine:
             a0, b0 = max(a0, min(s.start for s in mine)), min(b0, max(s.end for s in mine))
         went = self._reshape(lambda: decisions.cut_out(self.plan, cid, a, b), drop_orphans=True)
         a, b = round(a0, 3), round(b0, 3)
         decisions.carve(self.plan.dropped, cid, a, b)   # this decision about the stretch replaces any before it
         d = Dropped(clip_id=cid, start=a, end=b, kind=kind, reason=str(args.get("reason") or "")[:200],
-                    uncertain=bool(args.get("uncertain")), by=self.by, role=role)
+                    uncertain=bool(args.get("uncertain")), by=self.by, role=most.role if most else None,
+                    part=most.part if most else None)
         self.plan.dropped.append(d)
         self._name_new()
         return f"Dropped {cid} {_sec(a)}-{_sec(b)}{self._said(cid, a, b)} as {self._mark('d', d)}." + went
@@ -681,13 +698,15 @@ class Editor:
         role = args.get("role")
         if role is not None and role not in Segment.model_fields["role"].annotation.__args__:
             raise EditError("`role` is one of: " + ", ".join(Segment.model_fields["role"].annotation.__args__) + ".")
+        part = args.get("part")
+        self._part(part)
         segs: List[Segment] = []
 
         def change() -> None:
             nonlocal at
             for d in sorted(picked, key=lambda d: (list(self.clips).index(d.clip_id), d.start)):
                 seg = decisions.put_back(self.plan, self.index, d.clip_id, d.start, d.end, at=at, role=role or d.role,
-                                         reason=str(args.get("reason") or "")[:200], joined=joined)
+                                         part=part or d.part, reason=str(args.get("reason") or "")[:200], joined=joined)
                 segs.append(seg)
                 if at is not None:   # the next one goes after this one
                     at = next(k for k, s in enumerate(self.plan.segments) if s is seg) + 1
@@ -723,7 +742,8 @@ class Editor:
                 k = decisions.cut_out(self.plan, t.clip_id, t.start, t.end)
                 at = k if at is None else at
             decisions.put_back(self.plan, self.index, new.clip_id, new.start, new.end, at=at,
-                               role=like.role if like else None, reason=like.reason if like else "", like=like, joined=joined)
+                               role=like.role if like else None, part=like.part if like else None,
+                               reason=like.reason if like else "", like=like, joined=joined)
             for t in olds:
                 decisions.carve(self.plan.dropped, t.clip_id, t.start, t.end)
                 self.plan.dropped.append(Dropped(clip_id=t.clip_id, start=t.start, end=t.end, kind="repeat", reason="", by=self.by))
@@ -818,7 +838,7 @@ class Editor:
             lines += [row(kind, x) for x in self._list(kind)]
         lines.append("dropped, not in the reel (in the order filmed):" if self.plan.dropped else "dropped: none")
         for d in self.plan.dropped:
-            data = {"id": self._mark("d", d), **d.model_dump(exclude={"role"} if d.role is None else set())}
+            data = {"id": self._mark("d", d), **d.model_dump(exclude={f for f in ("role", "part") if getattr(d, f) is None})}
             words = decisions.said(self.clips[d.clip_id], d.start, d.end) if d.clip_id in self.clips else ""
             lines.append(json.dumps({**data, **({"said": words} if words else {})}, ensure_ascii=False))
         lines.append("lines said more than once:" if self.plan.takes else "lines said more than once: none")
@@ -955,7 +975,8 @@ def _tools() -> List[dict]:
               "lengthens that segment. A long shot without speech comes back with about 3 seconds of its middle.",
               {"ids": {"type": "array", "items": {"type": "string"}, "description": "Ids of dropped stretches, e.g. [\"d2\"]"},
                "after": {**after, "description": after["description"] + ". Leave it out to put it where it was in the footage"},
-               "role": seg["role"], "reason": {"type": "string", "description": "Why it is back: a few words, in the creator's language"}},
+               "role": seg["role"], "part": seg["part"],
+               "reason": {"type": "string", "description": "Why it is back: a few words, in the creator's language"}},
               ["ids"]),
         _tool("choose_take",
               "Put another take of a line said more than once into the reel, in place of the take that is there now. The take "

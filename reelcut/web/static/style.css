@@ -126,6 +126,17 @@ svg.i { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-widt
 .linkbtn:hover { color: var(--text); }
 .opts { display: flex; gap: 12px; flex-wrap: wrap; justify-content: flex-end; }
 .opts label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); min-width: 180px; }
+/* the kind of reel: one of the creator's types, and its parts in order */
+.types { display: grid; gap: 6px; }
+.typechips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.typechips > span { margin-inline-end: 4px; }
+.typechips .pick { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 99px; padding: 4px 12px; font-size: 13px; cursor: pointer; }
+.typechips .pick:hover { color: var(--text); }
+.typechips .pick.on { color: var(--text); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); }
+.typeparts { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; color: var(--muted); }
+.typeparts .tpart { color: var(--text); }
+.typeparts .tpart.opt { color: var(--muted); }
+.typeparts .arrow { color: var(--muted); opacity: .6; }
 .mine { width: min(680px, 100%); margin: 0 auto; }
 .mine h2 { font-size: 15px; font-weight: 600; color: var(--muted); margin-bottom: 12px; }
 .mine .projects { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
@@ -194,6 +205,29 @@ body.rz-col, body.rz-col * { cursor: col-resize !important; user-select: none; }
 .dec { grid-area: dec; overflow-y: auto; padding: 14px 18px 48px; min-height: 0; }
 #declist.busy { opacity: .6; pointer-events: none; }
 .deccount { display: flex; gap: 6px; flex-wrap: wrap; margin: 2px 0 6px; }
+/* the decisions page: the parts of the reel's type, how much of the reel each has, and what is missing */
+.pstrip { display: grid; gap: 6px; margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.pshead { display: flex; gap: 8px; align-items: center; }
+select.typesel { width: auto; padding: 3px 8px; font-size: 12px; }
+.pparts { display: flex; flex-wrap: wrap; gap: 6px; }
+.ppart { display: inline-flex; align-items: baseline; gap: 6px; border: 1px solid var(--line); background: var(--panel-2); border-radius: 8px; padding: 3px 9px; font-size: 12px; color: var(--text); cursor: pointer; }
+.ppart:disabled { cursor: default; }
+.ppart .psec { color: var(--muted); font-size: 11px; }
+.ppart.has:hover { background: var(--panel-3); }
+.ppart.missing { border-color: color-mix(in srgb, var(--warn) 55%, transparent); }
+.ppart.missing .psec { color: var(--warn); font-weight: 700; }
+.ppart.none, .ppart.loose { border-style: dashed; color: var(--muted); }
+.ppart.loose { cursor: default; }
+/* the style page: the creator's types */
+.ttype { border: 1px solid var(--line); border-radius: 10px; }
+.ttype.open { border-color: #444757; }
+.tthead { display: flex; gap: 10px; align-items: center; width: 100%; background: none; border: 0; padding: 8px 10px; text-align: start; cursor: pointer; color: var(--text); }
+.tthead .typeparts { flex: 1; }
+.ttbody { padding: 0 10px 10px; }
+.tpartrow { display: grid; grid-template-columns: 18px minmax(90px, 1fr) minmax(120px, 2fr) auto auto auto auto; gap: 6px; align-items: center; }
+.tpartrow .num { color: var(--muted); font-size: 12px; text-align: center; }
+.tchk { display: inline-flex; gap: 4px; align-items: center; color: var(--muted); white-space: nowrap; }
+.tchk input { width: auto; }
 .chip.in { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
 .chip.unsure { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
 button.chip { cursor: pointer; font: inherit; font-size: 11px; }

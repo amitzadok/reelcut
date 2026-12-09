@@ -89,6 +89,9 @@ class Segment(BaseModel):
     start: float = Field(description="In-point in the source clip, seconds")
     end: float = Field(description="Out-point in the source clip, seconds")
     role: Literal["hook", "beat", "payoff", "cta", "broll"] = Field(description="What this shot does in the story")
+    part: Optional[str] = Field(default=None, description=(
+        "The part of the video type this shot serves: its name exactly as listed under # Video type. "
+        "Null when the reel has no video type"))
     reframe: Reframe = Field(
         description=("How to crop a horizontal shot to 9:16. 'auto' follows faces. 'track' follows an item the creator "
                      "marked on that clip in the editor: keep it where it is already set, never choose it yourself. "
@@ -430,6 +433,8 @@ class Dropped(BaseModel):
         "Who decided: Claude, reelcut itself (a pause, a take that was not chosen, or a moment nobody decided about), or the creator"))
     role: Optional[Role] = Field(default=None, description=(
         "The part it had in the reel when it was taken out of it, so that it comes back as it was; null when it was never in"))
+    part: Optional[str] = Field(default=None, description=(
+        "The part of the video type it served when it was taken out of the reel, so that it comes back as it was"))
 
 
 class Take(BaseModel):
@@ -567,6 +572,9 @@ class Keep(BaseModel):
     start: float = Field(description="In-point in the source clip, seconds")
     end: float = Field(description="Out-point in the source clip, seconds")
     role: Role = Field(description="What this piece does in the story")
+    part: Optional[str] = Field(description=(
+        "The part of the video type this piece serves: its name exactly as listed under # Video type. "
+        "Null when there is no video type"))
     reframe: Literal["auto", "center", "left", "right", "fit"] = Field(description=(
         "How a horizontal shot is cropped to 9:16: 'auto' follows faces; left/center/right where the subject is; "
         "'fit' shows the whole picture across the width over a blurred copy of it, only for a wide view a crop would ruin"))
