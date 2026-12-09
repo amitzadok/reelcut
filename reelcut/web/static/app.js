@@ -198,6 +198,7 @@ const SOUND0 = { file: "", kind: "effect", at: 0, over_clip: null, over_time: nu
 const S = {
   project: null, index: null, plan: null, sel: null, tool: "chat", allScope: false,
   tab: "decide", dec: null, decBusy: false,         // the page of a reel: the decisions (what is in, what is out and why) or the polish
+  decNote: null, decFocus: null, nowSeg: null,       // the decisions page: what the last click did, the row clicked, the piece playing
   hist: [], fut: [], manual: false, saveT: null, saving: false,
   pps: null, playhead: 0, job: null, pollTimer: null, showLog: false, showKeys: false,
   view: "live", live: null, liveSrc: null, liveTimer: null,   // the viewer: the live edit (live.js) or the finished file
@@ -381,7 +382,7 @@ async function openProject(name) {
     S.plan = p.plan ? normalize(clone(p.plan)) : null;
     if (switching) {  // nothing of the previous project may leak into this one
       killLive();
-      Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false, tab: "decide", dec: null, decBusy: false,
+      Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false, tab: "decide", dec: null, decBusy: false, decNote: null, decFocus: null, nowSeg: null,
         view: "live", preRevise: null, draft: { chat: "", settings: null, perf: null }, music: null, peaks: {}, csv: null, trk: null,
         openMsgs: new Set(), openNotes: false, src: null, showKeys: false, copied: null, addOver: false });
       api("GET", "/api/profile").then((prof) => { S.brand = prof.brand || null; }).catch(() => {});
@@ -662,6 +663,7 @@ const KINDS = { repeat: "חזרה", retake: "טעות שנאמרה שוב", off_
 function setTab(k) {
   if (S.tab === k) return;
   S.tab = k;
+  S.decNote = null;
   if (k === "decide") S.sel = null;   // nothing stays picked on a page that has no timeline
   renderProject();
 }
@@ -693,20 +695,28 @@ function playBtn(cid, a, b) {
 function pieceRow(it) {
   const clickable = it.layer == null;
   const title = !clickable ? "מופיע מעל התמונה. משנים אותו בליטוש." : it.status === "in" ? "לחיצה מוציאה מהריל" : "לחיצה מחזירה לריל";
-  const go = clickable ? () => decide(it.status === "in" ? { op: "out", clip_id: it.clip_id, start: it.start, end: it.end } : { op: "in", clip_id: it.clip_id, start: it.start, end: it.end }) : null;
-  const attrs = { class: `dp ${it.status} ${it.unit}`, "data-clip": it.clip_id, "data-start": it.start, "data-end": it.end, "data-status": it.status, title, onclick: go };
+  const go = clickable ? (e) => decide(it.status === "in" ? { op: "out", clip_id: it.clip_id, start: it.start, end: it.end } : { op: "in", clip_id: it.clip_id, start: it.start, end: it.end }, e.currentTarget) : null;
+  const r = it.status === "in" && it.layer == null ? pieceAt(it.clip_id, it.start, it.end) : null;   // where it plays in the reel
+  const attrs = { class: `dp ${it.status} ${it.unit}` + (r && r.k === S.nowSeg ? " now" : ""), "data-clip": it.clip_id, "data-start": it.start, "data-end": it.end,
+    "data-status": it.status, title, onclick: go, ...(r ? { "data-seg": r.k, "data-at": r2(r.at), "data-to": r2(r.end) } : {}) };
   const mark = h("span", { class: "mark" }, it.status === "in" ? "✓" : it.status === "unsure" ? "?" : "–");
   if (it.unit === "scene") {
     const img = frameNear(it.clip_id, (it.start + it.end) / 2);
     return h("div", attrs,
       img ? h("img", { src: img, loading: "lazy" }) : h("span", { class: "noimg" }),
-      h("div", { class: "dsrow" }, mark, h("span", { class: "t ltr" }, `${tc(it.start)}–${tc(it.end)}`), playBtn(it.clip_id, it.start, it.end)),
+      h("div", { class: "dsrow" }, mark, h("span", { class: "t ltr" }, `${tc(it.start)}–${tc(it.end)}`), reelChip(r), playBtn(it.clip_id, it.start, it.end)),
       h("div", { class: "why" }, decWhy(it)));
   }
   const say = it.unit === "pause" ? `${secs(it.end - it.start)} בלי דיבור` : `״${it.text}״`;
   return h("div", attrs, mark,
     h("div", { class: "dbody" }, h("span", { class: "say" }, say), h("div", { class: "why" }, decWhy(it))),
-    h("div", { class: "dmeta" }, h("span", { class: "t ltr" }, tc(it.start)), playBtn(it.clip_id, it.start, it.end)));
+    h("div", { class: "dmeta" }, reelChip(r) || h("span", { class: "t ltr", title: "השנייה בחומר הגלם" }, tc(it.start)), playBtn(it.clip_id, it.start, it.end)));
+}
+// on a piece that is in the reel: the second of the reel where it plays. A click plays the reel from there.
+function reelChip(r) {
+  if (!r) return null;
+  return h("button", { class: "rtime ltr", title: "איפה הקטע בריל. לחיצה מנגנת את הריל מכאן.", onclick: (e) => { e.stopPropagation(); playReelFrom(r.at); } },
+    icon("play", 10), `בריל ${tc(r.at)}`);
 }
 // a line said more than once: all its takes together, the one in the reel marked, and why it was picked
 function takesBlock(gi, g) {
@@ -716,10 +726,11 @@ function takesBlock(gi, g) {
       h("span", { class: "small muted" }, "לחיצה על גרסה מכניסה אותה לריל במקום האחרת")),
     g.takes.map((t, k) => h("div", { class: "dtake" + (t.in_reel ? " in" : ""), "data-take": k + 1,
       title: t.in_reel ? "זו הגרסה שבריל" : "לחיצה מכניסה את הגרסה הזאת לריל",
-      onclick: t.in_reel ? null : () => decide({ op: "take", group: gi, take: k + 1 }) },
+      onclick: t.in_reel ? null : (e) => decide({ op: "take", group: gi, take: k + 1 }, e.currentTarget.closest(".dtakes")) },
       h("span", { class: "mark" }, t.in_reel ? "✓" : k + 1),
       h("span", { class: "say" }, `״${t.text}״`),
-      h("div", { class: "dmeta" }, files ? h("span", { class: "t ltr" }, S.index.clips[t.clip_id].file) : null, h("span", { class: "t ltr" }, tc(t.start)), playBtn(t.clip_id, t.start, t.end)))),
+      h("div", { class: "dmeta" }, files ? h("span", { class: "t ltr" }, S.index.clips[t.clip_id].file) : null,
+        (t.in_reel && reelChip(pieceAt(t.clip_id, t.start, t.end))) || h("span", { class: "t ltr" }, tc(t.start)), playBtn(t.clip_id, t.start, t.end)))),
     g.reason ? h("div", { class: "why" }, h("span", { class: "tag" }, g.by === "creator" ? "נבחרה על ידך" : "למה נבחרה"), ` · ${g.reason}`)
       : g.by === "creator" ? h("div", { class: "why" }, h("span", { class: "tag" }, "נבחרה על ידך")) : null);
 }
@@ -756,14 +767,29 @@ function renderDecisions() {
         h("div", { class: cl.speech ? "dlist" : "dscenes" }, cl.items.map((it) => it.type === "takes" ? takesBlock(it.group, d.takes[it.group]) : pieceRow(it))));
     }));
   el.classList.toggle("busy", S.decBusy);
+  const f = S.decFocus;
+  if (f && !S.decBusy) {
+    S.decFocus = null;
+    const row = f.group != null ? $(`.dtakes[data-group="${f.group}"]`, el)
+      : [...el.querySelectorAll(`.dp[data-clip="${f.clip}"]`)].find((x) => +x.dataset.start - 0.02 <= f.t && f.t <= +x.dataset.end + 0.02);
+    if (row) {
+      if (f.top != null) $("#dec").scrollTop += row.getBoundingClientRect().top - f.top;   // no jump: it stays under the mouse
+      const lit = f.group != null ? "lit-in" : `lit-${row.dataset.status}`;
+      row.classList.add(lit);
+      setTimeout(() => row.classList.remove(lit), 2200);
+    }
+  }
 }
 // a click: the server changes the cut, keeps the decision, and sends the edit and the decisions back
-async function decide(body) {
+async function decide(body, row) {
   if (S.decBusy) return;
   if (claudeBusy()) return toast(BUSY, true);
   S.decBusy = true;
   const el = $("#declist");
   if (el) el.classList.add("busy");
+  const mid = body.op === "take" ? null : (body.start + body.end) / 2;
+  S.decFocus = { clip: body.clip_id, t: mid, group: body.op === "take" ? body.group : null, top: row ? row.getBoundingClientRect().top : null };
+  const len0 = totalDur(S.plan), was = body.op === "out" ? pieceAt(body.clip_id, body.start, body.end) : null;
   try {
     if (S.saving === "saving") await flushSave(false);
     const r = await api("POST", `/api/projects/${enc()}/decide`, body);
@@ -773,10 +799,101 @@ async function decide(body) {
     S.manual = true;   // a change by hand: the next job of Claude keeps a version of it first
     setRenderKey(r.render_key);
     fixSel();
+    noteClick(body, len0, was);
     syncLive();
     setSaveState("saved");
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { S.decFocus = null; toast(e.message, true); }
   finally { S.decBusy = false; renderDecisions(); }
+}
+// What a click did, in words, under the reel's bar: where the piece is in the reel now (or where it was
+// taken from) and how long the reel is. The bar marks the place, and the playhead waits there.
+function noteClick(body, len0, was) {
+  const len = totalDur(S.plan), d = len - len0;
+  const longer = Math.abs(d) < 0.05 ? `הריל ${secs(len)}` : d > 0 ? `הריל התארך ב־${secs(d)} (עכשיו ${secs(len)})` : `הריל התקצר ב־${secs(-d)} (עכשיו ${secs(len)})`;
+  let n = null;
+  if (body.op === "out") {
+    const cut = was ? Math.min(was.at, len) : null;
+    n = { kind: "out", text: `הוצא מהריל. ${longer}.`, cut, play: cut != null ? Math.max(0, cut - 1.5) : null, hear: "לשמוע את המעבר" };
+    if (cut != null) setPlayhead(cut);
+  } else {
+    const t = body.op === "take" ? S.dec.takes[body.group].takes[body.take - 1] : body;
+    const r = pieceAt(t.clip_id, t.start, t.end);
+    const what = body.op === "take" ? `גרסה ${body.take} נכנסה לריל` : "נכנס לריל";
+    n = r ? { kind: "in", text: `${what} ב־${tc(r.at)}. ${longer}.`, mark: [r.at, r.end], play: Math.max(0, r.at - 0.5), hear: "לשמוע" }
+      : { kind: "out", text: "הקטע לא נכנס לריל." };
+    if (r) setPlayhead(r.at);
+  }
+  S.decNote = { ...n, sig: segSig(S.plan), fresh: true };
+}
+// where seconds a-b of a clip play in the reel: the segment, and the seconds of the reel (null: not in it)
+function pieceAt(cid, a, b) {
+  const pl = S.plan, tl = timeline(pl), m = (a + b) / 2;
+  const k = pl.segments.findIndex((s) => s.clip_id === cid && s.start - 0.02 <= m && m <= s.end + 0.02);
+  if (k < 0) return null;
+  const s = pl.segments[k], sp = s.speed || 1, at = (t) => tl[k].start + clamp(t - s.start, 0, s.end - s.start) / sp;
+  return { k, at: at(a), end: at(b) };
+}
+// ---- the bar of the reel, under the live view: the reel's pieces in order, coloured by their part, and the
+// playhead. A click or a drag moves through the reel; a click also shows the piece in the list.
+function renderReelBar() {
+  const box = $("#reelbar");
+  if (!box || !S.plan) return;
+  const pl = S.plan, tl = timeline(pl), len = totalDur(pl), X = (t) => (100 * clamp(t, 0, len) / (len || 1)) + "%";
+  const n = S.decNote && S.decNote.sig === segSig(pl) ? S.decNote : null;
+  const said = (s) => (s.keep_audio ? wordsOf(s).map((w) => w.word).join(" ") : "");
+  S.nowSeg = segAt(S.playhead);
+  fill(box,
+    h("div", { class: "rbrow" },
+      h("button", { class: "btn icon", id: "rbplay", title: "ניגון ועצירה (רווח)", onclick: togglePlay }, icon(S.live && S.live.playing ? "pause" : "play")),
+      h("span", { class: "rbtime ltr", id: "rbtime" }, `${tc(S.playhead)} / ${tc(len)}`),
+      h("span", { class: "small muted" }, `${pl.segments.length} קטעים`)),
+    h("div", { class: "rbtrack", id: "rbtrack", onpointerdown: reelBarPointer },
+      pl.segments.map((s, k) => h("div", { class: "rbseg" + (k === S.nowSeg ? " now" : ""), "data-seg": k,
+        style: { left: X(tl[k].start), width: `calc(${X(tl[k].dur)} - 1px)`, background: `var(--${s.role})` },
+        title: `${k + 1}. ${ROLES[s.role] || ""}` + (said(s) ? ` · ״${said(s).slice(0, 90)}״` : "") })),
+      n && n.mark ? h("div", { class: "rbmark" + (n.fresh ? " fresh" : ""), id: "rbmark", style: { left: X(n.mark[0]), width: X(Math.max(0.15, n.mark[1] - n.mark[0])) } }) : null,
+      n && n.cut != null ? h("div", { class: "rbcut" + (n.fresh ? " fresh" : ""), id: "rbcut", style: { left: X(n.cut) } }) : null,
+      h("div", { class: "rbph", id: "rbph", style: { left: X(S.playhead) } })),
+    n ? h("div", { class: "rbnote " + n.kind, id: "rbnote" }, h("span", {}, n.text),
+      n.play != null ? h("button", { class: "btn sm ghost", id: "rbhear", onclick: () => playReelFrom(n.play) }, icon("play", 11), n.hear) : null) : null);
+  if (n) n.fresh = false;
+}
+function reelBarPointer(e) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  const tr = e.currentTarget, x0 = e.clientX;
+  const at = (ev) => clamp((ev.clientX - tr.getBoundingClientRect().left) / tr.clientWidth, 0, 1) * totalDur(S.plan);
+  S.scrubbing = true;
+  setPlayhead(at(e));
+  const move = (ev) => { if (tr.isConnected) setPlayhead(at(ev)); };
+  const up = (ev) => {
+    S.scrubbing = false; window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
+    if (Math.abs(ev.clientX - x0) < 4) showRowAt(S.playhead);
+  };
+  window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+}
+// the row of the list that plays at second t of the reel, brought into view
+function showRowAt(t) {
+  const rows = [...document.querySelectorAll("#declist [data-at]")];
+  const row = rows.find((x) => +x.dataset.at - 0.01 <= t && t < +x.dataset.to) || rows.find((x) => +x.dataset.seg === segAt(t));
+  if (!row) return;
+  const box = $("#dec"), r = row.getBoundingClientRect(), b = box.getBoundingClientRect();
+  if (r.top < b.top + 40 || r.bottom > b.bottom - 10) row.scrollIntoView({ block: "center", behavior: "smooth" });
+  row.classList.remove("lit-in"); void row.offsetWidth; row.classList.add("lit-in");
+  setTimeout(() => row.classList.remove("lit-in"), 2200);
+}
+// while the reel plays, the piece that is playing is marked in the list and on the bar
+function markNow() {
+  const k = segAt(S.playhead);
+  if (k === S.nowSeg) return;
+  S.nowSeg = k;
+  document.querySelectorAll(".dp.now, .rbseg.now").forEach((x) => x.classList.remove("now"));
+  document.querySelectorAll(`.dp[data-seg="${k}"], .rbseg[data-seg="${k}"]`).forEach((x) => x.classList.add("now"));
+}
+function playReelFrom(t) {
+  if (!S.live) return;
+  setPlayhead(t);
+  if (!S.live.playing) togglePlay();
 }
 // the stretch of the footage a piece came from, in a small player at the top of the list
 function playSource(cid, a, b) {
@@ -817,6 +934,7 @@ const liveData = () => ({ plan: S.plan, clips: S.index.clips, info: S.project.cl
 function syncLive() {
   if (!S.live || !S.plan || !S.index) return;
   S.live.setEdit(liveData());
+  renderReelBar();
   if (S.liveMode != null && S.liveMode !== voiceMode()) loadLive();   // the voice clean-up was switched: other copies, other levels
 }
 // which voice clean-up the edit asks for: the live view plays other copies of the footage for it
@@ -919,10 +1037,12 @@ function renderViewer() {
       h("div", { class: "bigplay", id: "bigplay" }, icon("play", 26)),
       h("div", { class: "livewait", id: "livewait", hidden: true, onclick: (e) => e.stopPropagation() }));
   }
-  fill(v, phone,
+  const bar = S.tab === "decide" && S.view !== "file" ? h("div", { class: "reelbar", id: "reelbar", dir: "ltr" }) : null;
+  fill(v, phone, bar,
     h("div", { class: "vrow" },
       segc([["live", "תצוגה חיה"], ["file", "הסרטון המוכן"]], S.view, setView),
       under ? h("span", { class: "small muted" }, under) : null));
+  renderReelBar();
   paintLiveWait();
   paintFrames();
 }
@@ -1249,25 +1369,58 @@ function captionsTool() {
         i == null ? h("span", { class: "small muted" }, `קטע ${k + 1}`) : null,
         h("div", { class: "wedit" }, ws.map((w) => wordInput(pl.segments[k].clip_id, w))))) :
         h("p", { class: "muted small", style: { margin: 0 } }, sel.length > 1 ? "אין דיבור בקטעים שנבחרו." : i == null ? "אין דיבור בסרטון." : pl.segments[i].keep_audio ? "אין דיבור בקטע הזה." : "הסאונד של הקטע מושתק, ולכן אין לו כתוביות."),
-      groups.length ? h("p", { class: "small muted", style: { margin: 0 } }, "מתקנים מילה שהתמלול שמע לא נכון, או מוחקים אותה כדי שלא תופיע. התיקון חל בכל מקום שבו המילה נאמרת.") : null]);
+      groups.length ? h("p", { class: "small muted", style: { margin: 0 } }, "מתקנים מילה שהתמלול שמע לא נכון. × מוחק מילה מהכתוביות (↺ מחזיר אותה), ו־+ מוסיף מילה אחריה. התיקון חל בכל מקום שבו המילה נאמרת.") : null]);
 }
-// one transcribed word, editable in place. Empty = hidden from the subtitles.
+// one transcribed word, editable in place. Empty = hidden from the subtitles. Next to it: × hides it
+// (↺ brings it back), and + adds a word after it, one the transcription missed.
 function wordInput(cid, w) {
-  const paint = (el) => { el.className = "wd" + (w.orig != null ? " changed" : "") + (!w.word ? " off" : ""); el.title = w.orig != null ? `במקור: ${w.orig}` : `שנייה ${fmt(w.start)}`; el.style.width = (Math.max(2, (el.value || w.word).length) * 8 + 20) + "px"; };
+  const paint = (el) => { el.className = "wd" + (w.orig != null ? " changed" : "") + (w.added ? " added" : "") + (!w.word ? " off" : ""); el.title = w.added ? "מילה שהוספת" : w.orig != null ? `במקור: ${w.orig}` : `שנייה ${fmt(w.start)}`; el.style.width = (Math.max(2, (el.value || w.word || w.orig || "").length) * 8 + 20) + "px"; };
+  const put = async (text) => {
+    const r = await api("PUT", `/api/projects/${enc()}/words`, { clip_id: cid, edits: [{ start: w.start, word: text }] });
+    setRenderKey(r.render_key);
+    if (w.added && !text) return wordsChanged();   // an added word that was emptied is gone
+    if (w.orig == null && !w.added && text !== w.word) w.orig = w.word;
+    w.word = text;
+    if (w.orig === text) delete w.orig;
+    el.value = text; paint(el); paintX();
+    drawTracks(); renderStage(); syncLive();
+  };
   const el = h("input", { value: w.word, placeholder: w.orig != null ? w.orig : "", oninput: () => paint(el), onchange: async () => {
-    const text = el.value.trim().replace(/\s+/g, " ");
-    try {
-      const r = await api("PUT", `/api/projects/${enc()}/words`, { clip_id: cid, edits: [{ start: w.start, word: text }] });
-      if (w.orig == null && text !== w.word) w.orig = w.word;
-      w.word = text;
-      if (w.orig === text) delete w.orig;
-      el.value = text; paint(el);
-      setRenderKey(r.render_key);
-      drawTracks(); renderStage(); syncLive();
-    } catch (e) { toast(e.message, true); el.value = w.word; }
+    try { await put(el.value.trim().replace(/\s+/g, " ")); } catch (e) { toast(e.message, true); el.value = w.word; paint(el); }
   } });
-  paint(el);
-  return el;
+  const x = h("button", { class: "wx", onclick: async () => {
+    try { await put(w.word ? "" : w.orig || ""); } catch (e) { toast(e.message, true); }
+  } });
+  const paintX = () => { x.textContent = w.word ? "×" : "↺"; x.title = w.word ? "מחיקת המילה מהכתוביות" : `החזרת המילה ״${w.orig || ""}״`; };
+  const plus = h("button", { class: "wplus", title: "הוספת מילה אחרי המילה הזאת", onclick: () => {
+    if (box.nextElementSibling && box.nextElementSibling.classList.contains("wnew")) return box.nextElementSibling.querySelector("input").focus();
+    let done = false;
+    const add = async () => {
+      if (done) return;
+      done = true;
+      const text = inp.value.trim().replace(/\s+/g, " ");
+      if (!text) return wrap.remove();
+      try {
+        const r = await api("POST", `/api/projects/${enc()}/words/add`, { clip_id: cid, after: w.start, word: text });
+        setRenderKey(r.render_key);
+        await wordsChanged();
+      } catch (e) { toast(e.message, true); wrap.remove(); }
+    };
+    const inp = h("input", { class: "wd added", placeholder: "מילה חדשה", style: { width: "96px" },
+      onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } else if (e.key === "Escape") { e.stopPropagation(); done = true; wrap.remove(); } },
+      onblur: add });
+    const wrap = h("span", { class: "wbox wnew" }, inp);
+    box.after(wrap);
+    inp.focus();
+  } }, "+");
+  const box = h("span", { class: "wbox" }, el, x, plus);
+  paint(el); paintX();
+  return box;
+}
+// a word was added or one that was added is gone: the words are read again, and everything that shows them is redrawn
+async function wordsChanged() {
+  S.index = await api("GET", `/api/projects/${enc()}/index`);
+  renderTools(); drawTracks(); renderStage(); syncLive();
 }
 
 // ---- sound: the pieces' own sound, and the music under them
@@ -2397,6 +2550,8 @@ function setPlayhead(t, seek = true) {
   if (ph) ph.style.left = (12 + S.playhead * S.pps) + "px";
   const tt = $("#tltime");
   if (tt) tt.textContent = `${tc(S.playhead)} / ${tc(total)}`;
+  const rph = $("#rbph");
+  if (rph) { rph.style.left = (100 * S.playhead / (total || 1)) + "%"; $("#rbtime").textContent = `${tc(S.playhead)} / ${tc(total)}`; markNow(); }
   if (seek && S.live) { goLive(); S.live.seek(S.playhead); }
   paintFrames();
   // keep the playhead visible while playing
@@ -2416,6 +2571,8 @@ function updatePlayBtn() {
   const on = !!S.live && S.live.playing;
   const b = $("#playbtn");
   if (b) fill(b, icon(on ? "pause" : "play"));
+  const rb = $("#rbplay");
+  if (rb) fill(rb, icon(on ? "pause" : "play"));
   const big = $("#bigplay");
   if (big) big.hidden = on || !!liveWait();
   paintFrames();
@@ -3267,6 +3424,7 @@ function beatSnapCmd() {
 }
 
 function onKey(e) {
+  if (S.plan && $("#decide")) return decideKey(e);
   if (!S.plan || !$("#tl")) return;
   const tag = (e.target.tagName || "").toLowerCase(), kind = tag === "input" ? (e.target.type || "").toLowerCase() : "";
   const mod = e.metaKey || e.ctrlKey;
@@ -3290,6 +3448,14 @@ function onKey(e) {
   else if (e.code === "ArrowRight") { e.preventDefault(); setPlayhead(S.playhead + (e.shiftKey ? 1 : 1 / 30)); }
   else if (e.code === "ArrowLeft") { e.preventDefault(); setPlayhead(S.playhead - (e.shiftKey ? 1 : 1 / 30)); }
   else if (e.code === "Escape") { S.showKeys = false; select(null); }
+}
+// the decisions page has no timeline: space plays and stops, the arrows step through the reel
+function decideKey(e) {
+  const tag = (e.target.tagName || "").toLowerCase();
+  if (["input", "textarea", "select", "button", "video"].includes(tag) || e.target.isContentEditable || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.code === "Space") { e.preventDefault(); togglePlay(); }
+  else if (e.code === "ArrowRight") { e.preventDefault(); setPlayhead(S.playhead + (e.shiftKey ? 1 : 1 / 30)); }
+  else if (e.code === "ArrowLeft") { e.preventDefault(); setPlayhead(S.playhead - (e.shiftKey ? 1 : 1 / 30)); }
 }
 window.addEventListener("resize", () => { if ($("#tl")) { applyLayout(); renderTimeline(); } });
 window.addEventListener("beforeunload", () => {

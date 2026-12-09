@@ -133,6 +133,33 @@ def test_fixing_words(client, project):
     assert client.put(API + "/words", json={"clip_id": "zz", "edits": []}).status_code == 404
 
 
+def test_adding_and_removing_a_word(client, project):
+    """A word the transcription missed: added after a word it heard, it takes the second half of that word's
+    time; it can be changed like any word, and emptied it goes and gives its time back."""
+    from reelcut.captions import output_words
+    key = project.render_key()
+    r = client.post(API + "/words/add", json={"clip_id": "c1", "after": 1.6, "word": " ממש "}).json()   # after "היום" (1.6-2.0)
+    assert r["word"] == {"start": 1.8, "end": 2.0, "word": "ממש", "added": True}
+    line = project.index()["clips"]["c1"]["transcript"][0]
+    assert [(w["word"], w["start"], w["end"]) for w in line["words"][2:4]] == [("היום", 1.6, 1.8), ("ממש", 1.8, 2.0)]
+    assert line["text"].startswith("שלום לכולם, היום ממש אה")      # Claude reads it too
+    plan = project.plan()
+    plan.captions = True
+    said = [w["word"] for w in output_words(plan, project.index())]
+    assert said[:4] == ["שלום", "לכולם,", "היום", "ממש"]             # in the subtitles, in its place
+    # changed like any word, with no first transcription to keep
+    client.put(API + "/words", json={"clip_id": "c1", "edits": [{"start": 1.8, "word": "באמת"}]})
+    assert project.index()["clips"]["c1"]["transcript"][0]["words"][3] == {"start": 1.8, "end": 2.0, "word": "באמת", "added": True}
+    # emptied, it goes, and "היום" has its time back
+    r = client.put(API + "/words", json={"clip_id": "c1", "edits": [{"start": 1.8, "word": ""}]}).json()
+    line = project.index()["clips"]["c1"]["transcript"][0]
+    assert r["changed"] == 1 and [w["word"] for w in line["words"]][:4] == ["שלום", "לכולם,", "היום", "אה"]
+    assert line["words"][2] == {"start": 1.6, "end": 2.0, "word": "היום"} and r["render_key"] == key
+    assert client.post(API + "/words/add", json={"clip_id": "c1", "after": 9.9, "word": "x"}).status_code == 404
+    assert client.post(API + "/words/add", json={"clip_id": "c1", "after": 1.6, "word": "  "}).status_code == 400
+    assert client.post(API + "/words/add", json={"clip_id": "zz", "after": 1.6, "word": "x"}).status_code == 404
+
+
 def test_an_empty_performance_form_is_not_data(client, project):
     assert client.put(API + "/performance", json={}).json() == {}
     assert project.meta()["performance"] == {} and profile.perf_numbers(project.meta()) == {}

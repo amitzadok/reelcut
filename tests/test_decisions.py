@@ -244,7 +244,7 @@ def test_the_first_edit_is_a_choice_of_moments(index, monkeypatch):
     s0, s1, s2 = plan.segments
     assert s1.keep_audio is False                                 # the sea has no sound
     assert (s0.zoom, s0.transition, s0.look, s2.reframe) == ("none", "cut", "none", "left")   # no polish: every field at its default
-    assert plan.overlays == [] and plan.layers == [] and plan.sounds == [] and plan.captions is True
+    assert plan.overlays == [] and plan.layers == [] and plan.sounds == [] and plan.captions is False   # subtitles too: one switch in the polish
     assert plan.cover_time == pytest.approx(0.8)                 # the middle of the opening
     assert ("c1", 2.05, 2.35, "filler", False, "claude") in out(plan) and ("c1", 2.35, 3.68, "off_topic", True, "claude") in out(plan)
     assert every_word_is_decided(plan, index)
@@ -330,6 +330,30 @@ def test_a_click_on_the_page_takes_a_stretch_out_or_brings_it_back(client, proje
     assert r.status_code == 400 and "לפחות קטע אחד" in r.json()["detail"]
     server.JOBS["demo"] = server.Job("demo", "revise")
     assert client.post(API + "/decide", json={"op": "in", "clip_id": "c1", "start": 0.5, "end": 0.9}).status_code == 409
+
+
+def test_a_click_brings_back_only_the_piece_that_was_clicked(client, project):
+    """Claude took a long stretch out in one go. A click on one line of it brings back that line alone (with a
+    little air), and the rest stays out with Claude's reason; the same for one scene of footage without speech."""
+    idx = project.index()
+    idx["clips"]["c2"]["scene_cuts"] = [2.0, 4.0]
+    project.save_index(idx)
+    plan = make_plan([seg("c1", 0.4, 2.05, role="hook")], [],
+                     dropped=[Dropped(clip_id="c1", start=2.05, end=6.4, kind="off_topic", reason="לא קשור", by="claude"),
+                              Dropped(clip_id="c2", start=0.0, end=6.0, kind="weak", reason="חשוך", by="claude")])
+    project.save_current(settle(plan, idx))
+    rows = lambda: [(x["text"], x["status"]) for x in client.get(API + "/decisions").json()["clips"][0]["items"]]
+    assert ("אה אני מראה לכם", "out") in rows() and ("איך עורכים רילז", "out") in rows()
+    assert client.post(API + "/decide", json={"op": "in", "clip_id": "c1", "start": 4.8, "end": 6.3}).status_code == 200
+    plan = project.plan()
+    assert cut(plan) == [("c1", 0.4, 2.05), ("c1", 4.75, 6.4)]      # with a little air, up to where the stretch ended
+    assert ("c1", 2.05, 4.75, "off_topic", False, "claude") in out(plan) and plan.dropped[0].reason == "לא קשור"
+    assert ("אה אני מראה לכם", "out") in rows() and ("איך עורכים רילז", "in") in rows()
+    # a scene: that scene, not the middle of the whole clip
+    client.post(API + "/decide", json={"op": "in", "clip_id": "c2", "start": 0.0, "end": 2.0})
+    scenes = [(x["start"], x["status"]) for x in client.get(API + "/decisions").json()["clips"][1]["items"]]
+    assert scenes == [(0.0, "in"), (2.0, "out"), (4.0, "out")]
+    assert ("c2", 0.0, 2.0) in cut(project.plan())
 
 
 def test_a_save_from_the_editor_keeps_the_decisions(client, project):

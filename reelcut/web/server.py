@@ -512,7 +512,9 @@ class WordsIn(BaseModel):
 @app.put("/api/projects/{name}/words")
 def edit_words(name: str, body: WordsIn):
     """Fix what the transcription got wrong. An empty word hides it from the subtitles.
-    The first transcription of a changed word is kept in `orig`."""
+    The first transcription of a changed word is kept in `orig`. A word that was added by hand
+    (see add_word) has no first transcription: emptied, it goes, and its time goes back to the
+    word it was taken from."""
     p = get_project(name)
     if not p.analyzed:
         raise HTTPException(400, "החומר עוד לא נותח")
@@ -528,16 +530,61 @@ def edit_words(name: str, body: WordsIn):
             for w in hit:
                 if new == w["word"]:
                     continue
+                changed += 1
+                if w.get("added"):
+                    if new:
+                        w["word"] = new
+                        continue
+                    k = line["words"].index(w)
+                    if k > 0 and abs(line["words"][k - 1]["end"] - w["start"]) < 0.006:
+                        line["words"][k - 1]["end"] = w["end"]
+                    del line["words"][k]
+                    continue
                 w.setdefault("orig", w["word"])
                 w["word"] = new
                 if w["orig"] == new:
                     del w["orig"]
-                changed += 1
             if hit:  # Claude reads the line text, so corrections reach it too
                 line["text"] = " ".join(w["word"] for w in line["words"] if w["word"])
     if changed:
         p.save_index(idx)
     return {"changed": changed, "render_key": p.render_key()}
+
+
+class WordAdd(BaseModel):
+    clip_id: str
+    after: float   # the start of the word the new one comes after
+    word: str
+
+
+@app.post("/api/projects/{name}/words/add")
+def add_word(name: str, body: WordAdd):
+    """A word the transcription missed, said right after a word it heard: the new word takes the second
+    half of that word's time, so it is always in the same piece of the reel and in the same subtitle line."""
+    p = get_project(name)
+    if not p.analyzed:
+        raise HTTPException(400, "החומר עוד לא נותח")
+    idx = p.index()
+    clip = idx["clips"].get(body.clip_id)
+    if clip is None:
+        raise HTTPException(404, "הקובץ לא נמצא")
+    new = " ".join(body.word.split())[:60]
+    if not new:
+        raise HTTPException(400, "אין מילה להוסיף")
+    for line in clip["transcript"]:
+        for k, w in enumerate(line["words"]):
+            if abs(w["start"] - body.after) >= 0.006:
+                continue
+            mid = round((w["start"] + w["end"]) / 2, 3)
+            if mid - w["start"] < 0.02:
+                raise HTTPException(400, "המילה קצרה מדי כדי להוסיף אחריה עוד אחת")
+            added = {"start": mid, "end": w["end"], "word": new, "added": True}
+            w["end"] = mid
+            line["words"].insert(k + 1, added)
+            line["text"] = " ".join(x["word"] for x in line["words"] if x["word"])
+            p.save_index(idx)
+            return {"word": added, "render_key": p.render_key()}
+    raise HTTPException(404, "המילה לא נמצאה")
 
 
 @app.put("/api/projects/{name}/plan")
@@ -611,7 +658,24 @@ def decide(name: str, body: DecideIn):
         hit = [d for d in ed.plan.dropped if d.clip_id == body.clip_id and d.start - 0.01 <= mid <= d.end + 0.01]
         if not hit:
             raise HTTPException(404, "הקטע הזה כבר לא מחוץ לריל")
-        text, failed = ed.run("bring_back", {"ids": [ed._mark("d", hit[0])]})
+        # only the piece that was clicked comes back (its words, with a little air): the rest of the stretch
+        # that was taken out with it stays out, with its reason. What would be left on either side with no
+        # words, too short to be a pause of its own on the page, comes back with it.
+        d, clip = hit[0], idx["clips"][body.clip_id]
+        a, b = decisions.word_range(clip, body.start, body.end)
+        a, b = max(a, d.start), min(b, d.end)
+        if a - d.start < decisions.SILENCE_MIN and not decisions.said(clip, d.start, a):
+            a = d.start
+        if d.end - b < decisions.SILENCE_MIN and not decisions.said(clip, b, d.end):
+            b = d.end
+        a, b = round(a, 3), round(b, 3)
+        if b - a >= decisions.TINY and (a > d.start + 1e-6 or b < d.end - 1e-6):
+            piece = d.model_copy()
+            piece.start, piece.end = a, b
+            decisions.carve(ed.plan.dropped, d.clip_id, a, b)
+            ed.plan.dropped.append(piece)
+            d = piece
+        text, failed = ed.run("bring_back", {"ids": [ed._mark("d", d)]})
     elif body.op == "take":
         if body.group is None or not 0 <= body.group < len(ed.plan.takes) or body.take is None:
             raise HTTPException(404, "הטייק לא נמצא")

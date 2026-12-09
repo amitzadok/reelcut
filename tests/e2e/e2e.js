@@ -26,7 +26,10 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
     await page.waitForSelector('.jobpill .spinner', { timeout: 8000 }).catch(() => {});
     await page.waitForFunction(() => !document.querySelector('.jobpill .spinner'), null, { timeout: 300000 });
   };
-  const saved = () => page.waitForSelector('#savestate:has-text("נשמר")');
+  const saved = () => page.waitForSelector('#savestate:has-text("נשמר")').catch(async (e) => {   // and when it is not, why
+    const st = await page.evaluate(() => ({ text: ($('#savestate') || {}).textContent, saving: S.saving, toast: ($('#toast') || {}).textContent, tab: S.tab }));
+    throw new Error(`not saved: ${JSON.stringify(st)}\n${e.message}`);
+  });
   const toastText = () => page.locator('#toast').innerText();
   const clips = () => page.locator('.tclip').count();
   const tool = (name) => page.click(`.rail button[data-tool="${name}"]`);
@@ -92,7 +95,7 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   check('review fix became its own version', p.versions.length === 2 && p.versions[1].label === 'תיקונים אחרי בדיקה', JSON.stringify(p.versions.map((v) => v.label)));
   check('review fix is in the plan', p.plan.segments[1].reframe === 'right');
   check('the first edit is a choice of moments, with no polish', !p.plan.overlays.length && !p.plan.layers.length && !p.plan.sounds.length
-    && p.plan.segments.every((s) => s.zoom === 'none' && s.look === 'none' && s.speed === 1) && p.plan.captions === true,
+    && p.plan.segments.every((s) => s.zoom === 'none' && s.look === 'none' && s.speed === 1) && p.plan.captions === false,
     JSON.stringify(p.plan.segments.map((s) => [s.transition, s.zoom, s.look])));
 
   // ---------------------------------------------------------------- the decisions page
@@ -129,12 +132,52 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
     const t = h('div', {}, decWhy({ status: 'unsure', by: 'auto', kind: null, reason: '' })).textContent;
     return t.includes('Claude לא החליט') && t.includes('לא בטוח');
   }));
+  // the reel's bar under the live view: its pieces, the playhead and the time; a piece in the reel says where it plays
+  const bar = () => page.evaluate(() => ({ segs: document.querySelectorAll('#reelbar .rbseg').length, time: (document.querySelector('#rbtime') || {}).textContent || '',
+    note: (document.querySelector('#rbnote') || {}).textContent || '', mark: !!document.querySelector('#rbmark'), cut: !!document.querySelector('#rbcut'),
+    ph: S.playhead, len: RC.totalDur(S.plan), playing: !!(S.live && S.live.playing) }));
+  let B = await bar();
+  check('under the live view, a bar of the reel: its pieces, and the time', B.segs === 3 && B.time.includes(' / ') && B.note === '', JSON.stringify(B));
+  check('a piece in the reel says where in the reel it plays', (await page.locator('#dec .dp.in', { hasText: 'שלום לכולם' }).locator('.rtime').innerText()).includes('בריל 00:00'));
+  const track = await page.locator('#rbtrack').boundingBox();
+  await page.mouse.click(track.x + track.width * 0.75, track.y + track.height / 2);
+  B = await bar();
+  check('a click on the bar moves the reel there', Math.abs(B.ph - 0.75 * B.len) < 0.25, JSON.stringify(B));
+  check('and lights the piece that plays there, in the list', (await page.locator('#dec .dp.now').count()) >= 1
+    && (await page.locator('#dec .dp.now').first().getAttribute('data-seg')) === String(await page.evaluate(() => segAt(S.playhead))));
+  await page.mouse.move(track.x + track.width * 0.1, track.y + track.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(track.x + track.width * 0.4, track.y + track.height / 2, { steps: 5 });
+  await page.mouse.up();
+  B = await bar();
+  check('and a drag on it scrubs', Math.abs(B.ph - 0.4 * B.len) < 0.2, JSON.stringify(B));
+  await page.locator('#rbplay').click();
+  await page.waitForFunction((t) => S.live.playing && S.playhead > t + 0.4, B.ph, { timeout: 15000 });
+  check('its play button plays the reel', (await bar()).playing);
+  await page.locator('#dec .dchead').first().click();   // the focus off the button: space is the page's again
+  await page.keyboard.press('Space');
+  await page.waitForTimeout(200);
+  check('and the space bar stops it, on the decisions page too', !(await bar()).playing);
   await shot('02-decisions');
   // a click on what Claude was unsure about puts it in the reel, joined to the piece it continues
-  await page.locator('#dec .dp.unsure').click();
+  const uns = page.locator('#dec .dp.unsure');
+  const unsMid = (+(await uns.getAttribute('data-start')) + +(await uns.getAttribute('data-end'))) / 2;
+  await uns.click();
   await decided();
   p = await project();
   R = await rows();
+  B = await bar();
+  // the row that holds the piece now (it may have joined the row of the piece it continues)
+  const back = await page.evaluate((m) => {
+    const e = [...document.querySelectorAll('#dec .dp[data-clip="c1"]')].find((x) => +x.dataset.start <= m && m <= +x.dataset.end);
+    const r = e.getBoundingClientRect(), box = document.querySelector('#dec').getBoundingClientRect();
+    return { status: e.dataset.status, lit: e.classList.contains('lit-in'), seen: r.top >= box.top && r.bottom <= box.bottom, at: +e.dataset.at, to: +e.dataset.to,
+      chip: (e.querySelector('.rtime') || {}).textContent || '' };
+  }, unsMid);
+  check('the clicked piece is in, still in view, and lights up', back.status === 'in' && back.lit && back.seen, JSON.stringify(back));
+  check('a note under the bar says it went in, where, and how long the reel is now', B.note.includes('נכנס לריל ב־') && B.note.includes('התארך') && B.mark,
+    JSON.stringify(B));
+  check('the bar marks the place, and the playhead waits there', B.ph >= back.at - 0.05 && B.ph <= back.to && back.chip.includes('בריל'), `${B.ph} in ${back.at}-${back.to}`);
   check('a click puts an unsure stretch in the reel, as part of the piece before it', p.plan.segments.length === 3 && p.plan.segments[0].clip_id === 'c1'
     && Math.abs(p.plan.segments[0].start - 0.4) < 0.06 && Math.abs(p.plan.segments[0].end - 3.2) < 0.06 && !R.some((r) => r.status === 'unsure')
     && R.some((r) => r.status === 'in' && r.say.includes('אה')), segsNow(p.plan));
@@ -149,6 +192,13 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   const outRow = R.find((r) => r.say.includes('שלום לכולם'));
   check('a click takes a piece out of the reel, marked as taken out by the creator', p.plan.segments.length === 2 && !!outRow && outRow.status === 'out'
     && outRow.why.includes('הוצא על ידך') && p.plan.dropped.some((d) => d.by === 'creator'), JSON.stringify(outRow));
+  B = await bar();
+  check('the note says it went out and how much shorter the reel is, and the bar marks where', B.note.includes('הוצא מהריל') && B.note.includes('התקצר') && B.cut && B.segs === 2,
+    JSON.stringify(B));
+  await page.locator('#rbhear').click();
+  await page.waitForFunction(() => S.live.playing, null, { timeout: 10000 });
+  check('"hear the cut" plays the reel across the place it was taken from', (await bar()).playing);
+  await page.evaluate(() => S.live.pause());
   await page.locator('#dec .dp.out', { hasText: 'שלום לכולם' }).click();
   await decided();
   p = await project();
@@ -158,6 +208,7 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await decided();
   p = await project();
   tk = await takesNow();
+  check('the note says the other take went in', (await bar()).note.includes('גרסה 2 נכנסה לריל'), (await bar()).note);
   check('a click on the other take puts it in the reel instead', p.plan.takes[0].chosen === 1 && p.plan.takes[0].by === 'creator' && !tk[0].inReel && tk[1].inReel
     && p.plan.segments.some((s) => s.clip_id === 'c1' && Math.abs(s.start - 7.7) < 0.1) && !p.plan.segments.some((s) => s.clip_id === 'c1' && s.start < 6.5 && s.end > 7.0),
     segsNow(p.plan));
@@ -182,6 +233,10 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await page.click('#tab-polish');
   await page.waitForSelector('.tclip');
   check('the polish tab has the timeline and every tool', (await clips()) === 3 && (await page.locator('.rail button').count()) === 9 && (await page.locator('#dec').count()) === 0);
+  check('a new reel has no subtitles until they are switched on', (await page.locator('.ccw').count()) === 0);
+  await page.click('#tog-cc');
+  await saved();
+  check('one switch turns them on', (await project()).plan.captions === true && (await page.locator('.ccw').count()) > 0);
   // the creator polishes (Claude adds none of it by itself): an opening text, a closing text, a dissolve into shot 2,
   // and a zoom and a warm look on shot 3. Then a fresh preview, to hold the live view against.
   await page.evaluate(() => edit((p) => {
@@ -526,7 +581,40 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   const w = idx.clips.c1.words.find((x) => x.word === 'לכולכם');
   check('the corrected word is stored, with the original kept', !!w && w.orig === orig, JSON.stringify(w));
   check('the corrected word shows in the subtitle track', (await page.locator('.ccw[title="לכולכם"]').count()) === 1);
+  // a word the transcription missed: + after a word adds one; × takes it away again
+  const first0 = (await get(`/api/projects/${NAME}/index`)).clips.c1.words[0];
+  const box0 = page.locator('.wedit .wbox').nth(0);
+  await box0.hover();
+  await box0.locator('.wplus').click();
+  await page.keyboard.type('חברים');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => [...document.querySelectorAll('.wedit .wd.added')].some((e) => e.value === 'חברים'));
+  idx = await get(`/api/projects/${NAME}/index`);
+  const nw = idx.clips.c1.words[1];
+  check('+ adds a word after the word, in the second half of its time', nw.word === 'חברים' && nw.added
+    && Math.abs(nw.start - (first0.start + first0.end) / 2) < 0.01 && idx.clips.c1.words[0].end === nw.start, JSON.stringify(idx.clips.c1.words.slice(0, 3)));
+  check('the added word shows in the subtitles', (await page.locator('.ccw[title="חברים"]').count()) === 1);
   await shot('05-captions-tab');
+  const added = page.locator('.wedit .wbox', { has: page.locator('.wd.added') }).first();
+  await added.hover();
+  await added.locator('.wx').click();
+  await page.waitForFunction(() => ![...document.querySelectorAll('.wedit .wd')].some((e) => e.value === 'חברים'));
+  idx = await get(`/api/projects/${NAME}/index`);
+  check('× on an added word takes it away, and the word before it has its time back', !idx.clips.c1.words.some((x) => x.word === 'חברים')
+    && idx.clips.c1.words[0].end === first0.end && (await page.locator('.ccw[title="חברים"]').count()) === 0);
+  // × on a word that was heard hides it from the subtitles; ↺ brings it back
+  const box2 = page.locator('.wedit .wbox').nth(2);
+  const w2 = await box2.locator('.wd').inputValue();
+  const ccw2 = await page.locator(`.ccw[title="${w2}"]`).count();
+  await box2.hover();
+  await box2.locator('.wx').click();
+  await page.waitForSelector('.wedit .wd.off');
+  check('× hides a word that was heard from the subtitles', ccw2 >= 1 && (await page.locator(`.ccw[title="${w2}"]`).count()) === ccw2 - 1
+    && (await box2.locator('.wx').innerText()) === '↺', `${w2}: ${ccw2}`);
+  await box2.locator('.wx').click();
+  await page.waitForFunction(() => !document.querySelector('.wedit .wd.off'));
+  check('and ↺ brings it back', (await page.locator(`.ccw[title="${w2}"]`).count()) === ccw2);
+  await page.locator('.wedit .wd').nth(1).click();   // the focus in a word field, as below expects
 
   // ---------------------------------------------------------------- subtitle style + brand kit
   await page.keyboard.press('Escape');  // leaves the word field

@@ -283,8 +283,9 @@ def _revision(reply: str, editor: Editor, plan: EditPlan, index: dict, images: O
 def plan_from(sel: Selection, index: dict, images: Optional[List[str]] = None,
               sounds: Optional[Dict[str, float]] = None) -> EditPlan:
     """The edit plan of Claude's choice of moments: its pieces in order, with every polish field at its
-    default (cuts, no texts, no music points); subtitles when the reel has speech, and the cover frame
-    in the middle of the opening. Then the decisions are made whole."""
+    default (cuts, no texts, no music points, no subtitles: most reels are finished in CapCut, which makes
+    its own; they are one switch away in the polish), and the cover frame in the middle of the opening.
+    Then the decisions are made whole."""
     clips = index["clips"]
     segs = [Segment(clip_id=k.clip_id, start=k.start, end=k.end, role=k.role, reframe=k.reframe,
                     keep_audio=k.keep_audio and bool(clips.get(k.clip_id, {}).get("has_audio", True)),
@@ -296,7 +297,6 @@ def plan_from(sel: Selection, index: dict, images: Optional[List[str]] = None,
                     ig_caption=sel.ig_caption, hashtags=sel.hashtags, cover_time=0.0, notes=sel.notes,
                     dropped=dropped, takes=takes)
     plan = sanitize(plan, index, images=images, sounds=sounds)
-    plan.captions = any(s.keep_audio and decisions.said(clips[s.clip_id], s.start, s.end) for s in plan.segments)
     if plan.segments:
         plan.cover_time = round(min(plan.timeline()[0][1] / 2, max(0.0, plan.duration() - 0.1)), 2)
     return decisions.settle(plan, index)
