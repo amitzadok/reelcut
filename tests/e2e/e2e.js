@@ -200,6 +200,40 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await page.keyboard.press('Space');
   await page.waitForTimeout(200);
   check('and the space bar stops it, on the decisions page too', !(await bar()).playing);
+  // while the reel plays, the list goes to the row that is playing (the list made short, so that it scrolls)
+  const follow = () => page.evaluate(() => {
+    const d = document.querySelector('#dec'), b = d.getBoundingClientRect(), t = S.playhead;
+    const row = [...d.querySelectorAll('#declist [data-at]')].find((x) => +x.dataset.at - 0.01 <= t && t < +x.dataset.to);
+    const r = row && row.getBoundingClientRect();
+    return { at: t, row: row ? row.dataset.at : null, seen: !!r && r.top >= b.top - 1 && r.bottom <= b.bottom + 1, top: d.scrollTop, max: d.scrollHeight - d.clientHeight };
+  });
+  const tlNow = await page.evaluate(() => RC.timeline(S.plan).map((x) => x.start));
+  const [listTop, phWas] = await page.evaluate(() => [document.querySelector('#dec').scrollTop, S.playhead]);
+  await page.evaluate(() => { const d = document.querySelector('#dec'); d.style.maxHeight = '260px'; d.scrollTop = d.scrollHeight; setPlayhead(0.2); });
+  await page.locator('#rbplay').click();
+  await page.waitForFunction(() => S.live.playing && S.playhead > 0.5, null, { timeout: 15000 });
+  await page.waitForTimeout(900);   // the list scrolls smoothly
+  let F = await follow();
+  check('play: the list goes to the row that is playing', F.seen && F.max > 40, JSON.stringify(F));
+  await page.evaluate((t) => setPlayhead(t + 0.2), tlNow[2]);
+  await page.waitForFunction((t) => S.live.playing && S.playhead > t + 0.5, tlNow[2], { timeout: 15000 });
+  await page.waitForTimeout(900);
+  F = await follow();
+  check('and it follows the reel as it plays on, to a piece further down', F.seen && F.at > tlNow[2], JSON.stringify(F));
+  // scrolled by hand while the reel plays, the list stays where the creator put it
+  const decBox = await page.locator('#dec').boundingBox();
+  await page.mouse.move(decBox.x + decBox.width / 2, decBox.y + 60);
+  await page.mouse.wheel(0, -4000);
+  await page.waitForTimeout(400);
+  const handTop = (await follow()).top;
+  await page.evaluate((t) => setPlayhead(t + 0.2), tlNow[1]);   // the shot without speech, at the end of the list
+  await page.waitForFunction((t) => S.live.playing && S.playhead > t + 0.5, tlNow[1], { timeout: 15000 });
+  await page.waitForTimeout(900);
+  F = await follow();
+  check('scrolled by hand while it plays, the list stays where it was put', F.top === handTop && !F.seen, JSON.stringify({ handTop, ...F }));
+  await page.evaluate(() => { S.live.pause(); document.querySelector('#dec').style.maxHeight = ''; });
+  await page.waitForFunction(() => !S.live.playing);
+  await page.evaluate(([top, t]) => { setPlayhead(t); document.querySelector('#dec').scrollTop = top; }, [listTop, phWas]);   // as it was, for what follows
   await shot('02-decisions');
   // "leave it out": the creator looked at what Claude was not sure about, and the question mark goes. It stays
   // Claude's decision, with its reason, so that bringing it back later still counts as a change to it

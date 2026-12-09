@@ -647,7 +647,7 @@ async function openProject(name) {
     S.plan = p.plan ? normalize(clone(p.plan)) : null;
     if (switching) {  // nothing of the previous project may leak into this one
       killLive();
-      Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false, tab: "decide", capOpen: false, dec: null, decBusy: false, decNote: null, decFocus: null, nowSeg: null, ask: null,
+      Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false, tab: "decide", capOpen: false, dec: null, decBusy: false, decNote: null, decFocus: null, nowSeg: null, ask: null, wasPlaying: false, followed: null, decScrolled: 0,
         view: "live", preRevise: null, draft: { chat: "", settings: null, perf: null }, music: null, peaks: {}, csv: null, trk: null, perfOpen: false, shotBusy: false, perfRead: null,
         openMsgs: new Set(), openNotes: false, src: null, showKeys: false, copied: null, addOver: false });
       api("GET", "/api/profile").then((prof) => { S.brand = prof.brand || null; }).catch(() => {});
@@ -766,7 +766,8 @@ function renderProject() {
       h("div", { class: "decide", id: "decide" },
         h("aside", { class: "panel", id: "panel" }),
         h("section", { class: "viewer", id: "viewer" }),
-        h("section", { class: "dec", id: "dec" }, h("div", { class: "decplay", id: "decplay", hidden: true }), h("div", { id: "declist" })),
+        h("section", { class: "dec", id: "dec", onwheel: decScrolledByHand, ontouchmove: decScrolledByHand, onpointerdown: decScrolledByHand },
+          h("div", { class: "decplay", id: "decplay", hidden: true }), h("div", { id: "declist" })),
         divider("panel"), divider("viewer")));
     applyLayout();
     startLive();
@@ -1353,6 +1354,24 @@ function showRowAt(t) {
   row.classList.remove("lit-in"); void row.offsetWidth; row.classList.add("lit-in");
   setTimeout(() => row.classList.remove("lit-in"), 2200);
 }
+// While the reel plays, the list follows it: the row that is playing is brought into view when it is not
+// (to the middle of the list, so that what comes next is seen too). When the creator scrolls the list
+// themselves, it waits a few seconds before it follows again; play from a stop always takes them there.
+const FOLLOW_PAUSE = 4000;
+function followRow() {
+  const box = $("#dec");
+  if (!box || !S.live || !S.live.playing || Date.now() - (S.decScrolled || 0) < FOLLOW_PAUSE) return;
+  const t = S.playhead, rows = [...box.querySelectorAll("#declist [data-at]")];
+  const row = rows.find((x) => +x.dataset.at - 0.01 <= t && t < +x.dataset.to) || rows.find((x) => +x.dataset.seg === segAt(t));
+  if (!row || row === S.followed) return;
+  S.followed = row;
+  const r = row.getBoundingClientRect(), b = box.getBoundingClientRect();
+  if (r.top < b.top + 40 || r.bottom > b.bottom - 40) row.scrollIntoView({ block: "center", behavior: "smooth" });
+}
+function decScrolledByHand(e) {
+  // a wheel, a finger, or the scrollbar (a press on the list itself, not on a row)
+  if (e.type !== "pointerdown" || e.target === e.currentTarget) S.decScrolled = Date.now();
+}
 // while the reel plays, the piece that is playing is marked in the list and on the bar
 function markNow() {
   const k = segAt(S.playhead);
@@ -1422,7 +1441,13 @@ function startLive() {
     const name = encodeURIComponent(S.project.name);
     S.live = RCLive.create({
       onTime: (t) => { if (S.live) setPlayhead(t, false); },
-      onState: () => { if (S.live) { updatePlayBtn(); if (S.rec && !S.live.playing) stopRecord(); } },   // a recording ends when the reel stops
+      onState: () => {
+        if (!S.live) return;
+        updatePlayBtn();
+        if (S.rec && !S.live.playing) stopRecord();   // a recording ends when the reel stops
+        if (S.live.playing && !S.wasPlaying) { S.decScrolled = 0; S.followed = null; followRow(); }   // play: the list goes to what plays
+        S.wasPlaying = S.live.playing;
+      },
       framing: (q) => api("GET", `/api/projects/${name}/framing/${q.clip_id}?start=${q.start}&end=${q.end}&reframe=${q.reframe}`),
     });
     S.live.el.addEventListener("click", togglePlay);
@@ -3011,7 +3036,7 @@ function setPlayhead(t, seek = true) {
   const tt = $("#tltime");
   if (tt) tt.textContent = `${tc(S.playhead)} / ${tc(total)}`;
   const rph = $("#rbph");
-  if (rph) { rph.style.left = (100 * S.playhead / (total || 1)) + "%"; $("#rbtime").textContent = `${tc(S.playhead)} / ${tc(total)}`; markNow(); }
+  if (rph) { rph.style.left = (100 * S.playhead / (total || 1)) + "%"; $("#rbtime").textContent = `${tc(S.playhead)} / ${tc(total)}`; markNow(); if (!seek) followRow(); }
   if (seek && S.live) { goLive(); S.live.seek(S.playhead); }
   paintFrames();
   // keep the playhead visible while playing

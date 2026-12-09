@@ -66,7 +66,8 @@ while a click is on its way; **the parts of the type** above the list (in order,
 each, the optional summary with none; a click on a part moves the reel to its first piece; the opening missing when
 it is taken out, and back as the opening when it is put back); the bar of the reel under the live view (its pieces, the time, a
 click and a drag that move the reel, the piece playing there lit in the list, its play button, the space bar on this
-page), every piece in the reel saying where in the reel it plays; a click brings back the unsure stretch as part of
+page; **while the reel plays, the list goes to the row that is playing** and follows it to a piece further down, and
+stays where the creator put it when they scroll it by hand), every piece in the reel saying where in the reel it plays; a click brings back the unsure stretch as part of
 the piece it continues (after **"להשאיר בחוץ"** on it first: it stays out, sure now and still Claude's decision with
 its reason, nothing in the reel moves, and the question mark and its explanation go with a word under the row), and
 the piece lights up and **stays where it was clicked** (nothing jumps), right under the
