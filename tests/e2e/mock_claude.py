@@ -46,11 +46,29 @@ HOOKS = {"reply": "הנה שלוש פתיחות שונות. בחרו אחת וא
     {"title": "שאלה על המסך", "why": "שאלה גורמת לצופה לחכות לתשובה.",
      "pieces": [{"clip_id": "c1", "start": 0.4, "end": 1.6, "keep_audio": True}], "text": "איך עורכים רילז בדקה?"}]}
 
-LEARNED = {"summary": "קצב מהיר, פתיחה בפנים, טקסט הוק גדול בשנייה הראשונה.",
-           "rules": [{"text": "לפתוח בשוט פנים עם הוק מדובר", "category": "hook", "confidence": 4},
-                     {"text": "שוטים קצרים, ממוצע מתחת ל-2 שניות", "category": "pacing", "confidence": 3}],
-           "insights": ["רילז עם הוק טקסט בשנייה הראשונה קיבלו פי 2 שמירות"]}
+SCREEN = {"insights": True, "views": 12340, "reach": 9100, "likes": 812, "comments": 40, "saves": 120, "shares": 33,
+          "follows": None, "avg_watch_s": 6.5, "skip_rate": 31.5, "length_s": 9.2}
 reviews = 0
+
+
+def learned(texts: list) -> dict:
+    """The learned profile: one rule from each source the evidence has, with the ids it names, and one rule with an id
+    that is not in the evidence (reelcut drops it: it counts only what it can check). The openings of the published
+    videos whose pictures came are described."""
+    ev = json.loads(texts[0].split("# Evidence\n\n", 1)[1])
+    rules = [{"text": "שורה ממוצאת", "category": "content", "source": "corrections", "applies": ["R99"], "support": ["R99"]}]
+    if ev.get("corrections"):
+        ids = [r["id"] for r in ev["corrections"]]
+        rules.append({"text": "לפתוח בתוצאה, לא בהקדמה", "category": "hook", "source": "corrections", "applies": ids, "support": ids})
+    if ev.get("published"):
+        ids = [v["id"] for v in ev["published"]]
+        rules.append({"text": "שוטים קצרים, ממוצע מתחת ל-2 שניות", "category": "pacing", "source": "published",
+                      "applies": ids, "support": ids[:-1] or ids})
+    if ev.get("performance"):
+        ids = [r["id"] for r in ev["performance"]["reels"]]
+        rules.append({"text": "פתיחה בתוצאה מורידה את אחוז הדילוג", "category": "hook", "source": "performance", "applies": ids, "support": ids})
+    return {"summary": "פותח בתוצאה, קצב מהיר, בלי הקדמות.", "rules": rules,
+            "openings": [{"id": t, "look": "פנים מול המצלמה"} for t in texts if re.fullmatch(r"P\d+", t)]}
 
 
 def video_parts(texts: list) -> list:
@@ -62,11 +80,13 @@ def video_parts(texts: list) -> list:
     return [re.sub(r" \(optional\)$", "", m.group(1)).split(": ", 1)[0] for m in re.finditer(r"^\d+\. (.+)$", block, re.M)]
 
 
-def answer(system: str, texts: list) -> dict:
+def answer(system: str, texts: list, images: int = 0) -> dict:
     """The JSON of a first edit, of the openings, or of the learned style. With a video type, the opening serves its
     first part and every other piece its second (for tips: the opening, then the tips; the summary is optional)."""
-    if "editing fingerprint" in system:
-        return LEARNED
+    if "DECIDES their videos" in system:
+        return learned(texts)
+    if system.startswith("You read numbers off a screenshot"):
+        return SCREEN if images else {"insights": False}
     if any(t.startswith("# Three alternative openings") for t in texts):
         return HOOKS
     parts = video_parts(texts)
@@ -222,7 +242,7 @@ class Handler(BaseHTTPRequestHandler):
                                    any(b["type"] == "text" and b["text"].startswith("# The edit as it is now") for b in back))
                 calls = []
         else:
-            text = json.dumps(answer(system, texts), ensure_ascii=False)
+            text = json.dumps(answer(system, texts, images), ensure_ascii=False)
         msg = {"id": "msg_test", "type": "message", "role": "assistant", "model": body["model"], "stop_sequence": None,
                "usage": {"input_tokens": 1, "output_tokens": 1}}
         if not body.get("stream"):

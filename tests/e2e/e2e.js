@@ -49,6 +49,16 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
      in the live view they are laid over it. */
   const GRID = [];
   for (const y of [0.04, 0.09, 0.14, 0.28, 0.34, 0.4, 0.46, 0.84, 0.9, 0.96]) for (let x = 0.1; x < 1; x += 0.2) GRID.push([x, y]);
+  // every point of an element on screen is the element itself or inside it: nothing lies over it
+  const onTop = (sel) => page.evaluate((sel) => {
+    const el = document.querySelector(sel), r = el && el.getBoundingClientRect();
+    if (!r) return false;
+    // every 5 pixels (the handles that resize the columns are only 9 wide), inside the round corners
+    for (let x = r.left + 14; x < r.right - 14; x += 5) for (let y = r.top + 14; y < r.bottom - 14; y += 5) {
+      if (!el.contains(document.elementFromPoint(x, y))) return false;
+    }
+    return true;
+  }, sel);
   const fileColours = (url, t, pts = GRID) => page.evaluate(async ({ url, t, pts }) => {
     const v = document.createElement('video');
     v.muted = true; v.preload = 'auto'; v.src = url;
@@ -59,6 +69,7 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
     c.width = 270; c.height = 480;
     const g = c.getContext('2d', { willReadFrequently: true });
     g.drawImage(v, 0, 0, c.width, c.height);
+    v.removeAttribute('src'); v.load();   // let go of the file: the browser has six connections to the app
     return pts.map(([x, y]) => Array.from(g.getImageData(Math.floor(x * c.width), Math.floor(y * c.height), 1, 1).data.slice(0, 3)));
   }, { url, t, pts });
   const liveColours = (pts = GRID) => page.evaluate((pts) => S.live.pixels(pts), pts);
@@ -203,6 +214,15 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
     && R.some((r) => r.status === 'in' && r.say.includes('אה')), segsNow(p.plan));
   check('the edit on screen is the saved one', (await page.evaluate(() => JSON.stringify(S.plan.segments.map((s) => [s.clip_id, s.start, s.end, s.role])))) === segsNow(p.plan));
   check('a decision is saved at once, with no version of its own', p.versions.length === 2);
+  // what Claude left out and the creator brought back: they are asked why, right under the row (not a must)
+  const ask = () => page.evaluate(() => { const e = document.querySelector('#dask'); return e ? { text: e.textContent, done: e.classList.contains('done'),
+    after: (e.previousElementSibling || {}).dataset || {} } : null; });
+  let A = await ask();
+  check('after a click that changes what Claude decided, the creator is asked why, under the row', !!A && A.text.includes('למה החזרת את זה?') && !A.done
+    && +A.after.start <= unsMid && unsMid <= +A.after.end && (await page.locator('#dask .askchips .chip').count()) === 6, JSON.stringify(A));
+  await page.locator('#dask .askchips .chip', { hasText: 'סיפור אישי' }).click();
+  await page.waitForSelector('#dask.done');
+  check('a reason picked is saved, and the page says so', (await ask()).text.includes('נשמר: סיפור אישי'));
   // a click takes a piece out; a second click brings it back where it was
   const segs0 = segsNow(p.plan);
   await page.locator('#dec .dp.in', { hasText: 'שלום לכולם' }).click();
@@ -212,6 +232,13 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   const outRow = R.find((r) => r.say.includes('שלום לכולם'));
   check('a click takes a piece out of the reel, marked as taken out by the creator', p.plan.segments.length === 2 && !!outRow && outRow.status === 'out'
     && outRow.why.includes('הוצא על ידך') && p.plan.dropped.some((d) => d.by === 'creator'), JSON.stringify(outRow));
+  A = await ask();
+  check('the next click that changes what Claude decided asks about itself', !!A && A.text.includes('למה הוצאת את זה?')
+    && (await page.locator('#dask').count()) === 1, JSON.stringify(A));
+  await page.fill('#askwhy', 'פתיחה חלשה מדי');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#dask.done');
+  check('a reason in the creator\'s own words shows with the decision', (await rows()).find((r) => r.say.includes('שלום לכולם')).why.includes('פתיחה חלשה מדי'));
   PS = await strip();
   check('without its opening, the reel shows the opening as missing', PS[0].part === 'פתיחה' && PS[0].cls.includes('missing') && PS[0].text.includes('חסר'), JSON.stringify(PS));
   B = await bar();
@@ -225,6 +252,8 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await decided();
   p = await project();
   check('and a second click puts it back where it was', segsNow(p.plan) === segs0, `${segs0} -> ${segsNow(p.plan)}`);
+  check('taking back one\'s own click asks nothing, and the piece has Claude\'s reason again', (await ask()) === null
+    && (await rows()).find((r) => r.say.includes('שלום לכולם')).why.includes('פנייה לצופים'), JSON.stringify((await rows()).find((r) => r.say.includes('שלום לכולם'))));
   PS = await strip();
   check('as the opening of the type again', p.plan.segments[0].part === 'פתיחה' && PS[0].cls.includes('has'), JSON.stringify(PS));
   // the other take
@@ -233,6 +262,10 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   p = await project();
   tk = await takesNow();
   check('the note says the other take went in', (await bar()).note.includes('גרסה 2 נכנסה לריל'), (await bar()).note);
+  A = await ask();
+  check('another take is asked about too', !!A && A.text.includes('למה הגרסה הזאת?') && A.after.group === '0', JSON.stringify(A));
+  await page.click('#askskip');
+  check('and the question can be skipped', (await ask()) === null);
   check('a click on the other take puts it in the reel instead', p.plan.takes[0].chosen === 1 && p.plan.takes[0].by === 'creator' && !tk[0].inReel && tk[1].inReel
     && p.plan.segments.some((s) => s.clip_id === 'c1' && Math.abs(s.start - 7.7) < 0.1) && !p.plan.segments.some((s) => s.clip_id === 'c1' && s.start < 6.5 && s.end > 7.0),
     segsNow(p.plan));
@@ -242,6 +275,8 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await decided();
   p = await project();
   check('and back to the first take', segsNow(p.plan) === segs0 && p.plan.takes[0].chosen === 0, segsNow(p.plan));
+  check("Claude's take again, with Claude's reason, and nothing asked", (await ask()) === null && p.plan.takes[0].by === 'claude'
+    && (await page.locator('.dtakes .why').innerText()).includes('הקצב טבעי'));
   check('a decision is a change by hand: Claude keeps a version of it before its next change', await page.evaluate(() => S.manual));
   // a piece plays from the footage, and stops at its end
   const firstRow = page.locator('#dec .dp.in', { hasText: 'שלום לכולם' });
@@ -1880,20 +1915,41 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
     check('and with that piece deleted the edit is what it was', (await clips()) === n0 && (await project()).render_key === key0);
   }
 
-  // ---------------------------------------------------------------- post: CSV import, learning, export
-  await tool('post');
+  // ---------------------------------------------------------------- the numbers after publishing: a screenshot, a CSV, learning
+  await page.click('#btnperf');
+  await page.waitForSelector('#perfpanel');
+  check('nothing lies over the numbers panel (a click anywhere on it lands on it, not on a handle under the top bar)', await onTop('#perfpanel'));
+  check('the numbers have a button at the top of the reel', (await page.locator('#perfpanel #shotdrop').count()) === 1
+    && (await page.locator('[data-k="perf-skip_rate"]').count()) === 1 && (await page.locator('[data-k="perf-published_len_s"]').getAttribute('placeholder')).includes('בכלי'));
+  await page.setInputFiles('#shotfile', `${MEDIA}/photo.jpg`);
+  await page.waitForSelector('#readnote', { timeout: 30000 });
+  const perfVal = (k) => page.locator(`[data-k="perf-${k}"]`).inputValue();
+  check('Claude reads the numbers off a screenshot of the insights, and they wait to be checked', (await perfVal('skip_rate')) === '31.5'
+    && (await perfVal('views')) === '12340' && (await perfVal('published_len_s')) === '9.2' && (await page.locator('#perfpanel .field.filled').count()) === 9,
+    `${await perfVal('skip_rate')} ${await page.locator('#perfpanel .field.filled').count()}`);
+  await page.fill('[data-k="perf-skip_rate"]', '30');      // the creator fixes a number before it is saved
+  await page.click('#saveperf');
+  await page.waitForSelector('#toast:has-text("נשמרו")');
+  p = await project();
+  check('what the creator checked is saved', p.performance.skip_rate === 30 && p.performance.published_len_s === 9.2 && p.performance.views === 12340, JSON.stringify(p.performance));
   await page.setInputFiles('#csvfile', `${MEDIA}/posts.csv`);
   await page.waitForSelector('.csvlist .line');
   check('the CSV rows are offered', (await page.locator('.csvlist .line').count()) === 2);
   await page.locator('.csvlist .line').first().click();
-  check('numbers from the CSV filled the form', (await page.locator('[data-k="perf-views"]').inputValue()) === '12340' && (await page.locator('[data-k="perf-avg_watch_s"]').inputValue()) === '7');
+  check('numbers from the CSV filled the form', (await perfVal('views')) === '12340' && (await perfVal('avg_watch_s')) === '7' && (await perfVal('skip_rate')) === '30');
   await page.click('#saveperf');
   await page.waitForSelector('#toast:has-text("נשמרו")');
+  await page.keyboard.press('Escape');
+  check('Esc closes the panel', (await page.locator('#perfpanel').count()) === 0);
+  await page.click('#btnperf');
   await page.click('#learn');
   await page.waitForSelector('#toast:has-text("התעדכן")', { timeout: 60000 });
+  await page.click('#btnperf');
   await page.click('#learn');
   await page.waitForSelector('#toast:has-text("כבר למדתי")', { timeout: 60000 });
-  check('learning twice from the same reel is skipped', true);
+  check('learning twice from the same evidence asks Claude once', true);
+  await tool('post');
+  check('the polish has no numbers of its own any more', (await page.locator('[data-k="perf-views"]').count()) === 0);
   await page.click('#mkexport');
   await page.waitForSelector('#dlexport', { timeout: 240000 });
   const zip = await page.request.get(BASE + (await page.locator('#dlexport').getAttribute('href')));
@@ -1922,7 +1978,9 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await shot('13b-capcut');
   const ccMeta = await page.evaluate((url) => new Promise((ok) => {
     const v = document.createElement('video');
-    v.preload = 'metadata'; v.onloadedmetadata = () => ok({ d: v.duration, w: v.videoWidth, h: v.videoHeight }); v.onerror = () => ok(null); v.src = url;
+    // let go of the file once it is read: a video left half loaded keeps one of the browser's six connections to the app
+    const done = (r) => { v.removeAttribute('src'); v.load(); ok(r); };
+    v.preload = 'metadata'; v.onloadedmetadata = () => done({ d: v.duration, w: v.videoWidth, h: v.videoHeight }); v.onerror = () => done(null); v.src = url;
   }), cc.url);
   const cutLen = p.plan.segments.reduce((a, s) => a + (s.end - s.start), 0);
   check('the rough cut is upright, with every piece whole, at normal speed and cut to cut', !!ccMeta && ccMeta.w === 1080 && ccMeta.h === 1920
@@ -1934,6 +1992,7 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   check('the subtitles are a SubRip file of the speech, each line right to left, none past the end', blocks.length > 0 && srtOk
     && !srtText.replace(/\r\n/g, '').includes('\n') && lastEnd[0] * 3600 + lastEnd[1] * 60 + lastEnd[2] + lastEnd[3] / 1000 <= ccMeta.d + 0.05,
     JSON.stringify(srtText.slice(0, 160)));
+  check('nothing lies over the CapCut panel (a click anywhere on it lands on it, not on a handle under the top bar)', await onTop('#cappanel'));
   const [openResp] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/capcut/open')), page.click('#capopen')]);
   const opened = await openResp.json();
   if (!opened.opened) await page.waitForSelector('#toast:has-text("הקבצים נמצאים ב")');
@@ -1973,14 +2032,47 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
 
   // ---------------------------------------------------------------- style page
   await page.click('a:has-text("הסגנון שלי")');
-  await page.waitForSelector('.rule');
-  check('learned rules and the brand kit show on the style page', (await page.locator('.rule').count()) === 2 && (await page.locator('.capprev').count()) === 1);
-  await page.fill('.card input[placeholder^="כלל"]', 'בלי מוזיקה ברקע כשאני מדבר');
+  await page.waitForSelector('#learnedcard');
+  const learnedRows = () => page.locator('#learnedcard .rule.learned').evaluateAll((els) => els.map((e) => ({ text: e.querySelector('input').value,
+    count: (e.querySelector('.chip.count') || {}).textContent || '' })));
+  let LR = await learnedRows();
+  check('what was learned shows with how many reels agree with it, and from where', LR.length === 1 && LR[0].text === 'לפתוח בתוצאה, לא בהקדמה'
+    && LR[0].count.includes('1 מתוך 1') && LR[0].count.includes('מהתיקונים שלך'), JSON.stringify(LR));
+  check('a rule whose reels Claude made up is not there', !(await page.locator('.page').innerText()).includes('ממוצאת'));
+  check('what the numbers suggest is a hypothesis until there are 15 reels with numbers', (await page.locator('#hypcard .rule.hyp').count()) === 1
+    && (await page.locator('#perfcount').innerText()).includes('1 רילים עם מספרים, מתוך 15'), await page.locator('#perfcount').innerText());
+  check('and a hypothesis is not given to Claude', !(await get('/api/profile')).rules.some((r) => r.text.includes('אחוז הדילוג')));
+  await page.locator('#hypcard [data-k="adopt"]').click();
+  await page.waitForSelector('#minecard .rule.mine');
+  check('a hypothesis the creator agrees with becomes their own rule', (await page.locator('#minecard .rule.mine input').first().inputValue()).includes('אחוז הדילוג')
+    && (await page.locator('#hypcard .rule.hyp').count()) === 0);
+  check('the brand kit shows on the style page', (await page.locator('.capprev').count()) === 1);
+  await page.fill('#minecard input[placeholder^="כלל"]', 'בלי מוזיקה ברקע כשאני מדבר');
   await page.click('#addrule');
   await page.click('#saveprofile');
   await page.waitForTimeout(500);
   const prof = await get('/api/profile');
-  check('my own rule is kept, and so is the brand kit', prof.rules.some((r) => r.source === 'user') && !!prof.brand);
+  check('my own rules are kept, and so is the brand kit', prof.rules.filter((r) => r.source === 'user').length === 2 && !!prof.brand
+    && prof.rules.some((r) => r.source === 'learned' && r.support === 1 && r.of === 1), JSON.stringify(prof.rules));
+  // the videos already published: no folder dialog on this computer, so the path is pasted; each video is measured, then learned from
+  await page.click('#pubpick');
+  await page.waitForSelector('#pubpath');
+  await page.fill('#pubpath', MEDIA);
+  await page.click('#pubgo');
+  await page.waitForSelector('#toast:has-text("התעדכן מהסרטונים")', { timeout: 180000 });
+  const pubRows = await page.locator('#pubcard .prow[data-file]').evaluateAll((els) => els.map((e) => ({ file: e.dataset.file, text: e.innerText.replace(/\n/g, ' '),
+    img: !!e.querySelector('img') })));
+  check('the published videos are measured: length, cuts, how much is speech, and what is said first', pubRows.length === 2
+    && pubRows.every((r) => r.img) && pubRows.some((r) => r.file === 'h.mp4' && r.text.includes('״שלום לכולם')) && pubRows.some((r) => r.file === 'v.mp4' && r.text.includes('0%')),
+    JSON.stringify(pubRows));
+  const pubData = await get('/api/published');
+  check('Claude looked at their openings once, and its words are kept', pubData.videos.every((v) => v.opening_look === 'פנים מול המצלמה'), JSON.stringify(pubData.videos));
+  LR = await learnedRows();
+  check('and what they teach is learned, counted in published videos', LR.some((r) => r.text.startsWith('שוטים קצרים') && r.count.includes('1 מתוך 2')
+    && r.count.includes('סרטונים') && r.count.includes('מהסרטונים שפרסמת')), JSON.stringify(LR));
+  await page.click('#pubrefresh');
+  await page.waitForFunction(() => !document.querySelector('#pubjob') && !document.querySelector('#pubrefresh[disabled]'), null, { timeout: 60000 });
+  check('a second look measures nothing again', (await page.locator('#pubcard .prow[data-file]').count()) === 2);
   // the video types: a part renamed, one added and moved up, one made optional; a type added; one back to its default
   const review = page.locator('.ttype[data-type="review"]');
   await review.locator('.tthead').click();
@@ -2026,6 +2118,23 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await page.waitForSelector('.pcard');
   await page.waitForSelector('#types .pick.on');
   check('the form remembers the type picked last', (await page.locator('#types .pick.on').innerText()) === 'טיפים');
+  // a screenshot of the insights dropped on the reel's card: the reel opens, with the numbers read and waiting to be checked
+  check('a reel with numbers says so on its card', (await page.locator(`.pcard[data-name="${NAME}"] .chip:has-text("יש מספרים")`).count()) === 1);
+  const jpg = require('fs').readFileSync(`${MEDIA}/photo.jpg`).toString('base64');
+  await page.evaluate(({ name, jpg }) => {
+    const bytes = Uint8Array.from(atob(jpg), (c) => c.charCodeAt(0));
+    const dt = new DataTransfer();
+    dt.items.add(new File([bytes], 'insights.jpg', { type: 'image/jpeg' }));
+    const card = document.querySelector(`.pcard[data-name="${name}"]`);
+    card.dispatchEvent(new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true }));
+    card.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  }, { name: NAME, jpg });
+  await page.waitForSelector('#readnote', { timeout: 30000 });
+  check('a screenshot dropped on a reel card opens the reel with its numbers read', (await page.evaluate(() => location.hash)) === `#/p/${NAME}`
+    && (await page.locator('[data-k="perf-skip_rate"]').inputValue()) === '31.5');
+  await page.keyboard.press('Escape');
+  await page.click('#navhome');
+  await page.waitForSelector('.pcard');
   await page.click('a:has-text("הסגנון שלי")');
   await page.waitForSelector('#navback');
   check('from the list, the style page leads back to the list', (await page.locator('#navback').innerText()).includes('חזרה לרילים שלי'));
@@ -2138,6 +2247,7 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
       c.width = 540; c.height = 960;
       const g = c.getContext('2d', { willReadFrequently: true });
       g.drawImage(v, 0, 0, c.width, c.height);
+      v.removeAttribute('src'); v.load();
       const d = g.getImageData(0, 0, 540, 960).data;
       let l = 1e9, top = 1e9, rt = -1, b = -1, count = 0;   // the box in the text's own pink, which nothing else in the picture has
       for (let y = 0; y < 960; y++) for (let x = 0; x < 540; x++) { const k = (y * 540 + x) * 4; if (d[k] > 200 && d[k + 1] > 40 && d[k + 1] < 125 && d[k + 2] > 150 && d[k + 2] < 235) { count++; l = Math.min(l, x); rt = Math.max(rt, x); top = Math.min(top, y); b = Math.max(b, y); } }

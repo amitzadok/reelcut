@@ -326,13 +326,12 @@ def test_choosing_an_opening(client, project):
     assert project.hooks()["applied"] == 0
 
 
-def test_learning_is_skipped_when_nothing_changed(client, project, monkeypatch):
+def test_learning_says_when_there_was_nothing_new(client, project, monkeypatch):
     calls = []
-    monkeypatch.setattr(profile, "up_to_date", lambda p: True)
-    monkeypatch.setattr(profile, "learn", lambda *a, **k: calls.append(1))
+    monkeypatch.setattr(profile, "learn", lambda projects, p=None, force=False: calls.append(p.name) or profile.load())
     client.post(API + "/learn")
     job = wait_job(client)
-    assert job["status"] == "done" and calls == [] and "כבר למדתי" in job["logs"][-1]
+    assert job["status"] == "done" and calls == ["demo"] and "כבר למדתי" in job["logs"][-1]
 
 
 # ------------------------------------------------------------------ item to follow

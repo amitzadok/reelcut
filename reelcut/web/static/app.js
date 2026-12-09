@@ -79,6 +79,7 @@ const IC = {
   mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   wave: '<path d="M3 10v4M7.5 6v12M12 3v18M16.5 7v10M21 10v4"/>',
+  chart: '<path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 6-7"/>',
 };
 function icon(n, size) { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("class", "i"); if (size) { s.style.width = s.style.height = size + "px"; } s.innerHTML = IC[n] || ""; return s; }
 
@@ -162,8 +163,12 @@ const CAP_PRESETS = [
   ["נקי", { size: 68, color: "#FFFFFF", highlight: "#FFFFFF", position: "bottom", box: true, max_words: 4 }],
   ["ניאון", { size: 92, color: "#FFFFFF", highlight: "#00E5FF", position: "bottom", box: false, max_words: 2 }],
 ];
-const CATS = { pacing: "קצב", structure: "מבנה", hook: "פתיחה", text: "טקסטים", captions: "כתוביות", look: "מראה", transitions: "מעברים", audio: "סאונד", length: "אורך", other: "כללי" };
-const PERF = { views: "צפיות", reach: "חשיפה", likes: "לייקים", comments: "תגובות", saves: "שמירות", shares: "שיתופים", follows: "עוקבים חדשים", avg_watch_s: "זמן צפייה ממוצע (שנ׳)" };
+// what the learning is about (decisions only), and what rules were about before it was (a rule of the creator's keeps it)
+const CATS = { content: "מה נכנס", order: "סדר", hook: "פתיחה", length: "אורך", pacing: "קצב", structure: "מבנה", other: "כללי" };
+const OLD_CATS = { text: "טקסטים", captions: "כתוביות", look: "מראה", transitions: "מעברים", audio: "סאונד" };
+// the numbers that say something about the editing (the opening, the pace), and the rest: shown, not learned from
+const PERF_EDIT = { skip_rate: "אחוז דילוג (%)", avg_watch_s: "זמן צפייה ממוצע (שנ׳)", published_len_s: "אורך הסרטון שפורסם (שנ׳)" };
+const PERF = { views: "צפיות", reach: "חשיפה", likes: "לייקים", comments: "תגובות", saves: "שמירות", shares: "שיתופים", follows: "עוקבים חדשים" };
 const KEYS = [
   ["רווח", "ניגון ועצירה"], ["S", "חיתוך הקטע במקום הסמן"], ["D", "שכפול הנבחר"], ["Delete", "מחיקת הנבחר"],
   ["⌘Z", "ביטול הפעולה האחרונה"], ["⇧⌘Z", "ביצוע שוב"], ["← →", "פריים אחד (עם Shift: שנייה)"], ["Esc", "ביטול הבחירה"],
@@ -200,6 +205,7 @@ const S = {
   project: null, index: null, plan: null, sel: null, tool: "chat", allScope: false,
   tab: "decide", dec: null, decBusy: false,         // the page of a reel: the decisions (what is in, what is out and why) or the polish
   decNote: null, decFocus: null, nowSeg: null,       // the decisions page: what the last click did, the row clicked, the piece playing
+  ask: null,                                         // ...and the question after a click that changed Claude's decision: why?
   hist: [], fut: [], manual: false, saveT: null, saving: false,
   pps: null, playhead: 0, job: null, pollTimer: null, showLog: false, showKeys: false,
   view: "live", live: null, liveSrc: null, liveTimer: null,   // the viewer: the live edit (live.js) or the finished file
@@ -261,12 +267,24 @@ async function renderHome() {
     newProjectForm(),
     projects.length ? h("section", { class: "mine" }, h("h2", {}, "הרילים שלי"),
       h("div", { class: "projects" }, projects.map((p) =>
-        h("a", { class: "pcard", href: `#/p/${encodeURIComponent(p.name)}` },
+        h("a", { class: "pcard", href: `#/p/${encodeURIComponent(p.name)}`, "data-name": p.name, title: p.has_plan ? "אפשר לגרור לכאן צילום מסך של התובנות מאינסטגרם" : null,
+          ondragover: (e) => { if (p.has_plan && [...e.dataTransfer.items].some((x) => x.type.startsWith("image/"))) { e.preventDefault(); e.currentTarget.classList.add("over"); } },
+          ondragleave: (e) => e.currentTarget.classList.remove("over"),
+          ondrop: (e) => {
+            const f = [...e.dataTransfer.files].find((x) => x.type.startsWith("image/"));
+            e.currentTarget.classList.remove("over");
+            if (!f || !p.has_plan) return;
+            e.preventDefault();
+            S.pendingShot = { name: p.name, file: f };
+            location.hash = `#/p/${encodeURIComponent(p.name)}`;
+          } },
           h("div", { class: "thumb", style: p.thumb ? { backgroundImage: `url("${p.thumb}")` } : {} }),
           h("div", { class: "body" }, h("strong", {}, p.title), h("div", { class: "brief" }, p.brief),
             h("div", { class: "row" },
               p.job && p.job.status === "running" ? h("span", { class: "chip warn" }, JOBNAME[p.job.kind] + "…") :
-                p.outputs.final ? h("span", { class: "chip ok" }, "מוכן") : p.has_plan ? h("span", { class: "chip" }, "בעריכה") : h("span", { class: "chip" }, "חדש"))))))) : null);
+                p.outputs.final ? h("span", { class: "chip ok" }, "מוכן") : p.has_plan ? h("span", { class: "chip" }, "בעריכה") : h("span", { class: "chip" }, "חדש"),
+              p.has_numbers ? h("span", { class: "chip", title: "הוזנו מספרים מאינסטגרם" }, icon("chart", 11), "יש מספרים") : null)))))) : null,
+    projects.some((p) => p.has_plan) ? h("p", { class: "small muted" }, "אחרי הפרסום: גוררים צילום מסך של ״תובנות״ הריל מאינסטגרם אל הכרטיס שלו, ו-Claude קורא את המספרים.") : null);
 }
 
 const PHOTO_FILE = /\.(jpe?g|png|webp|heic|heif)$/i;   // a photo in the raw footage becomes a piece that stands still (and moves slowly)
@@ -474,46 +492,145 @@ async function renderStyle() {
   const back = S.backTo || { hash: "#/", label: "חזרה לרילים שלי" };
   fill(app, topbar(h("a", { class: "btn ghost sm navback", id: "navback", href: back.hash, title: "חזרה למקום שממנו הגעתם" }, icon("back", 14), back.label)),
     h("div", { class: "page" }, "טוען…"));
-  let prof;
-  try { prof = await api("GET", "/api/profile"); } catch (e) { return toast(e.message, true); }
+  let prof, pub;
+  try { [prof, pub] = await Promise.all([api("GET", "/api/profile"), api("GET", "/api/published")]); } catch (e) { return toast(e.message, true); }
   const page = $(".page");
   const typesCard = h("div", { class: "card stack", id: "typescard" }, h("h2", {}, "סוגי סרטונים"), h("div", { class: "muted" }, "טוען…"));
   typesEditor(typesCard);
+  const pubCard = h("div", { class: "card stack", id: "pubcard" });
+  let dirty = false;   // rules changed on the page and not saved: new rules from the learning wait for them
+  const touch = () => { dirty = true; };
+  const save = async () => {
+    try { prof = await api("PUT", "/api/profile", { enabled: prof.enabled !== false, summary: prof.summary || "", rules: prof.rules || [] }); dirty = false; toast("נשמר"); draw(); }
+    catch (e) { toast(e.message, true); }
+  };
+  // a published-videos job that finished: the rules it learned are shown, unless the page has changes of its own
+  const reload = async () => {
+    try {
+      const fresh = await api("GET", "/api/profile");
+      if (dirty) return toast("הכללים התעדכנו מהסרטונים. שמרו את השינויים שלכם ופתחו את העמוד שוב כדי לראות אותם.");
+      prof = fresh; draw();
+    } catch { /* the page stays as it is */ }
+  };
   const draw = () => {
-    const summary = h("textarea", { rows: 3, value: prof.summary || "", placeholder: "עוד אין תיאור. הוא ייכתב אחרי הייצוא הראשון.", oninput: (e) => (prof.summary = e.target.value) });
-    const newRule = h("input", { placeholder: "כלל משלכם, למשל: תמיד לפתוח בתקריב על הפנים" });
-    const addRule = () => { if (!newRule.value.trim()) return; (prof.rules ||= []).push({ text: newRule.value.trim(), category: "other", confidence: 5, source: "user" }); draw(); };
+    const mine = (prof.rules || []).filter((r) => r.source === "user"), learned = (prof.rules || []).filter((r) => r.source !== "user");
+    const ev = prof.evidence_count || {};
+    const summary = h("textarea", { rows: 3, value: prof.summary || "", placeholder: "עוד אין תיאור. הוא ייכתב אחרי הלמידה הראשונה.", oninput: (e) => { prof.summary = e.target.value; touch(); } });
+    const newRule = h("input", { placeholder: "כלל משלכם, למשל: תמיד לפתוח בתוצאה, לא בהקדמה" });
+    const addRule = () => { if (!newRule.value.trim()) return; (prof.rules ||= []).push({ text: newRule.value.trim(), category: "other", source: "user" }); touch(); draw(); };
     newRule.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addRule(); } });
+    const drop = (r) => h("button", { class: "btn icon ghost danger", title: "מחיקת הכלל", onclick: () => { prof.rules.splice(prof.rules.indexOf(r), 1); touch(); draw(); } }, icon("x"));
     fill(page,
       h("div", { class: "row" }, h("h1", { class: "grow" }, "הסגנון שלי"),
-        sw("למידה מהעריכות שלי", prof.enabled !== false, (v) => { prof.enabled = v; })),
-      h("p", { class: "muted", style: { margin: 0 } }, "אחרי כל ייצוא, Claude משווה בין העריכה שהציע לבין מה שאישרתם, ומעדכן כאן את הכללים. הם משמשים אותו בכל עריכה חדשה."),
+        sw("למידה מההחלטות שלי", prof.enabled !== false, (v) => { prof.enabled = v; touch(); })),
+      h("p", { class: "muted", style: { margin: 0 } }, "Claude לומד איך אתם מחליטים: מה נכנס לסרטון, באיזה סדר, איך הוא נפתח, האורך והקצב. הוא לומד מהסרטונים שפרסמתם, מהתיקונים שלכם בדף ההחלטות (כשריל יוצא לקאפקאט או מיוצא), ומהמספרים מאינסטגרם. לא לומדים כאן ליטוש: כתוביות, מוזיקה, צבע ומעברים."),
       h("div", { class: "card stack" }, h("h2", {}, "הסגנון בקצרה"), summary),
-      typesCard,
-      h("div", { class: "card" },
-        h("div", { class: "row", style: { marginBottom: "6px" } }, h("h2", { class: "grow" }, "כללים"), h("span", { class: "small muted" }, `נלמדו מ-${(prof.learned || []).length} פרויקטים`)),
-        (prof.rules || []).length ? prof.rules.map((r, i) => h("div", { class: "rule" },
-          h("input", { value: r.text, onchange: (e) => { r.text = e.target.value; r.source = "user"; } }),
-          h("select", { class: "catsel", onchange: (e) => (r.category = e.target.value) }, Object.entries(CATS).map(([v, l]) => h("option", { value: v, selected: (r.category || "other") === v }, l))),
-          r.source === "user" ? h("span", { class: "chip ok", title: "כלל שכתבתם או ערכתם. הלמידה לא תמחק אותו." }, "שלי") :
-            h("span", { class: "dots", title: `מידת הביטחון: ${r.confidence} מתוך 5` }, [1, 2, 3, 4, 5].map((k) => h("i", { class: k <= (r.confidence || 1) ? "on" : "" }))),
-          h("button", { class: "btn icon ghost danger", title: "מחיקת הכלל", onclick: () => { prof.rules.splice(i, 1); draw(); } }, icon("x")))) :
-          h("p", { class: "muted" }, "עוד אין כללים."),
+      h("div", { class: "card", id: "minecard" },
+        h("div", { class: "row", style: { marginBottom: "6px" } }, h("h2", { class: "grow" }, "הכללים שלי"), h("span", { class: "small muted" }, "הלמידה לא משנה ולא מוחקת אותם")),
+        mine.length ? mine.map((r) => h("div", { class: "rule mine" },
+          h("input", { value: r.text, onchange: (e) => { r.text = e.target.value; touch(); } }),
+          h("select", { class: "catsel", onchange: (e) => { r.category = e.target.value; touch(); } },
+            Object.entries({ ...CATS, ...(OLD_CATS[r.category] ? { [r.category]: OLD_CATS[r.category] } : {}) }).map(([v, l]) => h("option", { value: v, selected: (r.category || "other") === v }, l))),
+          drop(r))) : h("p", { class: "muted" }, "עוד אין כללים שכתבתם."),
         h("div", { class: "row", style: { marginTop: "10px" } }, h("div", { class: "grow" }, newRule),
           h("button", { class: "btn sm", id: "addrule", onclick: addRule }, icon("plus"), "הוספה"))),
+      h("div", { class: "card", id: "learnedcard" },
+        h("div", { class: "row", style: { marginBottom: "6px" } }, h("h2", { class: "grow" }, "מה למדתי"),
+          h("span", { class: "small muted" }, ev.corrections != null ? `מ־${ev.corrections} רילים שערכתם ו־${ev.published || 0} סרטונים שפרסמתם` : "")),
+        learned.length ? learned.map((r) => h("div", { class: "rule learned" },
+          h("input", { value: r.text, title: "עריכה של הכלל הופכת אותו לכלל שלכם", onchange: (e) => { r.text = e.target.value; r.source = "user"; touch(); draw(); } }),
+          h("span", { class: "chip" }, CATS[r.category] || OLD_CATS[r.category] || CATS.other),
+          ruleCount(r), drop(r))) :
+          h("p", { class: "muted" }, "עוד לא למדתי כלום. אחרי שריל יוצא לקאפקאט או מיוצא, או אחרי ניתוח של סרטונים שפרסמתם, יופיעו כאן כללים."),
+        h("p", { class: "small muted", style: { margin: "8px 0 0" } }, "״4 מתוך 5״: בכמה מהרילים או מהסרטונים שהכלל רלוונטי אליהם הוא באמת התקיים. Claude משתמש בכללים האלה בכל עריכה חדשה.")),
+      hypothesesCard(prof, (p2) => { prof = p2; dirty = false; draw(); }),
+      pubCard,
+      typesCard,
       h("div", { class: "card stack" }, h("h2", {}, "עיצוב הכתוביות הקבוע"),
         prof.brand ? h("div", { class: "row" }, capPreview(prof.brand),
           h("span", { class: "small muted grow" }, `${prof.brand.font} · גודל ${prof.brand.size} · עד ${prof.brand.max_words} מילים בשורה. כל פרויקט חדש מתחיל מהעיצוב הזה.`),
           h("button", { class: "btn sm ghost danger", onclick: async () => { try { prof = await api("PUT", "/api/profile/brand", { style: null }); draw(); } catch (e) { toast(e.message, true); } } }, "הסרה")) :
           h("p", { class: "muted", style: { margin: 0 } }, "עוד לא נשמר. מעצבים את הכתוביות בתוך פרויקט (בכלי ״כתוביות״) ולוחצים על ״שמירה כעיצוב הקבוע שלי״.")),
-      h("div", { class: "card stack" }, h("h2", {}, "תובנות מהביצועים"),
-        (prof.insights || []).length ? prof.insights.map((t) => h("div", { class: "insight" }, t)) :
-          h("p", { class: "muted", style: { margin: 0 } }, "אחרי שמזינים מספרים (צפיות, שמירות ועוד) בכלי ״פרסום״ של כמה סרטונים, יופיעו כאן תובנות.")),
-      h("div", { class: "row" }, h("button", { class: "btn primary", id: "saveprofile", onclick: async () => {
-        try { prof = await api("PUT", "/api/profile", { enabled: prof.enabled !== false, summary: prof.summary || "", rules: prof.rules || [] }); toast("נשמר"); draw(); } catch (e) { toast(e.message, true); }
-      } }, "שמירה")));
+      h("div", { class: "row" }, h("button", { class: "btn primary", id: "saveprofile", onclick: save }, "שמירה")));
   };
   draw();
+  publishedCard(pubCard, pub, reload);
+}
+const SRC = { corrections: ["מהתיקונים שלך", "רילים"], published: ["מהסרטונים שפרסמת", "סרטונים"], performance: ["מהביצועים", "רילים"] };
+// "4 of 5" next to a learned rule: in how many of the reels or videos it applies to the evidence agrees, and from where
+function ruleCount(r) {
+  if (!r.of) return h("span", { class: "chip", title: "נלמד לפני שהלמידה התחילה לספור. הלמידה הבאה תספור אותו מחדש." }, "בלי ספירה");
+  const [from, unit] = SRC[r.evidence] || ["", "רילים"];
+  return h("span", { class: "chip count" + (r.support / r.of >= 0.75 ? " ok" : ""), title: (r.seen_in || []).length ? "נראה ב: " + r.seen_in.join(", ") : "" },
+    h("b", {}, `${r.support} מתוך ${r.of}`), ` ${unit} · ${from}`);
+}
+// what the numbers suggest: hypotheses, shown to the creator only, until there are numbers for enough reels
+function hypothesesCard(prof, done) {
+  const n = prof.perf_reels || 0, need = prof.perf_min || 15, hyp = prof.hypotheses || [];
+  return h("div", { class: "card stack", id: "hypcard" },
+    h("div", { class: "row" }, h("h2", { class: "grow" }, "השערות מהביצועים"),
+      h("span", { class: "chip" + (n >= need ? " ok" : ""), id: "perfcount" }, `${n} רילים עם מספרים, מתוך ${need} שצריך`)),
+    h("p", { class: "small muted", style: { margin: 0 } }, n >= need
+      ? "יש מספיק רילים עם מספרים: מה שהמספרים מראים נכנס ל״מה למדתי״, ו-Claude משתמש בזה."
+      : `עד ${need} רילים עם מספרים, מה שהמספרים מראים הוא השערה בלבד: Claude לא משתמש בזה. אם אתם מסכימים עם השערה, הפכו אותה לכלל שלכם. את המספרים מכניסים בכפתור ״ביצועים״ בכל ריל, או בגרירת צילום מסך אל הכרטיס של הריל.`),
+    hyp.length ? hyp.map((r, i) => h("div", { class: "rule hyp" },
+      h("span", { class: "grow htext" }, r.text), ruleCount(r),
+      h("button", { class: "btn sm", "data-k": "adopt", title: "Claude ישתמש בזה כמו בכלל שכתבתם", onclick: async () => {
+        try { done(await api("POST", `/api/profile/hypotheses/${i}/adopt`)); toast("ההשערה עברה ל״הכללים שלי״"); } catch (e) { toast(e.message, true); }
+      } }, "להפוך לכלל"))) : n ? h("p", { class: "muted", style: { margin: 0 } }, "עוד אין השערות.") : null);
+}
+// the videos the creator already published: a folder on this computer, measured once (published.py)
+function publishedCard(card, pub, onLearned) {
+  let pasting = false, path = "";
+  const busy = () => !!pub.job && pub.job.status === "running";
+  const start = async (folder) => {
+    try { pub = await api("POST", "/api/published", folder ? { folder } : {}); pasting = false; draw(); watch(); } catch (e) { toast(e.message, true); }
+  };
+  const pick = async () => {
+    try {
+      const r = await api("POST", "/api/published/pick");
+      if (r.folder) start(r.folder); else { pasting = true; draw(); }
+    } catch (e) { pasting = true; draw(); toast(e.message, true); }
+  };
+  const watch = () => {
+    clearInterval(S.pollTimer);
+    S.pollTimer = setInterval(async () => {
+      if (!document.body.contains(card)) return clearInterval(S.pollTimer);
+      try { pub = await api("GET", "/api/published"); } catch { return; }
+      draw();
+      if (!busy()) {
+        clearInterval(S.pollTimer);
+        if (pub.job && pub.job.status === "error") toast(pub.job.error || "משהו השתבש", true);
+        else if (pub.job && pub.job.logs.some((l) => l.includes("התעדכן"))) { toast("״הסגנון שלי״ התעדכן מהסרטונים"); onLearned(); }
+      }
+    }, 1500);
+  };
+  const pct1 = (v) => (v == null ? "—" : `${Math.round(v * 100)}%`);
+  const draw = () => {
+    const vs = pub.videos || [], j = pub.job;
+    const input = h("input", { id: "pubpath", class: "ltr", placeholder: "/Users/…/Movies/CapCut", value: path, oninput: (e) => (path = e.target.value),
+      onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); start(path); } } });
+    fill(card,
+      h("div", { class: "row" }, h("h2", { class: "grow" }, "הסרטונים שפרסמתי"), vs.length ? h("span", { class: "small muted" }, `${vs.filter((v) => !v.error).length} סרטונים`) : null),
+      h("p", { class: "small muted", style: { margin: 0 } }, "בחרו את התיקייה שבה נשמרים הסרטונים שפרסמתם, למשל תיקיית הייצוא של קאפקאט. כל סרטון נמדד פעם אחת, על המחשב: אורך, חיתוכים, כמה ממנו דיבור, ומה נאמר ונראה בשניות הראשונות. הסרטונים לא מועתקים. התמלול לוקח זמן בפעם הראשונה."),
+      h("div", { class: "row" },
+        h("span", { class: "grow one ltr pubfolder", id: "pubfolder", title: pub.folder || "" }, pub.folder || h("span", { class: "muted" }, "עוד לא נבחרה תיקייה")),
+        h("button", { class: "btn sm", id: "pubpick", disabled: busy(), onclick: pick }, icon("folder", 14), pub.folder ? "תיקייה אחרת" : "בחירת תיקייה"),
+        pub.folder ? h("button", { class: "btn sm", id: "pubrefresh", disabled: busy(), title: "מודד סרטונים חדשים בתיקייה, ולומד מכל הסרטונים", onclick: () => start(null) }, "בדיקת סרטונים חדשים") : null),
+      pasting ? h("div", { class: "row" }, h("div", { class: "grow" }, input), h("button", { class: "btn sm primary", id: "pubgo", onclick: () => start(path) }, "ניתוח"),
+        h("span", { class: "small muted" }, "הדביקו את הכתובת של התיקייה")) : null,
+      j && j.status === "running" ? h("div", { class: "row small", id: "pubjob" }, h("span", { class: "spinner" }), h("span", { class: "grow" }, j.logs[j.logs.length - 1] || "מתחיל…")) : null,
+      vs.length ? h("div", { class: "pubtable" },
+        h("div", { class: "prow phead small muted" }, h("span", {}, "הפתיחה"), h("span", {}, "קובץ"), h("span", {}, "אורך"), h("span", {}, "חיתוכים"), h("span", {}, "שוט ממוצע"), h("span", {}, "דיבור"), h("span", {}, "מה נאמר ב־3 השניות הראשונות")),
+        vs.map((v) => h("div", { class: "prow" + (v.error ? " err" : ""), "data-file": v.file },
+          v.strip ? h("img", { src: v.strip, loading: "lazy", title: v.opening_look || "" }) : h("span", { class: "noimg" }),
+          h("span", { class: "one ltr", title: v.file }, v.file),
+          v.error ? h("span", { class: "small", style: { gridColumn: "span 5", color: "var(--err)" } }, "לא הצלחתי למדוד את הסרטון הזה") : [
+            h("span", {}, secs(v.length_s)), h("span", {}, v.cuts), h("span", {}, secs(v.avg_shot_s)), h("span", {}, pct1(v.speech_share)),
+            h("span", { class: "small one", title: v.opening_look || "" }, v.opening_words ? `״${v.opening_words}״` : h("span", { class: "muted" }, v.opening_look || "בלי דיבור"))]))) : null);
+  };
+  draw();
+  if (busy()) watch();
 }
 
 // ================================================================== project load
@@ -530,8 +647,8 @@ async function openProject(name) {
     S.plan = p.plan ? normalize(clone(p.plan)) : null;
     if (switching) {  // nothing of the previous project may leak into this one
       killLive();
-      Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false, tab: "decide", capOpen: false, dec: null, decBusy: false, decNote: null, decFocus: null, nowSeg: null,
-        view: "live", preRevise: null, draft: { chat: "", settings: null, perf: null }, music: null, peaks: {}, csv: null, trk: null,
+      Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false, tab: "decide", capOpen: false, dec: null, decBusy: false, decNote: null, decFocus: null, nowSeg: null, ask: null,
+        view: "live", preRevise: null, draft: { chat: "", settings: null, perf: null }, music: null, peaks: {}, csv: null, trk: null, perfOpen: false, shotBusy: false, perfRead: null,
         openMsgs: new Set(), openNotes: false, src: null, showKeys: false, copied: null, addOver: false });
       api("GET", "/api/profile").then((prof) => { S.brand = prof.brand || null; }).catch(() => {});
       api("GET", "/api/brand/images").then((r) => { S.brandImages = r.images || []; if (S.tool === "media") renderTools(); }).catch(() => {});
@@ -542,6 +659,8 @@ async function openProject(name) {
     renderProject();
     loadMusic();
     if (running()) poll();
+    // a screenshot dropped on this reel's card in the list: its numbers are read here, to be checked and saved
+    if (S.pendingShot && S.pendingShot.name === name) { const f = S.pendingShot.file; S.pendingShot = null; if (S.plan) { S.perfOpen = true; renderTop(); readShot(f); } }
   } catch (e) {
     toast(e.message, true);
     fill($("#app"), topbar(), h("div", { class: "center-card" }, h("p", {}, e.message), h("a", { class: "btn", href: "#/" }, "חזרה לפרויקטים")));
@@ -790,6 +909,7 @@ function renderTop() {
       h("button", { class: S.tab === k ? "on" : "", id: `tab-${k}`, title: tip, onclick: () => setTab(k) }, label))) : null,
     h("span", { class: "savestate", id: "savestate" }),
     h("div", { class: "grow" }), pill, h("div", { class: "grow" }),
+    has ? perfButton() : null,
     has ? capcutButton() : null,
     has ? h("button", { class: "btn sm", id: "btnrender", disabled: running(), onclick: () => doRender(false), title: "הסרטון המוכן עם כל הליטוש, באיכות מלאה, לפרסום ישר מכאן" }, "ייצוא הסרטון") : null,
     o.final ? h("a", { class: "btn sm icon", href: o.final.url, download: `${p.name}.mp4`, title: "הורדת הסרטון" }, icon("down")) : null)));
@@ -835,7 +955,68 @@ async function openCapFolder() {
   } catch (e) { toast(e.message, true); }
 }
 // a click anywhere else closes the panel
-document.addEventListener("click", (e) => { if (S.capOpen && !e.target.closest(".capwrap")) closeCap(); });
+document.addEventListener("click", (e) => { if (S.capOpen && !e.target.closest(".capwrap")) closeCap(); if (S.perfOpen && !e.target.closest(".perfwrap")) closePerf(); });
+
+// ---- the reel's numbers after it was published: from a screenshot of its Instagram insights (Claude reads it,
+// the creator checks it), from a CSV, or typed. Only the skip rate and the watch time are learned from.
+function perfButton() {
+  return h("div", { class: "capwrap perfwrap" },
+    h("button", { class: "btn sm", id: "btnperf", title: "המספרים של הריל מאינסטגרם, אחרי הפרסום", onclick: () => { S.perfOpen = !S.perfOpen; renderTop(); } },
+      icon("chart", 14), "ביצועים"),
+    S.perfOpen ? perfPanel() : null);
+}
+function closePerf() { if (S.perfOpen && !S.shotBusy) { S.perfOpen = false; renderTop(); } }
+async function readShot(f) {
+  if (!f || S.shotBusy) return;
+  S.shotBusy = true; renderTop();
+  const fd = new FormData(); fd.append("file", f);
+  try {
+    const r = await api("POST", `/api/projects/${enc()}/performance/screenshot`, fd);
+    S.draft.perf = { ...(S.draft.perf || S.project.performance || {}), ...r.numbers };
+    S.perfRead = Object.keys(r.numbers);
+  } catch (e) { toast(e.message, true); }
+  finally { S.shotBusy = false; S.perfOpen = true; renderTop(); }
+}
+function perfPanel() {
+  const perf = S.draft.perf || (S.draft.perf = { ...(S.project.performance || {}) });
+  const read = new Set(S.perfRead || []);
+  const savePerf = () => api("PUT", `/api/projects/${enc()}/performance`, perf).then((r) => { S.project.performance = r; S.draft.perf = null; S.perfRead = null; });
+  const field = ([k, l]) => h("div", { class: "field" + (read.has(k) ? " filled" : "") }, l,
+    h("input", { type: "number", min: 0, step: k === "avg_watch_s" || k === "published_len_s" || k === "skip_rate" ? 0.1 : 1, "data-k": "perf-" + k, value: perf[k] ?? "",
+      placeholder: k === "published_len_s" ? `בכלי: ${fmt(totalDur(S.plan))}` : "", oninput: (e) => (perf[k] = e.target.value === "" ? null : +e.target.value) }));
+  const shotIn = h("input", { type: "file", accept: "image/*", class: "hidden", id: "shotfile", onchange: () => readShot(shotIn.files[0]) });
+  const csvIn = h("input", { type: "file", accept: ".csv,.tsv,.txt,text/csv", class: "hidden", id: "csvfile", onchange: async () => {
+    const fd = new FormData(); fd.append("file", csvIn.files[0]);
+    try {
+      const r = await api("POST", `/api/projects/${enc()}/performance/import`, fd);
+      if (r.rows.length === 1) pickCsv(r.rows[0]); else { S.csv = r.rows; renderTop(); }
+    } catch (e) { toast(e.message, true); }
+  } });
+  const over = (on) => (e) => { e.preventDefault(); e.currentTarget.classList.toggle("over", on); };
+  return h("div", { class: "cappanel perfpanel", id: "perfpanel" },
+    h("div", { class: "row" }, h("b", { class: "grow" }, "ביצועים אחרי הפרסום"), h("button", { class: "btn icon ghost sm", title: "סגירה", onclick: closePerf }, icon("x"))),
+    h("label", { class: "shotdrop" + (S.shotBusy ? " busy" : ""), id: "shotdrop", ondragenter: over(true), ondragover: over(true), ondragleave: over(false),
+      ondrop: (e) => { over(false)(e); readShot([...e.dataTransfer.files].find((x) => x.type.startsWith("image/"))); } },
+      S.shotBusy ? [h("span", { class: "spinner" }), "Claude קורא את המספרים…"]
+        : [icon("up", 16), h("span", {}, "גררו לכאן צילום מסך של ״תובנות״ הריל באינסטגרם, או לחצו לבחירה")], shotIn),
+    read.size ? h("div", { class: "small readnote", id: "readnote" }, "Claude קרא את המספרים המסומנים. בדקו שהם נכונים, תקנו אם צריך, ולחצו על ״שמירה״.") : null,
+    S.csv ? h("div", { class: "csvlist" },
+      h("div", { class: "row small muted" }, h("span", { class: "grow" }, "איזו שורה היא הסרטון הזה?"), h("a", { href: "#", onclick: (e) => { e.preventDefault(); S.csv = null; renderTop(); } }, "ביטול")),
+      S.csv.map((row) => h("div", { class: "line", onclick: () => pickCsv(row) },
+        h("span", { class: "ts" }, (row.date || "").slice(0, 10)), h("span", { class: "grow" }, row.label || "(ללא תיאור)"),
+        h("span", { class: "small muted" }, row.numbers.views != null ? `${row.numbers.views.toLocaleString()} צפיות` : "")))) : null,
+    h("div", { class: "grid2" }, Object.entries(PERF_EDIT).map(field)),
+    h("p", { class: "small muted" }, "אחוז הדילוג מראה איך עבדה הפתיחה, וזמן הצפייה ביחס לאורך מראה את הקצב. מאלה Claude לומד. אם קיצרתם את הסרטון בקאפקאט, כתבו את האורך שפורסם."),
+    h("details", { class: "moreperf" }, h("summary", { class: "small" }, "עוד מספרים"),
+      h("div", { class: "grid2" }, Object.entries(PERF).map(field)),
+      h("p", { class: "small muted" }, "צפיות, לייקים ושיתופים תלויים בעיקר בנושא, ולכן לא לומדים מהם על העריכה.")),
+    h("div", { class: "row" },
+      h("button", { class: "btn sm primary", id: "saveperf", disabled: S.shotBusy, onclick: () => savePerf().then(() => { toast("המספרים נשמרו"); renderTop(); }).catch((e) => toast(e.message, true)) }, "שמירה"),
+      h("button", { class: "btn sm", title: "קובץ CSV מ-Meta Business Suite, או כל טבלה עם עמודות של צפיות, לייקים, שמירות ועוד", onclick: () => csvIn.click() }, icon("up"), "מקובץ CSV"), csvIn,
+      h("div", { class: "grow" }),
+      h("button", { class: "btn sm ghost", id: "learn", disabled: running() || S.shotBusy, title: "Claude ילמד מההחלטות שלכם ומהמספרים, ויעדכן את ״הסגנון שלי״",
+        onclick: async () => { try { await savePerf(); } catch (e) { return toast(e.message, true); } S.perfOpen = false; startJob("learn"); } }, icon("spark"), "למידה עכשיו")));
+}
 
 function setSaveState(state) {
   const el = $("#savestate");
@@ -961,6 +1142,7 @@ function renderDecisions() {
         h("div", { class: cl.speech ? "dlist" : "dscenes" }, cl.items.map((it) => it.type === "takes" ? takesBlock(it.group, d.takes[it.group]) : pieceRow(it))));
     }));
   el.classList.toggle("busy", S.decBusy);
+  placeAsk(el);
   const f = S.decFocus;
   if (f && !S.decBusy) {
     S.decFocus = null;
@@ -979,6 +1161,7 @@ async function decide(body, row) {
   if (S.decBusy) return;
   if (claudeBusy()) return toast(BUSY, true);
   S.decBusy = true;
+  if (S.ask && !S.ask.sent) S.ask = null;   // a question not answered: the next click goes on without it
   const el = $("#declist");
   if (el) el.classList.add("busy");
   const mid = body.op === "take" ? null : (body.start + body.end) / 2;
@@ -994,6 +1177,7 @@ async function decide(body, row) {
     setKeys(r);
     fixSel();
     noteClick(body, len0, was);
+    S.ask = r.ask ? { ...r.ask, clip: body.clip_id, t: mid, group: body.op === "take" ? body.group : null } : null;
     syncLive();
     setSaveState("saved");
   } catch (e) { S.decFocus = null; toast(e.message, true); }
@@ -1018,6 +1202,45 @@ function noteClick(body, len0, was) {
     if (r) setPlayhead(r.at);
   }
   S.decNote = { ...n, sig: segSig(S.plan), fresh: true };
+}
+// ---- why? After a click that changed one of Claude's decisions, the creator is asked why, right under the row.
+// The answer is what the learning trusts most (lessons.py). Answering is optional, and a click elsewhere skips it.
+const ASK = {
+  in: { q: "למה החזרת את זה?", chips: ["חשוב לרעיון", "סיפור אישי", "מצחיק", "בלי זה לא מבינים", "רגע חזק", "טוב לפתיחה"] },
+  out: { q: "למה הוצאת את זה?", chips: ["לא קשור לנושא", "חוזר על עצמו", "ארוך מדי", "לא יצא טוב", "חלש", "לא מתאים לסגנון שלי"] },
+  take: { q: "למה הגרסה הזאת?", chips: ["נשמעת טבעית יותר", "קצרה יותר", "בלי טעויות", "יותר אנרגיה"] },
+};
+function placeAsk(el) {
+  const a = S.ask;
+  if (!a) return;
+  const row = a.group != null ? $(`.dtakes[data-group="${a.group}"]`, el)
+    : [...el.querySelectorAll(`.dp[data-clip="${a.clip}"]`)].find((x) => +x.dataset.start - 0.02 <= a.t && a.t <= +x.dataset.end + 0.02);
+  if (!row) return;
+  if (a.sent) {
+    row.after(h("div", { class: "dask done", id: "dask" }, icon("spark", 12), h("span", {}, `נשמר: ${a.why}. כך Claude לומד את הטעם שלך.`)));
+    return;
+  }
+  const k = ASK[a.op];
+  const input = h("input", { id: "askwhy", placeholder: "או במילים שלך…", maxlength: 200,
+    onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); sendWhy(input.value); } else if (e.key === "Escape") { S.ask = null; renderDecisions(); } } });
+  row.after(h("div", { class: "dask", id: "dask" },
+    h("div", { class: "row" }, h("strong", {}, k.q), h("span", { class: "small muted grow" }, "לא חובה. התשובה עוזרת ל-Claude ללמוד את ההחלטות שלך."),
+      h("button", { class: "btn icon ghost", id: "askskip", title: "בלי סיבה", onclick: () => { S.ask = null; renderDecisions(); } }, icon("x", 12))),
+    h("div", { class: "askchips" }, k.chips.map((t) => h("button", { class: "chip pick", onclick: () => sendWhy(t) }, t))),
+    h("div", { class: "row" }, h("div", { class: "grow" }, input), h("button", { class: "btn sm", id: "asksend", onclick: () => sendWhy(input.value) }, "שמירה"))));
+}
+async function sendWhy(text) {
+  const a = S.ask;
+  text = String(text || "").trim();
+  if (!a || !text) return;
+  try {
+    const r = await api("POST", `/api/projects/${enc()}/why`, { id: a.id, why: text });
+    if (S.ask !== a) return;
+    S.ask = { ...a, why: r.why, sent: true };
+    if (r.decisions) S.dec = r.decisions;
+    renderDecisions();
+    setTimeout(() => { if (S.ask && S.ask.id === a.id && S.ask.sent) { S.ask = null; const el = $("#dask"); if (el) el.remove(); } }, 4000);
+  } catch (e) { toast(e.message, true); }
 }
 // where seconds a-b of a clip play in the reel: the segment, and the seconds of the reel (null: not in it)
 function pieceAt(cid, a, b) {
@@ -1885,15 +2108,6 @@ function transTool() {
 function postTool() {
   const pl = S.plan, o = S.project.outputs;
   const quiet = { tl: false, stage: false, tools: false };
-  const perf = S.draft.perf || (S.draft.perf = { ...(S.project.performance || {}) });
-  const savePerf = () => api("PUT", `/api/projects/${enc()}/performance`, perf).then((r) => { S.project.performance = r; S.draft.perf = null; });
-  const csvIn = h("input", { type: "file", accept: ".csv,.tsv,.txt,text/csv", class: "hidden", id: "csvfile", onchange: async () => {
-    const fd = new FormData(); fd.append("file", csvIn.files[0]);
-    try {
-      const r = await api("POST", `/api/projects/${enc()}/performance/import`, fd);
-      if (r.rows.length === 1) pickCsv(r.rows[0]); else { S.csv = r.rows; renderTools(); }
-    } catch (e) { toast(e.message, true); }
-  } });
   const stale = o.export && S.renderKey && o.export.key !== S.renderKey;
   return h("div", { class: "stack" },
     h("div", { class: "field" }, "הטקסט לפוסט", h("textarea", { rows: 4, "data-k": "igcap", value: pl.ig_caption, onchange: (e) => edit((p) => (p.ig_caption = e.target.value), quiet) })),
@@ -1914,25 +2128,15 @@ function postTool() {
     h("p", { class: "small muted", style: { margin: 0 } }, "בחבילה: ציר זמן ל-Premiere ול-DaVinci (חיתוכים בלבד), כל קטע כקובץ אנכי נפרד, וכתוביות בקובץ SRT. לקאפקאט יש כפתור משלו למעלה: ״לקאפקאט״."),
 
     h("h3", {}, "ביצועים אחרי הפרסום"),
-    S.csv ? h("div", { class: "csvlist" },
-      h("div", { class: "row small muted" }, h("span", { class: "grow" }, "איזו שורה היא הסרטון הזה?"), h("a", { href: "#", onclick: (e) => { e.preventDefault(); S.csv = null; renderTools(); } }, "ביטול")),
-      S.csv.map((row) => h("div", { class: "line", onclick: () => pickCsv(row) },
-        h("span", { class: "ts" }, (row.date || "").slice(0, 10)), h("span", { class: "grow" }, row.label || "(ללא תיאור)"),
-        h("span", { class: "small muted" }, row.numbers.views != null ? `${row.numbers.views.toLocaleString()} צפיות` : "")))) : null,
-    h("div", { class: "grid2" }, Object.entries(PERF).map(([k, l]) => h("div", { class: "field" }, l,
-      h("input", { type: "number", min: 0, step: k === "avg_watch_s" ? 0.1 : 1, "data-k": "perf-" + k, value: perf[k] ?? "", oninput: (e) => (perf[k] = e.target.value === "" ? null : +e.target.value) })))),
-    h("div", { class: "row" },
-      h("button", { class: "btn sm", id: "saveperf", onclick: () => savePerf().then(() => toast("המספרים נשמרו")).catch((e) => toast(e.message, true)) }, "שמירת המספרים"),
-      h("button", { class: "btn sm", title: "קובץ CSV מ-Meta Business Suite, או כל טבלה עם עמודות של צפיות, לייקים, שמירות ועוד", onclick: () => csvIn.click() }, icon("up"), "ייבוא מקובץ CSV"), csvIn),
-    h("div", { class: "row" },
-      h("button", { class: "btn sm", id: "learn", disabled: running(), title: "Claude ילמד מהמספרים מה עובד אצלכם, ויעדכן את ״הסגנון שלי״", onclick: async () => { try { await savePerf(); } catch (e) { return toast(e.message, true); } startJob("learn"); } }, icon("spark"), "למידה מהתוצאות")));
+    h("p", { class: "small muted", style: { margin: 0 } }, "המספרים מאינסטגרם נכנסים בכפתור ״ביצועים״ למעלה, מצילום מסך של התובנות או מקובץ CSV."));
 }
 function pickCsv(row) {
-  S.draft.perf = { ...(S.draft.perf || {}), ...row.numbers };
+  S.draft.perf = { ...(S.draft.perf || S.project.performance || {}), ...row.numbers };
   if (row.permalink) S.draft.perf.url = row.permalink;
   S.csv = null;
-  renderTools();
-  toast("המספרים מולאו. בדקו אותם ולחצו על ״שמירת המספרים״.");
+  S.perfRead = Object.keys(row.numbers);
+  renderTop();
+  toast("המספרים מולאו. בדקו אותם ולחצו על ״שמירה״.");
 }
 
 // ---- the project: the idea behind it, and its versions
@@ -2068,7 +2272,7 @@ function poll() {
       if (j.status === "done") {
         if (j.kind === "render") { S.view = "file"; toast("הסרטון מוכן"); }
         if (j.kind === "preview") S.view = "file";
-        if (j.kind === "learn") toast(j.logs.some((l) => l.includes("כבר למדתי")) ? "כבר למדתי מהעריכה הזאת, אין מה לעדכן" : "״הסגנון שלי״ התעדכן");
+        if (j.kind === "learn") toast(j.logs.some((l) => l.includes("כבר למדתי")) ? "כבר למדתי מכל זה, אין מה לעדכן" : "״הסגנון שלי״ התעדכן");
         if (j.kind === "hooks") { S.tool = "chat"; toast("הפתיחות מחכות בשיחה עם Claude"); }
         if (j.kind === "export") { S.tool = "post"; toast("החבילה מוכנה להורדה"); }
         if (j.kind === "capcut") { S.capOpen = true; toast("הקבצים לקאפקאט מוכנים"); }
@@ -3627,6 +3831,7 @@ function beatSnapCmd() {
 
 function onKey(e) {
   if (S.capOpen && e.code === "Escape") { closeCap(); return; }
+  if (S.perfOpen && e.code === "Escape" && !["input", "textarea"].includes((e.target.tagName || "").toLowerCase())) { closePerf(); return; }
   if (S.plan && $("#decide")) return decideKey(e);
   if (!S.plan || !$("#tl")) return;
   const tag = (e.target.tagName || "").toLowerCase(), kind = tag === "input" ? (e.target.type || "").toLowerCase() : "";

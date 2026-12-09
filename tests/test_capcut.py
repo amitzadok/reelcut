@@ -330,3 +330,22 @@ def test_the_command_line_makes_the_files_for_capcut(project, monkeypatch):
     assert project.meta()["capcut"]["video"] == f"{FOLDER}/demo.mp4"
     r = CliRunner().invoke(cli.app, ["capcut", "demo"])
     assert "Up to date" in r.output and calls == ["demo"]                          # nothing changed: nothing made again
+
+
+def test_a_reel_sent_to_capcut_is_learned_from(client, project, monkeypatch):
+    """What the creator decided in a reel counts once it leaves reelcut, also when it goes on in CapCut."""
+    from reelcut import profile
+
+    calls = []
+    monkeypatch.setattr(profile, "learn", lambda projects, p=None, force=False: calls.append(p.name))
+    client.post(API + "/capcut")
+    wait_job(client)
+    end = time.time() + 5
+    while not calls and time.time() < end:   # it runs after the job, in the background
+        time.sleep(0.02)
+    assert calls == ["demo"]
+    profile.save({**profile.load(), "enabled": False})   # learning switched off on the style page
+    client.post(API + "/capcut")
+    wait_job(client)
+    time.sleep(0.3)
+    assert calls == ["demo"]

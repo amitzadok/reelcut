@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .. import audio, decisions, media, perfcsv, proxy, templates
+from .. import audio, decisions, lessons, media, perfcsv, perfshot, proxy, published, templates
 from .. import profile as style_profile
 from ..captions import clean_style
 from ..plan import EditPlan, HookOption, Segment
@@ -269,7 +269,7 @@ def _summary(p: Project) -> dict:
     return {
         "name": p.name, "title": m.get("title") or p.name, "brief": m["brief"], "clips": len(m["clips"]), "analyzed": p.analyzed,
         "has_plan": p.plan_path.exists(), "outputs": _outputs(p, m), "thumb": thumb,
-        "job": job.as_dict() if job else None,
+        "has_numbers": bool(style_profile.perf_numbers(m)), "job": job.as_dict() if job else None,
     }
 
 
@@ -691,7 +691,20 @@ def decide(name: str, body: DecideIn):
                 parts=templates.part_names(p.meta().get("video_type")))
     if body.op in ("out", "in") and (body.clip_id not in idx["clips"] or body.start is None or body.end is None):
         raise HTTPException(400, "חסר איזה קטע")
+    meta = p.meta()
+    # What the click changes of Claude's own decision is written down, with what Claude had decided, and the
+    # creator is asked why (lessons.py). A click that takes back the creator's own earlier one is not a new
+    # correction: the record of the earlier one goes.
+    change: Optional[dict] = None
+    undone: List[dict] = []
     if body.op == "out":
+        undone = lessons.mine(meta, "in", body.clip_id, body.start, body.end)
+        clip = idx["clips"][body.clip_id]
+        if not undone and (decisions.said(clip, body.start, body.end) or not decisions.spoken(clip)):   # not for a pause
+            s = next((s for s in plan.segments if s.clip_id == body.clip_id
+                      and s.start - 1e-6 <= (body.start + body.end) / 2 <= s.end + 1e-6), None)
+            change = {"op": "out", "clip_id": body.clip_id, "start": body.start, "end": body.end,
+                      "claude": {"part": (s.part or s.role) if s else None, "reason": s.reason if s else ""}}
         text, failed = ed.run("drop", {"clip_id": body.clip_id, "start": body.start, "end": body.end})
     elif body.op == "in":
         mid = (body.start + body.end) / 2
@@ -702,6 +715,11 @@ def decide(name: str, body: DecideIn):
         # that was taken out with it stays out, with its reason. What would be left on either side with no
         # words, too short to be a pause of its own on the page, comes back with it.
         d, clip = hit[0], idx["clips"][body.clip_id]
+        if d.by == "creator":
+            undone = lessons.mine(meta, "out", body.clip_id, body.start, body.end)
+        elif decisions.said(clip, body.start, body.end) or not decisions.spoken(clip):   # not for a pause
+            change = {"op": "in", "clip_id": body.clip_id, "start": body.start, "end": body.end,
+                      "claude": {"kind": d.kind, "reason": d.reason, "unsure": d.uncertain, "by": d.by}}
         a, b = decisions.word_range(clip, body.start, body.end)
         a, b = max(a, d.start), min(b, d.end)
         if a - d.start < decisions.SILENCE_MIN and not decisions.said(clip, d.start, a):
@@ -719,15 +737,86 @@ def decide(name: str, body: DecideIn):
     elif body.op == "take":
         if body.group is None or not 0 <= body.group < len(ed.plan.takes) or body.take is None:
             raise HTTPException(404, "הטייק לא נמצא")
-        text, failed = ed.run("choose_take", {"id": ed._mark("g", ed.plan.takes[body.group]), "take": body.take})
+        g = ed.plan.takes[body.group]
+        key, rec = lessons.group_key(g), lessons.take_record(meta, lessons.group_key(g))
+        if rec is not None and rec["claude_take"] == body.take:
+            undone = [rec]   # back to Claude's take
+        elif rec is not None or g.by == "claude":
+            undone = [rec] if rec is not None else []
+            change = {"op": "take", "group": key, "line": g.line, "clip_id": g.takes[body.take - 1].clip_id if 0 < body.take <= len(g.takes) else None,
+                      "claude_take": rec["claude_take"] if rec else g.chosen + 1, "creator_take": body.take,
+                      "claude": {"reason": rec["claude"]["reason"] if rec else g.reason}}
+        text, failed = ed.run("choose_take", {"id": ed._mark("g", g), "take": body.take})
+        if not failed:
+            g.reason = ""   # Claude's reason was for its own take; the creator's comes when they give it
     else:
         raise HTTPException(400, "פעולה לא מוכרת")
     if failed:
         raise HTTPException(400, next((v for k, v in DECIDE_FAILED.items() if k in text), "הפעולה לא הצליחה"))
     new = decisions.settle(sanitize(ed.plan, idx, snap=False, images=list(p.images()), sounds=p.sound_lengths()), idx)
+    for rec in undone:   # the creator took back their own change: the decision is Claude's again, as Claude had it
+        c, m = rec.get("claude") or {}, (rec.get("start", 0) + rec.get("end", 0)) / 2
+        if rec["op"] == "out":
+            for s in new.segments:
+                if s.clip_id == rec["clip_id"] and s.start - 1e-6 <= m <= s.end + 1e-6 and not s.reason:
+                    s.reason = c.get("reason") or ""
+        elif rec["op"] == "in":
+            for d in new.dropped:
+                if d.by == "creator" and d.clip_id == rec["clip_id"] and d.start - 1e-6 <= m <= d.end + 1e-6:
+                    d.kind, d.reason, d.uncertain = c.get("kind"), c.get("reason") or "", bool(c.get("unsure"))
+                    d.by = "auto" if c.get("by") == "auto" else "claude"
+        elif rec["claude_take"] == body.take:
+            for g in new.takes:
+                if lessons.group_key(g) == rec["group"]:
+                    g.by, g.reason = "claude", c.get("reason") or ""
     p.save_current(new)
+    ask = None
+    if change is not None or undone:
+        with p.edit_meta() as m:
+            lessons.forget(m, undone)
+            if change is not None:
+                rec = lessons.record(m, change)
+                said = (decisions.said(idx["clips"][change["clip_id"]], change["start"], change["end"]) if change["op"] != "take"
+                        else change["line"])
+                ask = {"id": rec["id"], "op": change["op"], "said": said}
     return {"plan": new.model_dump(), "decisions": decisions.pieces(new, idx), "duration": new.duration(),
-            **_keys(p, new)}
+            "ask": ask, **_keys(p, new)}
+
+
+class WhyIn(BaseModel):
+    id: str
+    why: str = ""
+
+
+@app.post("/api/projects/{name}/why")
+def why(name: str, body: WhyIn):
+    """The creator's reason for a change they made to one of Claude's decisions (asked right after the click).
+    It is kept for the learning, and shown with the decision on the page."""
+    p = get_project(name)
+    text = " ".join(body.why.split())[:lessons.WHY_MAX]
+    with p.edit_meta() as m:
+        rec = next((e for e in m.get("corrections") or [] if e.get("id") == body.id), None)
+        if rec is None:
+            raise HTTPException(404, "השינוי הזה כבר לא קיים")
+        rec["why"] = text
+    plan = p.plan()
+    if plan is not None and text:
+        # shown on the page with the decision itself: the stretch the creator took out, the one they brought back
+        # (when it is a segment of its own), or the take they chose
+        if rec["op"] == "out":
+            for d in plan.dropped:
+                if d.by == "creator" and d.clip_id == rec["clip_id"] and d.start - 0.05 <= (rec["start"] + rec["end"]) / 2 <= d.end + 0.05:
+                    d.reason = text
+        elif rec["op"] == "in":
+            for s in plan.segments:
+                if s.clip_id == rec["clip_id"] and not s.reason and s.start - 0.05 <= (rec["start"] + rec["end"]) / 2 <= s.end + 0.05:
+                    s.reason = text
+        else:
+            for g in plan.takes:
+                if lessons.group_key(g) == rec["group"] and g.by == "creator":
+                    g.reason = text
+        p.save_current(plan)
+    return {"id": body.id, "why": text, "decisions": decisions.pieces(plan, p.index()) if plan is not None else None}
 
 
 @app.post("/api/projects/{name}/restore/{vid}")
@@ -1460,13 +1549,18 @@ def run_render(name: str, body: RenderIn):
         _render(p, job, plan, body.preview)
         job.log("הסרטון מוכן")
 
-    def learn_quietly():  # after the video is ready, so nobody waits for it
-        if style_profile.load().get("enabled", True) and not style_profile.up_to_date(p):
-            with _learn_lock:
-                style_profile.learn(p, Project.all())
-
     return start_job(name, "preview" if body.preview else "render", work,
-                     after=None if body.preview else learn_quietly).as_dict()
+                     after=None if body.preview else _learn_from(p)).as_dict()
+
+
+def _learn_from(p: Project) -> Callable[[], None]:
+    """When a reel leaves reelcut (to CapCut, or as a finished video), what the creator decided in it joins
+    what the style profile learns from. In the background, after the files are ready, so nobody waits."""
+    def run() -> None:
+        if style_profile.load().get("enabled", True):
+            with _learn_lock:
+                style_profile.learn(Project.all(), p)
+    return run
 
 
 @app.post("/api/projects/{name}/export")
@@ -1513,7 +1607,7 @@ def run_capcut(name: str):
                             "key": capcut.rough_key(pl, idx, m)}
         job.log("הקבצים לקאפקאט מוכנים")
 
-    return start_job(name, "capcut", work).as_dict()
+    return start_job(name, "capcut", work, after=_learn_from(p)).as_dict()
 
 
 def _platform() -> str:
@@ -1556,6 +1650,8 @@ class PerformanceIn(BaseModel):
     shares: Optional[int] = None
     follows: Optional[int] = None
     avg_watch_s: Optional[float] = None
+    skip_rate: Optional[float] = Field(default=None, ge=0, le=100)
+    published_len_s: Optional[float] = Field(default=None, ge=0)
     url: Optional[str] = None
 
 
@@ -1586,16 +1682,36 @@ def import_performance(name: str, file: UploadFile = File(...)):
     return res
 
 
+@app.post("/api/projects/{name}/performance/screenshot")
+def read_screenshot(name: str, file: UploadFile = File(...)):
+    """Claude reads the numbers off a screenshot of the reel's insights; the page shows them to be checked first."""
+    get_project(name)
+    raw = file.file.read(perfshot.MAX_BYTES + 1)
+    if len(raw) > perfshot.MAX_BYTES:
+        raise HTTPException(400, "התמונה גדולה מדי")
+    try:
+        res = perfshot.read(raw)
+    except ValueError:
+        raise HTTPException(400, "זו לא תמונה שאפשר לקרוא. צלמו מסך ושמרו אותו כ-PNG או JPEG.")
+    if not res["insights"]:
+        raise HTTPException(400, "לא מצאתי בתמונה מספרים של ריל. צריך צילום מסך של ״תובנות״ (Insights) של הריל באינסטגרם.")
+    return res
+
+
 @app.get("/api/profile")
 def get_profile():
-    return style_profile.load()
+    return {**style_profile.load(), "perf_min": style_profile.PERF_MIN}
 
 
 class RuleIn(BaseModel):
     text: str
     category: str = "other"
-    confidence: int = 3
+    confidence: Optional[int] = None
     source: str = "user"
+    evidence: Optional[str] = None   # a learned rule keeps what it was learned from, and how much agrees with it
+    support: Optional[int] = None
+    of: Optional[int] = None
+    seen_in: Optional[List[str]] = None
 
 
 class ProfileIn(BaseModel):
@@ -1610,9 +1726,20 @@ def put_profile(body: ProfileIn):
         prof = style_profile.load()
         prof["enabled"] = body.enabled
         prof["summary"] = body.summary
-        prof["rules"] = [r.model_dump() for r in body.rules if r.text.strip()]
+        prof["rules"] = [r.model_dump(exclude_none=True) for r in body.rules if r.text.strip()]
         style_profile.save(prof)
-    return prof
+    return {**prof, "perf_min": style_profile.PERF_MIN}
+
+
+@app.post("/api/profile/hypotheses/{i}/adopt")
+def adopt_hypothesis(i: int):
+    """The creator agrees with what the numbers suggest: it becomes their own rule, and Claude follows it."""
+    with _learn_lock:
+        try:
+            prof = style_profile.adopt(i)
+        except IndexError:
+            raise HTTPException(404, "ההשערה כבר לא ברשימה")
+    return {**prof, "perf_min": style_profile.PERF_MIN}
 
 
 class TemplatesIn(BaseModel):
@@ -1659,15 +1786,85 @@ def run_learn(name: str):
         raise HTTPException(400, "עוד אין עריכה ללמוד ממנה")
 
     def work(job: Job):
-        if style_profile.up_to_date(p):
-            job.log("כבר למדתי מהעריכה הזאת ומהמספרים האלה, אין מה לעדכן")
-            return
-        job.log("לומד מהפרויקט ומהביצועים…")
+        job.log("לומד מההחלטות שלך ומהביצועים…")
         with _learn_lock:
-            style_profile.learn(p, Project.all())
-        job.log("״הסגנון שלי״ התעדכן")
+            before = style_profile.load().get("updated")
+            prof = style_profile.learn(Project.all(), p)
+        job.log("״הסגנון שלי״ התעדכן" if prof.get("updated") != before else "כבר למדתי מכל זה, אין מה לעדכן")
 
     return start_job(name, "learn", work).as_dict()
+
+
+# --------------------------------------------------------------------------- videos the creator already published
+PUBLISHED_JOB = "~published"   # the job of the style page: not a project ("~" is not in a project's name)
+
+
+def _published_view() -> dict:
+    data = published.load()
+    job = JOBS.get(PUBLISHED_JOB)
+    return {"folder": data.get("folder"), "scanned": data.get("scanned"),
+            "videos": [{k: v[k] for k in ("id", "file", "length_s", "cuts", "avg_shot_s", "first_cut_s", "speech_share",
+                                          "opening_words", "opening_look", "error") if k in v}
+                       | ({"strip": f"/published/{v['id']}.jpg"} if published.strip_path(v["id"]).exists() else {})
+                       for v in published.videos(data)],
+            "job": job.as_dict() if job else None}
+
+
+@app.get("/api/published")
+def get_published():
+    return _published_view()
+
+
+@app.post("/api/published/pick")
+def pick_published():
+    """The computer's own folder dialog (the server runs on the creator's computer). null: cancelled, or no dialog."""
+    return {"folder": published.pick_folder()}
+
+
+class FolderIn(BaseModel):
+    folder: Optional[str] = None   # leave out: the folder chosen before, looked at again for new videos
+
+
+@app.post("/api/published")
+def run_published(body: FolderIn):
+    """Measure the videos of the folder that were not measured yet, then learn from all of the evidence."""
+    raw = (body.folder or published.load().get("folder") or "").strip().strip('"').strip("'")
+    if not raw:
+        raise HTTPException(400, "עוד לא נבחרה תיקייה")
+    folder = Path(raw).expanduser()
+    if not folder.is_dir():
+        raise HTTPException(400, "לא מצאתי תיקייה בכתובת הזאת")
+    if not published.scan(folder):
+        raise HTTPException(400, "אין בתיקייה הזאת סרטונים (MP4 או MOV)")
+
+    def work(job: Job):
+        model = os.environ.get("REELCUT_WHISPER_MODEL") or None
+
+        def log(msg: str) -> None:
+            m = re.match(r"^published (\d+)/(\d+): (.+)$", msg)
+            job.detail = f"סרטון {m.group(1)} מתוך {m.group(2)}" if m else None
+            job.log(f"מודד את ״{m.group(3)}״ (סרטון {m.group(1)} מתוך {m.group(2)})" if m else msg)
+
+        data = published.refresh(folder.resolve(), log, whisper_model=model)
+        ok = sum(1 for v in data["videos"].values() if not v.get("error"))
+        job.log(f"נמדדו {ok} סרטונים")
+        if ok and style_profile.load().get("enabled", True):
+            job.log("לומד מהם…")
+            with _learn_lock:
+                before = style_profile.load().get("updated")
+                prof = style_profile.learn(Project.all())
+            job.log("״הסגנון שלי״ התעדכן" if prof.get("updated") != before else "אין סרטונים חדשים ללמוד מהם")
+
+    start_job(PUBLISHED_JOB, "published", work)
+    return _published_view()
+
+
+@app.get("/published/{vid}.jpg")
+def published_strip(vid: str):
+    f = published.strip_path(vid)
+    if not re.fullmatch(r"[0-9a-f]{12}", vid) or not f.is_file():
+        raise HTTPException(404)
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})
 
 
 # --------------------------------------------------------------------------- files

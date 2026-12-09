@@ -76,7 +76,9 @@ svg.i { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-widt
 .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
 
 /* ---------- top bar ---------- */
-.topbar { height: var(--top); display: flex; align-items: center; gap: 10px; padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 30; }
+.topbar { height: var(--top); display: flex; align-items: center; gap: 10px; padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 55; }
+/* 55: the panels that open from the top bar (CapCut, performance, the job log) must lie over the handles that
+   resize the columns (40) and the timeline's popups (45, 50), or a click on them lands on a handle; toasts (60) stay on top */
 .logo { font-weight: 800; font-size: 18px; letter-spacing: -.5px; text-decoration: none; }
 .logo span { background: linear-gradient(135deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .crumb { font-weight: 700; }
@@ -167,6 +169,18 @@ svg.i { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-widt
 .mkerr .btn { margin-top: 4px; }
 
 .rule { display: grid; grid-template-columns: 1fr auto auto auto; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.rule.mine { grid-template-columns: 1fr auto auto; }
+.rule.hyp { grid-template-columns: 1fr auto auto; }
+.rule .htext { line-height: 1.45; }
+.chip.count b { font-weight: 600; color: var(--text); }
+.chip.count.ok b { color: var(--ok); }
+.pubfolder { font-size: 12.5px; padding: 4px 8px; background: var(--panel-2); border-radius: 8px; min-height: 24px; }
+.pubtable { display: grid; gap: 4px; }
+.prow { display: grid; grid-template-columns: 132px minmax(80px, 1.1fr) 62px 56px 70px 48px 2fr; gap: 10px; align-items: center; font-size: 12.5px;
+  padding: 5px 0; border-bottom: 1px solid var(--line); }
+.prow.phead { border-bottom: none; padding-bottom: 0; }
+.prow img, .prow .noimg { width: 132px; height: auto; border-radius: 6px; display: block; background: var(--panel-2); min-height: 40px; }
+.prow.err { color: var(--muted); }
 .dots { display: inline-flex; gap: 2px; }
 .dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--panel-3); }
 .dots i.on { background: var(--accent); }
@@ -303,6 +317,14 @@ button.chip { cursor: pointer; font: inherit; font-size: 11px; }
 @keyframes litin { 0%, 50% { background: color-mix(in srgb, var(--ok) 26%, transparent); } 100% { background: transparent; } }
 @keyframes litout { 0%, 50% { background: color-mix(in srgb, var(--muted) 22%, transparent); } 100% { background: transparent; } }
 .lit-in { animation: litin 2s ease-out; }
+/* why? after a click that changed one of Claude's decisions */
+.dask { display: grid; gap: 7px; margin: 2px 0 8px; padding: 9px 11px; border-radius: 10px; background: var(--panel-2);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); font-size: 12.5px; }
+.dask .row { gap: 8px; }
+.dask input { width: 100%; }
+.askchips { display: flex; flex-wrap: wrap; gap: 6px; }
+.askchips .chip { font-size: 12px; padding: 3px 10px; }
+.dask.done { display: flex; align-items: center; gap: 6px; color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
 .lit-out, .lit-unsure { animation: litout 2s ease-out; }
 @media (max-width: 1100px) {
   .decide { height: auto; grid-template-columns: 1fr; grid-template-areas: "viewer" "dec" "panel"; }
@@ -633,3 +655,16 @@ summary { cursor: pointer; margin-top: 6px; }
 .capfiles { display: flex; flex-direction: column; gap: 4px; background: var(--panel-2); border-radius: 8px; padding: 8px 10px; }
 .capfile { display: flex; align-items: center; gap: 8px; font-size: 13px; word-break: break-all; }
 .capfile .i { flex: none; color: var(--muted); }
+
+/* the reel's numbers after it was published: the panel of the "ביצועים" button */
+.perfpanel { width: 420px; max-height: calc(100vh - 90px); overflow: auto; }
+.perfpanel p { margin: 0; line-height: 1.5; }
+.shotdrop { display: flex; align-items: center; justify-content: center; gap: 8px; text-align: center; padding: 14px 12px; border: 1.5px dashed var(--line);
+  border-radius: 10px; background: var(--panel-2); color: var(--muted); font-size: 12.5px; cursor: pointer; line-height: 1.45; }
+.shotdrop:hover, .shotdrop.over { border-color: var(--accent); color: var(--text); }
+.shotdrop.busy { cursor: progress; color: var(--text); }
+.readnote { color: var(--warn); line-height: 1.45; }
+.field.filled input { border-color: color-mix(in srgb, var(--warn) 70%, var(--line)); background: color-mix(in srgb, var(--warn) 8%, var(--panel-2)); }
+.moreperf summary { cursor: pointer; color: var(--muted); margin-bottom: 6px; }
+.moreperf .grid2 { margin-bottom: 6px; }
+.pcard.over { outline: 2px dashed var(--accent); outline-offset: 2px; }

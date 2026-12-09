@@ -216,3 +216,17 @@ def project(home, tmp_path) -> Project:
 
 def dump(obj) -> str:
     return json.dumps(obj, ensure_ascii=False)
+
+
+@pytest.fixture(autouse=True)
+def no_claude_for_learning(monkeypatch):
+    """Learning runs by itself after a reel leaves reelcut (CapCut, export). A test that does not give it a stand-in
+    for Claude must not reach the real one: it fails here at once, and the learning, which runs in the background,
+    reports it and goes on."""
+    from reelcut import perfshot, profile
+
+    def refuse():
+        raise RuntimeError("no Claude in the tests")
+
+    monkeypatch.setattr(profile, "_client", refuse)
+    monkeypatch.setattr(perfshot, "_client", refuse)
