@@ -306,6 +306,34 @@ def export(name: str):
 
 
 @app.command()
+def capcut(name: str):
+    """The files for CapCut: the rough cut (only the cuts, framed, normal colour, Instagram loudness) and its .srt."""
+    from . import capcut as cc
+    from .director import sanitize
+    from .project import Project
+
+    p = _proj(name)
+    d = _load(p)
+    idx = _index(p)
+    pl = sanitize(_plan(p), idx, snap=False)
+    key = cc.rough_key(pl, idx, d)
+    proj = Project(name)
+    done = d.get("capcut") or {}
+    if done.get("key") == key and done.get("video") and (p / done["video"]).is_file():
+        console.print(f"[green]Up to date:[/green] {p / done['video']}")
+        if done.get("srt"):
+            console.print(f"[green]Subtitles:[/green] {p / done['srt']}")
+        return
+    res = cc.make(pl, idx, p, d.get("title") or name, _log, d.get("targets"))
+    base = p.resolve()
+    with proj.edit_meta() as m:
+        m["capcut"] = {"video": res["video"].relative_to(base).as_posix(),
+                       "srt": res["srt"].relative_to(base).as_posix() if res["srt"] else None, "key": key}
+    console.print(f"[green]Rough cut for CapCut:[/green] {res['video']}")
+    console.print(f"[green]Subtitles:[/green] {res['srt']} ({res['lines']} lines)" if res["srt"] else "[yellow]No speech, so no subtitles.[/yellow]")
+
+
+@app.command()
 def make(
     name: str,
     clips: List[Path] = typer.Argument(..., exists=True, dir_okay=False),

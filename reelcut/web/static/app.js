@@ -75,6 +75,7 @@ const IC = {
   tall: '<path d="M12 3v18M7 8l5-5 5 5M7 16l5 5 5-5"/>',
   help: '<circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01"/>',
   back: '<path d="M9 18l6-6-6-6"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   wave: '<path d="M3 10v4M7.5 6v12M12 3v18M16.5 7v10M21 10v4"/>',
@@ -151,9 +152,9 @@ const OSTYLE = { hook: "כותרת", label: "תווית", cta: "קריאה לפ�
 const ANIMS = { fade: "עמעום", pop: "קפיצה", slide: "החלקה", none: "ללא" };
 // what is running now (shown next to the spinner), and the same thing as a noun (when it did not finish)
 const JOBNAME = { make: "מכין את הריל", analyze: "מנתח את החומר", plan: "Claude עורך", revise: "Claude עורך", review: "Claude בודק את התוצאה", hooks: "Claude מחפש פתיחות",
-  preview: "מכין תצוגה מדויקת", render: "מייצא את הסרטון", learn: "לומד את הסגנון", export: "מכין חבילת עריכה", footage: "מנתח את החומר החדש" };
+  preview: "מכין תצוגה מדויקת", render: "מייצא את הסרטון", learn: "לומד את הסגנון", export: "מכין חבילת עריכה", footage: "מנתח את החומר החדש", capcut: "מכין את הקבצים לקאפקאט" };
 const JOBNOUN = { make: "הכנת הריל", analyze: "ניתוח החומר", plan: "העריכה", revise: "העריכה", review: "הבדיקה", hooks: "הצעת הפתיחות",
-  preview: "התצוגה המדויקת", render: "ייצוא הסרטון", learn: "הלמידה", export: "חבילת העריכה", footage: "ניתוח החומר החדש" };
+  preview: "התצוגה המדויקת", render: "ייצוא הסרטון", learn: "הלמידה", export: "חבילת העריכה", footage: "ניתוח החומר החדש", capcut: "הקבצים לקאפקאט" };
 const CLAUDE_EDITS = ["make", "plan", "revise", "review"];  // jobs that replace the plan when they finish
 const CAP_PRESETS = [
   ["קלאסי", { size: 84, color: "#FFFFFF", highlight: "#FFE500", position: "bottom", box: false, max_words: 3 }],
@@ -203,6 +204,7 @@ const S = {
   pps: null, playhead: 0, job: null, pollTimer: null, showLog: false, showKeys: false,
   view: "live", live: null, liveSrc: null, liveTimer: null,   // the viewer: the live edit (live.js) or the finished file
   renderKey: null,                                   // fingerprint of the saved edit; a render is fresh when it carries the same one
+  capcutKey: null, capOpen: false,                   // the same for the files for CapCut, and whether their panel is open
   draft: { chat: "", settings: null, perf: null },   // what the user typed and did not send/save yet
   music: null, peaks: {}, brand: null, csv: null, trk: null, preRevise: null, styleT: null,
   tap: null, pt: null,                               // the sound lane: the last click (for double clicks) and the point being dragged
@@ -523,11 +525,12 @@ async function openProject(name) {
     const switching = !S.project || S.project.name !== name;
     S.project = p;
     S.renderKey = p.render_key;
+    S.capcutKey = p.capcut_key;
     S.index = p.analyzed ? await api("GET", `/api/projects/${encodeURIComponent(name)}/index`) : null;
     S.plan = p.plan ? normalize(clone(p.plan)) : null;
     if (switching) {  // nothing of the previous project may leak into this one
       killLive();
-      Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false, tab: "decide", dec: null, decBusy: false, decNote: null, decFocus: null, nowSeg: null,
+      Object.assign(S, { hist: [], fut: [], sel: null, pps: null, playhead: 0, manual: false, saving: false, tool: "chat", allScope: false, tab: "decide", capOpen: false, dec: null, decBusy: false, decNote: null, decFocus: null, nowSeg: null,
         view: "live", preRevise: null, draft: { chat: "", settings: null, perf: null }, music: null, peaks: {}, csv: null, trk: null,
         openMsgs: new Set(), openNotes: false, src: null, showKeys: false, copied: null, addOver: false });
       api("GET", "/api/profile").then((prof) => { S.brand = prof.brand || null; }).catch(() => {});
@@ -550,12 +553,13 @@ async function refreshMeta() {
   const p = await api("GET", `/api/projects/${enc()}`);
   S.project = p;
   S.renderKey = p.render_key;
+  S.capcutKey = p.capcut_key;
   renderTop(); renderViewer(); renderTools();
   loadMusic();
   syncLive(); loadLive();
 }
 async function putSettings(body, msg) {
-  try { const r = await api("PUT", `/api/projects/${enc()}/settings`, body); setRenderKey(r.render_key); if (msg) toast(msg); return r; }
+  try { const r = await api("PUT", `/api/projects/${enc()}/settings`, body); setKeys(r); if (msg) toast(msg); return r; }
   catch (e) { toast(e.message, true); return null; }
 }
 
@@ -786,10 +790,52 @@ function renderTop() {
       h("button", { class: S.tab === k ? "on" : "", id: `tab-${k}`, title: tip, onclick: () => setTab(k) }, label))) : null,
     h("span", { class: "savestate", id: "savestate" }),
     h("div", { class: "grow" }), pill, h("div", { class: "grow" }),
-    has ? h("button", { class: "btn sm primary", id: "btnrender", disabled: running(), onclick: () => doRender(false), title: "הסרטון המוכן, באיכות מלאה" }, "ייצוא הסרטון") : null,
+    has ? capcutButton() : null,
+    has ? h("button", { class: "btn sm", id: "btnrender", disabled: running(), onclick: () => doRender(false), title: "הסרטון המוכן עם כל הליטוש, באיכות מלאה, לפרסום ישר מכאן" }, "ייצוא הסרטון") : null,
     o.final ? h("a", { class: "btn sm icon", href: o.final.url, download: `${p.name}.mp4`, title: "הורדת הסרטון" }, icon("down")) : null)));
   setSaveState();
 }
+
+// ---- the hand-off to CapCut: the rough cut and its subtitles (capcut.py)
+function capStale() { const c = S.project.outputs.capcut; return !!c && !!S.capcutKey && c.key !== S.capcutKey; }
+function capcutButton() {
+  const c = S.project.outputs.capcut;
+  return h("div", { class: "capwrap" },
+    h("button", { class: "btn sm primary", id: "btncapcut", disabled: running(),
+      title: "חיתוך גס אחד וקובץ כתוביות, להמשך העריכה בקאפקאט", onclick: () => {
+        if (c) { S.capOpen = !S.capOpen; renderTop(); } else startJob("capcut");
+      } }, "לקאפקאט", h("span", { class: "capdot", id: "capdot", hidden: !capStale(), title: "העריכה השתנתה מאז שהקבצים הוכנו" })),
+    S.capOpen && c ? capPanel() : null);
+}
+function closeCap() { if (S.capOpen) { S.capOpen = false; renderTop(); } }
+function capPanel() {
+  const o = S.project.outputs, c = o.capcut, srt = o.capcut_srt, stale = capStale();
+  return h("div", { class: "cappanel", id: "cappanel" },
+    h("div", { class: "row" },
+      h("b", { class: "grow" }, stale ? "העריכה השתנתה מאז שהקבצים הוכנו" : "הקבצים לקאפקאט מוכנים"),
+      h("button", { class: "btn icon ghost sm", title: "סגירה", onclick: closeCap }, icon("x"))),
+    stale ? h("div", { class: "row" },
+      h("button", { class: "btn sm primary", id: "capremake", disabled: running(), onclick: () => { S.capOpen = false; startJob("capcut"); } }, "הכנה מחדש"),
+      h("span", { class: "small muted" }, "הקבצים הקודמים נשארים בתיקייה.")) : null,
+    h("div", { class: "capfiles" },
+      h("div", { class: "capfile" }, icon("video", 14), h("span", { id: "capname" }, c.name)),
+      srt ? h("div", { class: "capfile" }, icon("cc", 14), h("span", { id: "capsrtname" }, srt.name))
+        : h("div", { class: "small muted" }, "בריל אין דיבור, ולכן אין קובץ כתוביות.")),
+    h("div", { class: "row" },
+      h("button", { class: "btn sm", id: "capopen", title: "פותח את התיקייה במחשב, כדי לגרור את הסרטון לקאפקאט", onclick: openCapFolder }, icon("folder", 14), "פתיחת התיקייה"),
+      h("a", { class: "btn sm", id: "capvideo", href: c.url, download: c.name }, icon("down", 14), "הסרטון"),
+      srt ? h("a", { class: "btn sm", id: "capsrt", href: srt.url, download: srt.name }, icon("down", 14), "הכתוביות") : null),
+    h("p", { class: "small muted" }, "בקאפקאט במחשב: גוררים את הסרטון לפרויקט. את הכתוביות מוסיפים בתפריט Captions → Add Captions, ובוחרים את קובץ ה־srt. באפליקציה בטלפון אי אפשר לייבא כתוביות."),
+    h("p", { class: "small muted" }, "בסרטון יש רק את החיתוכים, במהירות רגילה. זום, צבע, מעברים, מוזיקה, טקסטים וכתוביות מהליטוש לא נכנסים אליו."));
+}
+async function openCapFolder() {
+  try {
+    const r = await api("POST", `/api/projects/${enc()}/capcut/open`);
+    if (!r.opened) toast(`לא הצלחתי לפתוח את התיקייה. הקבצים נמצאים ב: ${r.folder}`, true);
+  } catch (e) { toast(e.message, true); }
+}
+// a click anywhere else closes the panel
+document.addEventListener("click", (e) => { if (S.capOpen && !e.target.closest(".capwrap")) closeCap(); });
 
 function setSaveState(state) {
   const el = $("#savestate");
@@ -945,7 +991,7 @@ async function decide(body, row) {
     S.plan = normalize(clone(r.plan));
     S.dec = r.decisions;
     S.manual = true;   // a change by hand: the next job of Claude keeps a version of it first
-    setRenderKey(r.render_key);
+    setKeys(r);
     fixSel();
     noteClick(body, len0, was);
     syncLive();
@@ -1074,6 +1120,12 @@ function isStale() { const out = fileOut(); return !!out && !!S.renderKey && out
 // the badge is toggled in place: redrawing the viewer would restart the video
 function updateStale() { const el = $("#stale"); if (el) el.hidden = !isStale(); }
 function setRenderKey(k) { if (k) { S.renderKey = k; updateStale(); } }
+// the files for CapCut are up to date while their key is the edit's (a change on the polish tab keeps it)
+function setKeys(r) {
+  if (!r) return;
+  if (r.capcut_key && r.capcut_key !== S.capcutKey) { S.capcutKey = r.capcut_key; const d = $("#capdot"); if (d) d.hidden = !capStale(); }
+  setRenderKey(r.render_key);
+}
 
 // ---- the live view
 const liveData = () => ({ plan: S.plan, clips: S.index.clips, info: S.project.clip_info, style: S.project.style, targets: S.project.targets || {},
@@ -1525,7 +1577,7 @@ function wordInput(cid, w) {
   const paint = (el) => { el.className = "wd" + (w.orig != null ? " changed" : "") + (w.added ? " added" : "") + (!w.word ? " off" : ""); el.title = w.added ? "מילה שהוספת" : w.orig != null ? `במקור: ${w.orig}` : `שנייה ${fmt(w.start)}`; el.style.width = (Math.max(2, (el.value || w.word || w.orig || "").length) * 8 + 20) + "px"; };
   const put = async (text) => {
     const r = await api("PUT", `/api/projects/${enc()}/words`, { clip_id: cid, edits: [{ start: w.start, word: text }] });
-    setRenderKey(r.render_key);
+    setKeys(r);
     if (w.added && !text) return wordsChanged();   // an added word that was emptied is gone
     if (w.orig == null && !w.added && text !== w.word) w.orig = w.word;
     w.word = text;
@@ -1550,7 +1602,7 @@ function wordInput(cid, w) {
       if (!text) return wrap.remove();
       try {
         const r = await api("POST", `/api/projects/${enc()}/words/add`, { clip_id: cid, after: w.start, word: text });
-        setRenderKey(r.render_key);
+        setKeys(r);
         await wordsChanged();
       } catch (e) { toast(e.message, true); wrap.remove(); }
     };
@@ -1859,7 +1911,7 @@ function postTool() {
       h("button", { class: "btn sm", id: "mkexport", disabled: running(), onclick: () => startJob("export") }, icon("up"), o.export ? "הכנה מחדש" : "הכנת חבילה"),
       o.export ? h("a", { class: "btn sm", id: "dlexport", href: o.export.url, download: `${S.project.name}_export.zip` }, icon("down"), "הורדת החבילה") : null,
       stale ? h("span", { class: "chip warn" }, "העריכה השתנתה מאז") : null),
-    h("p", { class: "small muted", style: { margin: 0 } }, "בחבילה: ציר זמן ל-Premiere ול-DaVinci (חיתוכים בלבד), כל קטע כקובץ אנכי שאפשר לגרור ל-CapCut, וכתוביות בקובץ SRT."),
+    h("p", { class: "small muted", style: { margin: 0 } }, "בחבילה: ציר זמן ל-Premiere ול-DaVinci (חיתוכים בלבד), כל קטע כקובץ אנכי נפרד, וכתוביות בקובץ SRT. לקאפקאט יש כפתור משלו למעלה: ״לקאפקאט״."),
 
     h("h3", {}, "ביצועים אחרי הפרסום"),
     S.csv ? h("div", { class: "csvlist" },
@@ -1961,7 +2013,7 @@ async function flushSave(snapshot) {
   try {
     const r = await api("PUT", `/api/projects/${enc()}/plan?snapshot=${snapshot ? "true" : "false"}`, S.plan);
     setSaveState("saved");
-    setRenderKey(r.render_key);
+    setKeys(r);
   } catch (e) { setSaveState("error"); toast(e.message, true); throw e; }
 }
 
@@ -2019,6 +2071,7 @@ function poll() {
         if (j.kind === "learn") toast(j.logs.some((l) => l.includes("כבר למדתי")) ? "כבר למדתי מהעריכה הזאת, אין מה לעדכן" : "״הסגנון שלי״ התעדכן");
         if (j.kind === "hooks") { S.tool = "chat"; toast("הפתיחות מחכות בשיחה עם Claude"); }
         if (j.kind === "export") { S.tool = "post"; toast("החבילה מוכנה להורדה"); }
+        if (j.kind === "capcut") { S.capOpen = true; toast("הקבצים לקאפקאט מוכנים"); }
         if (j.kind === "footage") {
           try { S.index = await api("GET", `/api/projects/${encodeURIComponent(name)}/index`); } catch { /* the list stays as it was until the page is opened again */ }
           S.tool = "media";
@@ -2140,7 +2193,7 @@ async function setTarget(i, box) {
     const r = await api("PUT", `/api/projects/${enc()}/targets/${cid}`, box);
     (S.project.targets ||= {})[cid] = r.target;
     S.trk = null;
-    setRenderKey(r.render_key);
+    setKeys(r);
     if (S.plan.segments[i].reframe !== "track") edit((p) => (p.segments[i].reframe = "track"));
     else { renderStage(); syncLive(); }
     const c = S.index.clips[cid], wide = c.display_w / c.display_h > 9 / 16 + 0.01;
@@ -2152,7 +2205,7 @@ async function clearTarget(cid) {
     const r = await api("DELETE", `/api/projects/${enc()}/targets/${cid}`);
     delete S.project.targets[cid];
     S.trk = null;
-    setRenderKey(r.render_key);
+    setKeys(r);
     if (S.plan.segments.some((x) => x.clip_id === cid && x.reframe === "track")) edit((p) => p.segments.forEach((x) => { if (x.clip_id === cid && x.reframe === "track") x.reframe = "auto"; }));
     else { renderStage(); syncLive(); }
   } catch (e) { toast(e.message, true); }
@@ -3573,6 +3626,7 @@ function beatSnapCmd() {
 }
 
 function onKey(e) {
+  if (S.capOpen && e.code === "Escape") { closeCap(); return; }
   if (S.plan && $("#decide")) return decideKey(e);
   if (!S.plan || !$("#tl")) return;
   const tag = (e.target.tagName || "").toLowerCase(), kind = tag === "input" ? (e.target.type || "").toLowerCase() : "";

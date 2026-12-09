@@ -1909,6 +1909,68 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   check('the viewer shows the exported video', (await page.evaluate(() => S.view)) === 'file' && ((await page.locator('#player').getAttribute('src')) || '').includes(p.outputs.final.url));
   await shot('13-final');
 
+  // ---------------------------------------------------------------- to CapCut: the rough cut and its subtitles, in one click
+  check('"to CapCut" is the main button of a reel, and the export of the finished video stands beside it',
+    (await page.locator('#btncapcut.primary').count()) === 1 && (await page.locator('#btnrender.primary').count()) === 0);
+  await page.click('#btncapcut');
+  await idle();
+  await page.waitForSelector('#cappanel', { timeout: 30000 });
+  p = await project();
+  const cc = p.outputs.capcut, ccs = p.outputs.capcut_srt;
+  check('one click makes the rough cut and its subtitles, and their panel opens', !!cc && !!ccs && cc.key === p.capcut_key
+    && ccs.name === cc.name.replace(/\.mp4$/, '.srt') && (await page.locator('#cappanel').innerText()).includes('מוכנים'), JSON.stringify([cc, ccs]));
+  await shot('13b-capcut');
+  const ccMeta = await page.evaluate((url) => new Promise((ok) => {
+    const v = document.createElement('video');
+    v.preload = 'metadata'; v.onloadedmetadata = () => ok({ d: v.duration, w: v.videoWidth, h: v.videoHeight }); v.onerror = () => ok(null); v.src = url;
+  }), cc.url);
+  const cutLen = p.plan.segments.reduce((a, s) => a + (s.end - s.start), 0);
+  check('the rough cut is upright, with every piece whole, at normal speed and cut to cut', !!ccMeta && ccMeta.w === 1080 && ccMeta.h === 1920
+    && Math.abs(ccMeta.d - cutLen) < 0.06, `${JSON.stringify(ccMeta)} vs ${cutLen.toFixed(3)} (the polished reel: ${p.duration.toFixed(3)})`);
+  const srtText = await (await page.request.get(BASE + ccs.url)).text();
+  const blocks = srtText.split('\r\n\r\n').filter(Boolean);
+  const srtOk = blocks.every((b, i) => new RegExp(`^${i + 1}\\r\\n\\d\\d:\\d\\d:\\d\\d,\\d{3} --> \\d\\d:\\d\\d:\\d\\d,\\d{3}\\r\\n\u200f[^\\r\\n]+\u200f$`).test(b));
+  const lastEnd = blocks.length ? blocks[blocks.length - 1].split('\r\n')[1].split(' --> ')[1].split(/[:,]/).map(Number) : [0, 0, 0, 0];
+  check('the subtitles are a SubRip file of the speech, each line right to left, none past the end', blocks.length > 0 && srtOk
+    && !srtText.replace(/\r\n/g, '').includes('\n') && lastEnd[0] * 3600 + lastEnd[1] * 60 + lastEnd[2] + lastEnd[3] / 1000 <= ccMeta.d + 0.05,
+    JSON.stringify(srtText.slice(0, 160)));
+  const [openResp] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/capcut/open')), page.click('#capopen')]);
+  const opened = await openResp.json();
+  if (!opened.opened) await page.waitForSelector('#toast:has-text("הקבצים נמצאים ב")');
+  check('"open the folder" opens it on the computer, or says where it is', opened.folder.endsWith('/לקאפקאט')
+    && (opened.opened || (await toastText()).includes(opened.folder)), JSON.stringify(opened));
+  await page.keyboard.press('Escape');
+  check('Esc closes the panel', (await page.locator('#cappanel').count()) === 0);
+  // a change on the polish tab leaves the files up to date; a decision does not
+  await page.click('#tog-cc');
+  await saved();
+  check('a change on the polish tab: the files for CapCut are still up to date', (await project()).capcut_key === cc.key
+    && (await page.locator('#capdot').evaluate((e) => e.hidden)));
+  await page.click('#tog-cc');
+  await saved();
+  await page.click('#tab-decide');
+  await page.waitForSelector('#dec .dp');
+  const ccRow = await page.locator('#dec .dp.in[data-clip="c1"]').first().evaluate((e) => ({ clip: e.dataset.clip, start: +e.dataset.start, end: +e.dataset.end }));
+  await page.locator(`#dec .dp.in[data-clip="c1"][data-start="${ccRow.start}"]`).click();
+  await decided();
+  await page.waitForTimeout(300);
+  check('a decision: the button says the files are out of date', (await project()).capcut_key !== cc.key
+    && !(await page.locator('#capdot').evaluate((e) => e.hidden)));
+  await page.click('#btncapcut');
+  await page.waitForSelector('#cappanel #capremake');
+  check('and its panel says the edit changed since', (await page.locator('#cappanel').innerText()).includes('העריכה השתנתה'));
+  await page.click('#capremake');
+  await idle();
+  await page.waitForSelector('#cappanel', { timeout: 30000 });
+  p = await project();
+  check('made again, under a new name: the files a CapCut project may use are kept', p.outputs.capcut.name === cc.name.replace(/\.mp4$/, ' 2.mp4')
+    && p.outputs.capcut.key === p.capcut_key && (await page.request.get(BASE + cc.url)).ok(), p.outputs.capcut.name);
+  await page.keyboard.press('Escape');
+  // and the piece back in, for what follows
+  await page.evaluate((r) => [...document.querySelectorAll('#dec .dp.out')].find((e) => e.dataset.clip === r.clip
+    && +e.dataset.start <= r.start + 0.01 && +e.dataset.end >= r.start + 0.05).click(), ccRow);
+  await decided();
+
   // ---------------------------------------------------------------- style page
   await page.click('a:has-text("הסגנון שלי")');
   await page.waitForSelector('.rule');

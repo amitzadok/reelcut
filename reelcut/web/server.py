@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -215,9 +217,26 @@ def _export_zip(p: Project) -> Path:
     return p.dir / f"{p.name}_export.zip"
 
 
+def _capcut_key(p: Project, plan: Optional[EditPlan] = None) -> str:
+    """Fingerprint of what the files for CapCut show (see capcut.rough_key); '' before there is an edit."""
+    from ..capcut import rough_key
+
+    plan = plan or p.plan()
+    if plan is None or not p.analyzed:
+        return ""
+    return rough_key(plan, p.index(), p.meta())
+
+
+def _keys(p: Project, plan: Optional[EditPlan] = None) -> dict:
+    """The render key and the key of the files for CapCut: what the editor compares its files with."""
+    plan = plan or p.plan()
+    return {"render_key": p.render_key(plan), "capcut_key": _capcut_key(p, plan)}
+
+
 def _outputs(p: Project, meta: Optional[dict] = None) -> dict:
     """Files the project produced. `key` says which edit a render shows (see Project.render_key)."""
-    renders = (meta or p.meta()).get("renders") or {}
+    meta = meta or p.meta()
+    renders = meta.get("renders") or {}
     out = {}
     for kind, path in (("final", p.output(False)), ("preview", p.output(True)), ("export", _export_zip(p))):
         if path.exists():
@@ -227,6 +246,14 @@ def _outputs(p: Project, meta: Optional[dict] = None) -> dict:
         f = final.with_name(final.stem + suffix)
         if f.exists():
             out[key] = {"url": _rel_url(p, str(f)), "mtime": f.stat().st_mtime}
+    # the files for CapCut: the newest pair (older ones stay in the folder, see capcut._free_stem)
+    cc = meta.get("capcut") or {}
+    video = p.dir / cc.get("video", "") if cc.get("video") else None
+    if video and video.is_file():
+        out["capcut"] = {"url": _rel_url(p, str(video)), "name": video.name, "mtime": video.stat().st_mtime, "key": cc.get("key")}
+        srt = p.dir / cc["srt"] if cc.get("srt") else None
+        if srt and srt.is_file():
+            out["capcut_srt"] = {"url": _rel_url(p, str(srt)), "name": srt.name}
     return out
 
 
@@ -354,7 +381,7 @@ def project_detail(name: str):
                          "hdr": c.get("transfer") in media.HDR_TRANSFERS}
                       for cid, c in m["clips"].items()},
         "plan": plan.model_dump() if plan else None,
-        "render_key": p.render_key(plan),
+        **_keys(p, plan),
         "duration": plan.duration() if plan else 0,
         "versions": versions,
         "chat": p.chat(),
@@ -418,7 +445,7 @@ def update_settings(name: str, body: SettingsIn):
         if body.style is not None:
             st = clean_style(body.style, body.style.get("font") or m.get("font") or "Arial")
             m["style"], m["font"] = st, st["font"]
-    return {"ok": True, "style": p.style(), "render_key": p.render_key(), "video_type": p.meta().get("video_type")}
+    return {"ok": True, "style": p.style(), **_keys(p), "video_type": p.meta().get("video_type")}
 
 
 @app.post("/api/projects/{name}/photos")
@@ -560,7 +587,7 @@ def edit_words(name: str, body: WordsIn):
                 line["text"] = " ".join(w["word"] for w in line["words"] if w["word"])
     if changed:
         p.save_index(idx)
-    return {"changed": changed, "render_key": p.render_key()}
+    return {"changed": changed, **_keys(p)}
 
 
 class WordAdd(BaseModel):
@@ -595,7 +622,7 @@ def add_word(name: str, body: WordAdd):
             line["words"].insert(k + 1, added)
             line["text"] = " ".join(x["word"] for x in line["words"] if x["word"])
             p.save_index(idx)
-            return {"word": added, "render_key": p.render_key()}
+            return {"word": added, **_keys(p)}
     raise HTTPException(404, "המילה לא נמצאה")
 
 
@@ -621,7 +648,7 @@ def save_plan(name: str, plan: EditPlan, snapshot: bool = False):
     vid = p.store_plan(plan, "עריכה ידנית") if snapshot else None
     if not snapshot:
         p.save_current(plan)
-    return {"version": vid, "duration": plan.duration(), "render_key": p.render_key(plan)}
+    return {"version": vid, "duration": plan.duration(), **_keys(p, plan)}
 
 
 @app.get("/api/projects/{name}/decisions")
@@ -700,7 +727,7 @@ def decide(name: str, body: DecideIn):
     new = decisions.settle(sanitize(ed.plan, idx, snap=False, images=list(p.images()), sounds=p.sound_lengths()), idx)
     p.save_current(new)
     return {"plan": new.model_dump(), "decisions": decisions.pieces(new, idx), "duration": new.duration(),
-            "render_key": p.render_key(new)}
+            **_keys(p, new)}
 
 
 @app.post("/api/projects/{name}/restore/{vid}")
@@ -724,7 +751,7 @@ def upload_music(name: str, file: UploadFile = File(...)):
     with p.edit_meta() as m:
         m["music"] = str(f.resolve())
         m["use_music"] = True
-    return {"music": f.name, "render_key": p.render_key()}
+    return {"music": f.name, **_keys(p)}
 
 
 # ---- images shown over the picture (a logo, a sticker). The brand kit keeps the ones to use again.
@@ -887,7 +914,7 @@ def remove_music(name: str):
     p = get_project(name)
     with p.edit_meta() as m:
         m.pop("music", None)
-    return {"ok": True, "render_key": p.render_key()}
+    return {"ok": True, **_keys(p)}
 
 
 @app.get("/api/projects/{name}/music-analysis")
@@ -936,7 +963,7 @@ def set_target(name: str, cid: str, body: TargetIn):
     target = clean_target({**body.model_dump(), "t": min(body.t, max(0.0, c["duration"] - 0.05))})
     with p.edit_meta() as m:
         m.setdefault("targets", {})[cid] = target
-    return {"target": target, "render_key": p.render_key()}
+    return {"target": target, **_keys(p)}
 
 
 @app.delete("/api/projects/{name}/targets/{cid}")
@@ -944,7 +971,7 @@ def remove_target(name: str, cid: str):
     p = get_project(name)
     with p.edit_meta() as m:
         (m.get("targets") or {}).pop(cid, None)
-    return {"ok": True, "render_key": p.render_key()}
+    return {"ok": True, **_keys(p)}
 
 
 @app.get("/api/projects/{name}/track/{cid}")
@@ -1461,6 +1488,62 @@ def run_export(name: str):
         job.log("חבילת העריכה מוכנה")
 
     return start_job(name, "export", work).as_dict()
+
+
+@app.post("/api/projects/{name}/capcut")
+def run_capcut(name: str):
+    """The rough cut and its subtitles, into the reel's folder for CapCut (see capcut.py)."""
+    from .. import capcut
+    from ..director import sanitize
+
+    p = get_project(name)
+    plan = p.plan()
+    if plan is None or not p.analyzed:
+        raise HTTPException(400, "עוד אין עריכה")
+
+    def work(job: Job):
+        idx = p.index()
+        m = p.meta()
+        pl = sanitize(plan.model_copy(deep=True), idx, snap=False)
+        job.log("מכין את הקבצים לקאפקאט: חיתוך גס וכתוביות…")
+        res = capcut.make(pl, idx, p.dir, m.get("title") or p.name, job.log, m.get("targets"))
+        with p.edit_meta() as mm:
+            mm["capcut"] = {"video": res["video"].relative_to(p.dir.resolve()).as_posix(),
+                            "srt": res["srt"].relative_to(p.dir.resolve()).as_posix() if res["srt"] else None,
+                            "key": capcut.rough_key(pl, idx, m)}
+        job.log("הקבצים לקאפקאט מוכנים")
+
+    return start_job(name, "capcut", work).as_dict()
+
+
+def _platform() -> str:
+    return sys.platform
+
+
+def _open_folder(video: Path) -> bool:
+    """Show the file in the computer's file manager, selected (Finder on a Mac, Explorer on Windows)."""
+    if _platform() == "darwin":
+        cmd = ["open", "-R", str(video)]
+    elif _platform().startswith("win"):
+        cmd = ["explorer", f"/select,{video}"]
+    else:
+        cmd = ["xdg-open", str(video.parent)]
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
+
+
+@app.post("/api/projects/{name}/capcut/open")
+def open_capcut_folder(name: str):
+    """Open the folder of the files for CapCut on this computer (the server only answers this computer)."""
+    p = get_project(name)
+    out = _outputs(p).get("capcut")
+    if not out:
+        raise HTTPException(404, "עוד אין קבצים לקאפקאט")
+    video = p.dir / (p.meta().get("capcut") or {})["video"]
+    return {"opened": _open_folder(video.resolve()), "folder": str(video.parent.resolve())}
 
 
 # --------------------------------------------------------------------------- performance & style profile
