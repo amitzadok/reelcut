@@ -159,13 +159,24 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   check('a line said twice: its takes together, the one in the reel marked, and why it was chosen', tk.length === 2 && tk[0].inReel && !tk[1].inReel
     && tk.every((t) => t.say.includes('עורכים רילז בקלות')) && (await page.locator('.dtakes .why').innerText()).includes('הקצב טבעי'), JSON.stringify(tk));
   check('the counter says how much is in, out and unsure', (await page.locator('#deccount').innerText()).includes('1 לא בטוח'), await page.locator('#deccount').innerText());
+  check('above the list, what a question mark means and what to do with it', (await page.locator('#unsurehelp').innerText()).includes('להשאיר בחוץ'));
+  await page.locator('#dec .dp.unsure').hover();
+  check('a piece Claude was not sure about offers both choices on the row', await page.locator('#dec .dp.unsure .actin').isVisible()
+    && await page.locator('#dec .dp.unsure .actkeep').isVisible());
+  await page.locator('#dec .dp.in', { hasText: 'שלום לכולם' }).hover();
+  check('any other row says what a click on it does', (await page.locator('#dec .dp.in', { hasText: 'שלום לכולם' }).locator('.act').textContent()) === 'להוציא מהריל');
+  check('the list is not dimmed while a click is on its way', await page.evaluate(() => {
+    const e = document.querySelector('#declist'); e.classList.add('busy');
+    const o = getComputedStyle(e).opacity; e.classList.remove('busy');
+    return o === '1';
+  }));
   check('a stretch nobody decided about says so', await page.evaluate(() => {
     const t = h('div', {}, decWhy({ status: 'unsure', by: 'auto', kind: null, reason: '' })).textContent;
     return t.includes('Claude לא החליט') && t.includes('לא בטוח');
   }));
   // the reel's bar under the live view: its pieces, the playhead and the time; a piece in the reel says where it plays
   const bar = () => page.evaluate(() => ({ segs: document.querySelectorAll('#reelbar .rbseg').length, time: (document.querySelector('#rbtime') || {}).textContent || '',
-    note: (document.querySelector('#rbnote') || {}).textContent || '', mark: !!document.querySelector('#rbmark'), cut: !!document.querySelector('#rbcut'),
+    note: (document.querySelector('#dres') || {}).textContent || '', mark: !!document.querySelector('#rbmark'), cut: !!document.querySelector('#rbcut'),
     ph: S.playhead, len: RC.totalDur(S.plan), playing: !!(S.live && S.live.playing) }));
   let B = await bar();
   check('under the live view, a bar of the reel: its pieces, and the time', B.segs === 3 && B.time.includes(' / ') && B.note === '', JSON.stringify(B));
@@ -190,9 +201,24 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await page.waitForTimeout(200);
   check('and the space bar stops it, on the decisions page too', !(await bar()).playing);
   await shot('02-decisions');
-  // a click on what Claude was unsure about puts it in the reel, joined to the piece it continues
-  const uns = page.locator('#dec .dp.unsure');
-  const unsMid = (+(await uns.getAttribute('data-start')) + +(await uns.getAttribute('data-end'))) / 2;
+  // "leave it out": the creator looked at what Claude was not sure about, and the question mark goes. It stays
+  // Claude's decision, with its reason, so that bringing it back later still counts as a change to it
+  const unsStart = +(await page.locator('#dec .dp.unsure').getAttribute('data-start'));
+  const cut0 = segsNow((await project()).plan);
+  await page.locator('#dec .dp.unsure').hover();
+  await page.locator('#dec .dp.unsure .actkeep').click();
+  await decided();
+  p = await project();
+  const kept = p.plan.dropped.find((d) => d.kind === 'filler');
+  check('"leave it out" keeps it out, sure now, with Claude\'s reason, and nothing in the reel moves', !!kept && !kept.uncertain && kept.by === 'claude'
+    && segsNow(p.plan) === cut0, JSON.stringify(kept));
+  check('and the question mark goes, with a word under the row', (await page.locator('#dec .dp.unsure').count()) === 0 && (await page.locator('#unsurehelp').count()) === 0
+    && (await bar()).note.includes('נשאר בחוץ') && !(await page.locator('#deccount').innerText()).includes('לא בטוח'), (await bar()).note);
+  // a click on it puts it in the reel, joined to the piece it continues
+  const uns = page.locator(`#dec .dp.out[data-clip="c1"][data-start="${unsStart}"]`);
+  const unsMid = (unsStart + +(await uns.getAttribute('data-end'))) / 2;
+  const unsBox = await uns.evaluate((e) => { const r = e.getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; });
+  const seen0 = await page.evaluate(() => momentAt(S.playhead));
   await uns.click();
   await decided();
   p = await project();
@@ -203,20 +229,26 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
     const e = [...document.querySelectorAll('#dec .dp[data-clip="c1"]')].find((x) => +x.dataset.start <= m && m <= +x.dataset.end);
     const r = e.getBoundingClientRect(), box = document.querySelector('#dec').getBoundingClientRect();
     return { status: e.dataset.status, lit: e.classList.contains('lit-in'), seen: r.top >= box.top && r.bottom <= box.bottom, at: +e.dataset.at, to: +e.dataset.to,
-      chip: (e.querySelector('.rtime') || {}).textContent || '' };
+      chip: (e.querySelector('.rtime') || {}).textContent || '', start: +e.dataset.start, top: r.top, bottom: r.bottom,
+      next: (e.nextElementSibling || {}).id || '' };
   }, unsMid);
   check('the clicked piece is in, still in view, and lights up', back.status === 'in' && back.lit && back.seen, JSON.stringify(back));
-  check('a note under the bar says it went in, where, and how long the reel is now', B.note.includes('נכנס לריל ב־') && B.note.includes('התארך') && B.mark,
-    JSON.stringify(B));
-  check('the bar marks the place, and the playhead waits there', B.ph >= back.at - 0.05 && B.ph <= back.to && back.chip.includes('בריל'), `${B.ph} in ${back.at}-${back.to}`);
-  check('a click puts an unsure stretch in the reel, as part of the piece before it', p.plan.segments.length === 3 && p.plan.segments[0].clip_id === 'c1'
+  const joined = back.start < unsStart - 0.02;
+  check('it stays where it was clicked: nothing jumps', Math.abs(joined ? back.bottom - unsBox.bottom : back.top - unsBox.top) < 3,
+    JSON.stringify({ joined, before: unsBox, after: back }));
+  check('right under the row, what it did: it went in, where, and how long the reel is now', back.next === 'dafter' && B.note.includes('נכנס לריל ב־')
+    && B.note.includes('התארך') && B.mark && back.chip.includes('בריל'), JSON.stringify(B));
+  const seen1 = await page.evaluate(() => momentAt(S.playhead));
+  check('the live view stays on the picture it showed', !!seen0 && !!seen1 && seen1.clip === seen0.clip && Math.abs(seen1.t - seen0.t) < 0.05,
+    JSON.stringify({ seen0, seen1 }));
+  check('a click puts it in the reel, as part of the piece before it', p.plan.segments.length === 3 && p.plan.segments[0].clip_id === 'c1'
     && Math.abs(p.plan.segments[0].start - 0.4) < 0.06 && Math.abs(p.plan.segments[0].end - 3.2) < 0.06 && !R.some((r) => r.status === 'unsure')
     && R.some((r) => r.status === 'in' && r.say.includes('אה')), segsNow(p.plan));
   check('the edit on screen is the saved one', (await page.evaluate(() => JSON.stringify(S.plan.segments.map((s) => [s.clip_id, s.start, s.end, s.role])))) === segsNow(p.plan));
   check('a decision is saved at once, with no version of its own', p.versions.length === 2);
   // what Claude left out and the creator brought back: they are asked why, right under the row (not a must)
   const ask = () => page.evaluate(() => { const e = document.querySelector('#dask'); return e ? { text: e.textContent, done: e.classList.contains('done'),
-    after: (e.previousElementSibling || {}).dataset || {} } : null; });
+    after: (e.closest('#dafter').previousElementSibling || {}).dataset || {} } : null; });
   let A = await ask();
   check('after a click that changes what Claude decided, the creator is asked why, under the row', !!A && A.text.includes('למה החזרת את זה?') && !A.done
     && +A.after.start <= unsMid && unsMid <= +A.after.end && (await page.locator('#dask .askchips .chip').count()) === 6, JSON.stringify(A));
@@ -244,7 +276,7 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   B = await bar();
   check('the note says it went out and how much shorter the reel is, and the bar marks where', B.note.includes('הוצא מהריל') && B.note.includes('התקצר') && B.cut && B.segs === 2,
     JSON.stringify(B));
-  await page.locator('#rbhear').click();
+  await page.locator('#dhear').click();
   await page.waitForFunction(() => S.live.playing, null, { timeout: 10000 });
   check('"hear the cut" plays the reel across the place it was taken from', (await bar()).playing);
   await page.evaluate(() => S.live.pause());
@@ -277,6 +309,24 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   check('and back to the first take', segsNow(p.plan) === segs0 && p.plan.takes[0].chosen === 0, segsNow(p.plan));
   check("Claude's take again, with Claude's reason, and nothing asked", (await ask()) === null && p.plan.takes[0].by === 'claude'
     && (await page.locator('.dtakes .why').innerText()).includes('הקצב טבעי'));
+  // a pause brought back is in the reel with a row of its own, where it can be found and taken out again
+  const segs1 = segsNow(p.plan);
+  const endQuiet = page.locator('#dec .dp.out.pause[data-clip="c1"]').last();
+  const qMid = (+(await endQuiet.getAttribute('data-start')) + +(await endQuiet.getAttribute('data-end'))) / 2;
+  await endQuiet.click();
+  await decided();
+  p = await project();
+  const qRow = () => page.evaluate((m) => { const e = [...document.querySelectorAll('#dec .dp.pause[data-clip="c1"]')].find((x) => +x.dataset.start - 0.02 <= m && m <= +x.dataset.end + 0.02);
+    return e ? { status: e.dataset.status, chip: (e.querySelector('.rtime') || {}).textContent || '' } : null; }, qMid);
+  let Q = await qRow();
+  check('a pause brought back has its row, in the reel, with its place there', !!Q && Q.status === 'in' && Q.chip.includes('בריל') && segsNow(p.plan) !== segs1
+    && (await ask()) === null, JSON.stringify(Q));
+  await page.locator('#dec .dp.in.pause[data-clip="c1"]').last().click();
+  await decided();
+  p = await project();
+  Q = await qRow();
+  const sameCut = (a, b) => a.length === b.length && a.every((s, k) => s[0] === b[k][0] && Math.abs(s[1] - b[k][1]) < 0.1 && Math.abs(s[2] - b[k][2]) < 0.1);
+  check('and one click takes it out again', !!Q && Q.status === 'out' && sameCut(JSON.parse(segsNow(p.plan)), JSON.parse(segs1)), `${JSON.stringify(Q)} ${segs1} -> ${segsNow(p.plan)}`);
   check('a decision is a change by hand: Claude keeps a version of it before its next change', await page.evaluate(() => S.manual));
   // a piece plays from the footage, and stops at its end
   const firstRow = page.locator('#dec .dp.in', { hasText: 'שלום לכולם' });

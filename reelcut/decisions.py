@@ -104,6 +104,17 @@ def word_range(clip: dict, a: float, b: float) -> Span:
     return round(lo, 3), round(hi, 3)
 
 
+def pause_range(clip: dict, a: float, b: float) -> Span:
+    """A pause from `a` to `b`, less the air the words on either side keep at a cut (as word_range leaves
+    it): a pause taken out does not clip the start or the end of a word."""
+    ws = spoken(clip)
+    prev = [w for w in ws if _mid(w) < a]
+    nxt = [w for w in ws if _mid(w) > b]
+    lo = max(a, prev[-1]["end"] + AIR_OUT) if prev else a
+    hi = min(b, nxt[0]["start"] - AIR_IN) if nxt else b
+    return (round(lo, 3), round(hi, 3)) if hi - lo >= TINY else (a, b)
+
+
 # ----------------------------------------------------------------------------- changing the reel
 def role_at(plan: Optional[EditPlan], cid: str, t: float) -> Tuple[Optional[str], Optional[str]]:
     """(role, part of the video type) of the segment that shows second t of clip `cid`; (None, None) without one."""
@@ -418,6 +429,66 @@ def settle(plan: EditPlan, index: dict, before: Optional[EditPlan] = None, who: 
 
 
 # ----------------------------------------------------------------------------- the decisions page
+def _every_segment_listed(plan: EditPlan, clip: dict, cid: str, items: List[dict], piece) -> None:
+    """Whatever plays in the reel has a row on the page, where the creator can find it and take it out. The
+    rows above cover the usual cases; a piece that none of them shows (two pieces from one scene, a piece of
+    a talking clip with no words and too short to be a pause) gets a row of its own, in the order filmed."""
+    listed = {it["seg"] for it in items if it["type"] == "piece" and it.get("seg") is not None}
+    for g in (plan.takes[it["group"]] for it in items if it["type"] == "takes"):
+        for t in g.takes:
+            if t.clip_id == cid:
+                m = (t.start + t.end) / 2
+                listed |= {k for k, s in enumerate(plan.segments) if s.clip_id == cid and s.start - 1e-6 <= m <= s.end + 1e-6}
+    ws = spoken(clip)
+
+    def start_of(it: dict) -> float:
+        if it["type"] == "piece":
+            return it["start"]
+        return min((t.start for t in plan.takes[it["group"]].takes if t.clip_id == cid), default=0.0)
+
+    for k, s in enumerate(plan.segments):
+        if s.clip_id != cid or k in listed:
+            continue
+        text = said(clip, s.start, s.end)
+        row = {**piece(cid, s.start, s.end, ("in", k), text, "speech" if text else "pause" if ws else "scene"), "own": not text}
+        at = next((i for i, it in enumerate(items) if start_of(it) > s.start + 1e-6), len(items))
+        items.insert(at, row)
+
+
+def keep_out(plan: EditPlan, clip: dict, cid: str, a: float, b: float) -> bool:
+    """The creator looked at a stretch Claude was not sure about (or did not decide about) and it stays out:
+    the piece clicked is no longer "not sure". It stays Claude's decision, with Claude's kind and reason, so
+    that bringing it back later is still a change to what Claude decided (and is asked about, and learned
+    from); what nobody decided about becomes the creator's. False when nothing out of the reel there is
+    "not sure"."""
+    m = (a + b) / 2
+    hit = [d for d in plan.dropped if d.clip_id == cid and d.uncertain and d.start - 0.01 <= m <= d.end + 0.01]
+    if not hit:
+        return False
+    d = hit[0]
+    a, b = clicked(clip, d, a, b)
+    mine = d.model_copy()
+    mine.start, mine.end, mine.uncertain = a, b, False
+    if mine.by == "auto":
+        mine.by = "creator"
+    carve(plan.dropped, cid, a, b)
+    plan.dropped.append(mine)
+    return True
+
+
+def clicked(clip: dict, d: Dropped, a: float, b: float) -> Span:
+    """The piece of the stretch `d` that a click on the row a-b is about: its words, with a little air. What
+    would be left of `d` on either side with no words, too short to be a pause of its own on the page, goes
+    with it."""
+    a, b = word_range(clip, a, b)
+    a, b = max(a, d.start), min(b, d.end)
+    if a - d.start < SILENCE_MIN and not said(clip, d.start, a):
+        a = d.start
+    if d.end - b < SILENCE_MIN and not said(clip, b, d.end):
+        b = d.end
+    return round(a, 3), round(b, 3)
+
+
 def pieces(plan: EditPlan, index: dict) -> dict:
     """What the decisions page shows. The plan is settled first (on a copy), so an edit made before
     there were decisions shows them too.
@@ -484,13 +555,34 @@ def pieces(plan: EditPlan, index: dict) -> dict:
                 run.clear()
 
             def pause(x: float, y: float) -> None:
-                """A pause long enough to notice, when it is out of the reel (one in the reel goes with its words)."""
-                if y - x < SILENCE_MIN:
+                """A pause between words, cut where a piece of the reel begins or ends inside it. A part of it is
+                listed when it is a piece of the reel of its own (no words in it: it would be nowhere else on the
+                page), when it is in the reel at the start or the end of a piece with words and long enough to
+                notice (a pause brought back that joined the piece next to it: its row is where it is found and
+                taken out again), or when it is out of the reel by a decision about the pause itself. A pause
+                between the words of one stretch, in the reel or out of it, goes with those words."""
+                if y - x < TINY:
                     return
-                key = decision(cid, (x + y) / 2, False)
-                if key is None or key[0] != "in":
+                edges = sorted({x, y} | {t for s in plan.segments if s.clip_id == cid for t in (s.start, s.end) if x < t < y})
+                for a, b in zip(edges, edges[1:]):
+                    if b - a < TINY:
+                        continue
+                    key = decision(cid, (a + b) / 2, False)
+                    own = False
+                    if key is not None and key[0] == "in":
+                        s = plan.segments[key[1]]
+                        own = not said(c, s.start, s.end)
+                        edge = not said(c, s.start, a) or not said(c, b, s.end)
+                        if not own and (b - a < SILENCE_MIN or not edge):
+                            continue
+                    else:
+                        if key is None or b - a < SILENCE_MIN:   # a sliver at the edge of a piece: nothing to decide
+                            continue
+                        d = plan.dropped[key[1]]
+                        if (d.start < a - 0.01 or d.end > b + 0.01) and said(c, d.start, d.end):
+                            continue
                     flush()
-                    items.append(piece(cid, x, y, key, "", "pause"))
+                    items.append({**piece(cid, a, b, key, "", "pause"), "own": own})
 
             pause(0.0, ws[0]["start"])
             for k, w in enumerate(ws):
@@ -518,8 +610,9 @@ def pieces(plan: EditPlan, index: dict) -> dict:
                 hit = [sp for sp in seen if sp[1] > a and sp[0] < b]
                 t = (max(a, hit[0][0]) + min(b, hit[0][1])) / 2 if hit else mid
                 items.append(piece(cid, a, b, decision(cid, t, True), "", "scene"))
+        _every_segment_listed(plan, c, cid, items, piece)
         for it in items:
-            if it["type"] == "piece" and it["unit"] != "pause":
+            if it["type"] == "piece" and (it["unit"] != "pause" or it.get("own")):   # a pause counts as a piece of its own
                 counts[it["status"]] += 1
         out_clips.append({"clip_id": cid, "photo": bool(c.get("photo")), "speech": bool(ws), "items": items})
 

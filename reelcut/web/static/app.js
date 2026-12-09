@@ -1068,23 +1068,39 @@ function playBtn(cid, a, b) {
 }
 function pieceRow(it) {
   const clickable = it.layer == null;
-  const title = !clickable ? "מופיע מעל התמונה. משנים אותו בליטוש." : it.status === "in" ? "לחיצה מוציאה מהריל" : "לחיצה מחזירה לריל";
-  const go = clickable ? (e) => decide(it.status === "in" ? { op: "out", clip_id: it.clip_id, start: it.start, end: it.end } : { op: "in", clip_id: it.clip_id, start: it.start, end: it.end }, e.currentTarget) : null;
+  const title = !clickable ? "מופיע מעל התמונה. משנים אותו בליטוש." : it.status === "in" ? "לחיצה מוציאה מהריל" : "לחיצה מכניסה לריל";
+  const span = { clip_id: it.clip_id, start: it.start, end: it.end };
+  const go = clickable ? (e) => decide({ op: it.status === "in" ? "out" : "in", ...span }, e.currentTarget) : null;
   const r = it.status === "in" && it.layer == null ? pieceAt(it.clip_id, it.start, it.end) : null;   // where it plays in the reel
   const attrs = { class: `dp ${it.status} ${it.unit}` + (r && r.k === S.nowSeg ? " now" : ""), "data-clip": it.clip_id, "data-start": it.start, "data-end": it.end,
     "data-status": it.status, title, onclick: go, ...(r ? { "data-seg": r.k, "data-at": r2(r.at), "data-to": r2(r.end) } : {}) };
   const mark = h("span", { class: "mark" }, it.status === "in" ? "✓" : it.status === "unsure" ? "?" : "–");
+  // what a click does, on the row itself: the hint shows under the mouse; a piece Claude was not sure about
+  // offers both choices, so that "leave it out" is a decision too and the question mark goes
+  const acts = !clickable ? null : it.status === "unsure"
+    ? h("span", { class: "acts" },
+        h("button", { class: "btn sm ghost actin", onclick: (e) => { e.stopPropagation(); decide({ op: "in", ...span }, e.currentTarget.closest(".dp")); } }, "להכניס"),
+        h("button", { class: "btn sm ghost actkeep", title: "בדקתי: הקטע נשאר בחוץ, וסימן השאלה יורד", onclick: (e) => { e.stopPropagation(); decide({ op: "keep", ...span }, e.currentTarget.closest(".dp")); } }, "להשאיר בחוץ"))
+    : h("span", { class: "act" }, it.status === "in" ? "להוציא מהריל" : "להכניס לריל");
   if (it.unit === "scene") {
     const img = frameNear(it.clip_id, (it.start + it.end) / 2);
     return h("div", attrs,
-      img ? h("img", { src: img, loading: "lazy" }) : h("span", { class: "noimg" }),
+      img ? keptImg(img) : h("span", { class: "noimg" }),
       h("div", { class: "dsrow" }, mark, h("span", { class: "t ltr" }, `${tc(it.start)}–${tc(it.end)}`), reelChip(r), playBtn(it.clip_id, it.start, it.end)),
-      h("div", { class: "why" }, decWhy(it)));
+      h("div", { class: "why" }, decWhy(it)), acts);
   }
   const say = it.unit === "pause" ? `${secs(it.end - it.start)} בלי דיבור` : `״${it.text}״`;
   return h("div", attrs, mark,
-    h("div", { class: "dbody" }, h("span", { class: "say" }, say), h("div", { class: "why" }, decWhy(it))),
+    h("div", { class: "dbody" }, h("span", { class: "say" }, say), h("div", { class: "why" }, decWhy(it)), acts),
     h("div", { class: "dmeta" }, reelChip(r) || h("span", { class: "t ltr", title: "השנייה בחומר הגלם" }, tc(it.start)), playBtn(it.clip_id, it.start, it.end)));
+}
+// The pictures of the scenes are the same ones after a click: the list is drawn again, but each picture element
+// is taken over, so nothing flickers while a new one would be decoded.
+const IMGS = new Map();
+function keptImg(src) {
+  const list = IMGS.get(src);
+  if (list && list.length) return list.pop();
+  return h("img", { src, loading: "lazy" });
 }
 // on a piece that is in the reel: the second of the reel where it plays. A click plays the reel from there.
 function reelChip(r) {
@@ -1099,6 +1115,7 @@ function takesBlock(gi, g) {
     h("div", { class: "dthead" }, icon("copy", 12), h("strong", {}, `המשפט נאמר ${g.takes.length} פעמים`),
       h("span", { class: "small muted" }, "לחיצה על גרסה מכניסה אותה לריל במקום האחרת")),
     g.takes.map((t, k) => h("div", { class: "dtake" + (t.in_reel ? " in" : ""), "data-take": k + 1,
+      ...((r) => (r ? { "data-seg": r.k, "data-at": r2(r.at), "data-to": r2(r.end) } : {}))(t.in_reel ? pieceAt(t.clip_id, t.start, t.end) : null),
       title: t.in_reel ? "זו הגרסה שבריל" : "לחיצה מכניסה את הגרסה הזאת לריל",
       onclick: t.in_reel ? null : (e) => decide({ op: "take", group: gi, take: k + 1 }, e.currentTarget.closest(".dtakes")) },
       h("span", { class: "mark" }, t.in_reel ? "✓" : k + 1),
@@ -1123,6 +1140,8 @@ function renderDecisions() {
     next.scrollIntoView({ block: "center", behavior: "smooth" });
     next.classList.remove("flash"); void next.offsetWidth; next.classList.add("flash");
   };
+  IMGS.clear();
+  for (const im of el.querySelectorAll(".dp.scene img")) { const k = im.getAttribute("src"); if (!IMGS.has(k)) IMGS.set(k, []); IMGS.get(k).push(im); }
   fill(el,
     h("div", { class: "ihead" }, h("h2", {}, pl.title || "הסרטון"),
       h("span", { class: "chip", id: "declen" }, `${secs(totalDur(pl))} · ${pl.segments.length} קטעים`)),
@@ -1134,6 +1153,8 @@ function renderDecisions() {
       c.unsure ? h("button", { class: "chip unsure", title: "מעבר לקטע הבא ש-Claude לא בטוח בו", onclick: nextUnsure }, `${c.unsure} לא בטוח`) : null,
       c.takes ? h("span", { class: "chip" }, c.takes === 1 ? "משפט אחד נאמר כמה פעמים" : `${c.takes} משפטים נאמרו כמה פעמים`) : null),
     h("p", { class: "small muted" }, "כל מה שצולם, לפי סדר הצילום. לחיצה על קטע מכניסה אותו לריל או מוציאה אותו."),
+    c.unsure ? h("p", { class: "small unsurehelp", id: "unsurehelp" }, h("b", {}, "? "),
+      "קטע ש־Claude השאיר בחוץ ולא היה בטוח בו, או שלא החליט עליו. כדאי לעבור עליהם: ״להכניס״ מכניס לריל, ו״להשאיר בחוץ״ אומר שבדקת והוא נשאר בחוץ. בשני המקרים סימן השאלה יורד.") : null,
     d.clips.map((cl) => {
       const clip = S.index.clips[cl.clip_id];
       return h("section", { class: "dclip", "data-clip": cl.clip_id },
@@ -1142,21 +1163,28 @@ function renderDecisions() {
         h("div", { class: cl.speech ? "dlist" : "dscenes" }, cl.items.map((it) => it.type === "takes" ? takesBlock(it.group, d.takes[it.group]) : pieceRow(it))));
     }));
   el.classList.toggle("busy", S.decBusy);
-  placeAsk(el);
+  placeAfter(el);
   const f = S.decFocus;
   if (f && !S.decBusy) {
     S.decFocus = null;
-    const row = f.group != null ? $(`.dtakes[data-group="${f.group}"]`, el)
-      : [...el.querySelectorAll(`.dp[data-clip="${f.clip}"]`)].find((x) => +x.dataset.start - 0.02 <= f.t && f.t <= +x.dataset.end + 0.02);
+    const row = rowOf(el, f);
     if (row) {
-      if (f.top != null) $("#dec").scrollTop += row.getBoundingClientRect().top - f.top;   // no jump: it stays under the mouse
+      // no jump: what was clicked stays under the mouse. A piece that joined the row before it is at the end of
+      // that row now, so the row's end stays where the piece's end was.
+      if (f.top != null) {
+        const r = row.getBoundingClientRect(), joined = f.group == null && +row.dataset.start < f.start - 0.02;
+        $("#dec").scrollTop += joined ? r.bottom - f.bottom : r.top - f.top;
+      }
       const lit = f.group != null ? "lit-in" : `lit-${row.dataset.status}`;
       row.classList.add(lit);
       setTimeout(() => row.classList.remove(lit), 2200);
     }
   }
 }
-// a click: the server changes the cut, keeps the decision, and sends the edit and the decisions back
+// a click: the server changes the cut, keeps the decision, and sends the edit and the decisions back. The page
+// stays as it was around the click: the row stays under the mouse, the list is not dimmed, the pictures are kept,
+// and the live view stays on the picture it showed (its second in the reel moves with what came in or went out
+// before it). What the click did is said right under the row.
 async function decide(body, row) {
   if (S.decBusy) return;
   if (claudeBusy()) return toast(BUSY, true);
@@ -1164,9 +1192,11 @@ async function decide(body, row) {
   if (S.ask && !S.ask.sent) S.ask = null;   // a question not answered: the next click goes on without it
   const el = $("#declist");
   if (el) el.classList.add("busy");
+  if (row) row.classList.add("pending");
   const mid = body.op === "take" ? null : (body.start + body.end) / 2;
-  S.decFocus = { clip: body.clip_id, t: mid, group: body.op === "take" ? body.group : null, top: row ? row.getBoundingClientRect().top : null };
-  const len0 = totalDur(S.plan), was = body.op === "out" ? pieceAt(body.clip_id, body.start, body.end) : null;
+  const box = row ? row.getBoundingClientRect() : null;
+  S.decFocus = { clip: body.clip_id, t: mid, start: body.start, group: body.op === "take" ? body.group : null, top: box ? box.top : null, bottom: box ? box.bottom : null };
+  const len0 = totalDur(S.plan), was = body.op === "out" ? pieceAt(body.clip_id, body.start, body.end) : null, here = momentAt(S.playhead);
   try {
     if (S.saving === "saving") await flushSave(false);
     const r = await api("POST", `/api/projects/${enc()}/decide`, body);
@@ -1178,30 +1208,41 @@ async function decide(body, row) {
     fixSel();
     noteClick(body, len0, was);
     S.ask = r.ask ? { ...r.ask, clip: body.clip_id, t: mid, group: body.op === "take" ? body.group : null } : null;
+    const still = here && pieceAt(here.clip, here.t, here.t);
+    S.playhead = clamp(still ? still.at : S.playhead, 0, totalDur(S.plan));
     syncLive();
+    if (S.live) S.live.seek(S.playhead);
     setSaveState("saved");
   } catch (e) { S.decFocus = null; toast(e.message, true); }
   finally { S.decBusy = false; renderDecisions(); }
 }
-// What a click did, in words, under the reel's bar: where the piece is in the reel now (or where it was
-// taken from) and how long the reel is. The bar marks the place, and the playhead waits there.
+// the moment of the footage at second t of the reel: {clip, t} (null past the end)
+function momentAt(t) {
+  const pl = S.plan, k = segAt(t);
+  if (!pl || k == null || k < 0 || !pl.segments[k]) return null;
+  const s = pl.segments[k], tl = timeline(pl);
+  return { clip: s.clip_id, t: s.start + clamp(t - tl[k].start, 0, tl[k].dur) * (s.speed || 1) };
+}
+// What a click did, in words, right under the row clicked: where the piece is in the reel now (or where it was
+// taken from) and how long the reel is, with a button to hear it. The reel's bar marks the place.
 function noteClick(body, len0, was) {
   const len = totalDur(S.plan), d = len - len0;
   const longer = Math.abs(d) < 0.05 ? `הריל ${secs(len)}` : d > 0 ? `הריל התארך ב־${secs(d)} (עכשיו ${secs(len)})` : `הריל התקצר ב־${secs(-d)} (עכשיו ${secs(len)})`;
-  let n = null;
-  if (body.op === "out") {
+  const where = { clip: body.clip_id, t: body.op === "take" ? null : (body.start + body.end) / 2, group: body.op === "take" ? body.group : null };
+  let n;
+  if (body.op === "keep") {
+    n = { kind: "keep", text: "נשאר בחוץ, וסימן השאלה ירד." };
+  } else if (body.op === "out") {
     const cut = was ? Math.min(was.at, len) : null;
     n = { kind: "out", text: `הוצא מהריל. ${longer}.`, cut, play: cut != null ? Math.max(0, cut - 1.5) : null, hear: "לשמוע את המעבר" };
-    if (cut != null) setPlayhead(cut);
   } else {
     const t = body.op === "take" ? S.dec.takes[body.group].takes[body.take - 1] : body;
     const r = pieceAt(t.clip_id, t.start, t.end);
     const what = body.op === "take" ? `גרסה ${body.take} נכנסה לריל` : "נכנס לריל";
     n = r ? { kind: "in", text: `${what} ב־${tc(r.at)}. ${longer}.`, mark: [r.at, r.end], play: Math.max(0, r.at - 0.5), hear: "לשמוע" }
       : { kind: "out", text: "הקטע לא נכנס לריל." };
-    if (r) setPlayhead(r.at);
   }
-  S.decNote = { ...n, sig: segSig(S.plan), fresh: true };
+  S.decNote = { ...n, ...where, sig: segSig(S.plan), fresh: true };
 }
 // ---- why? After a click that changed one of Claude's decisions, the creator is asked why, right under the row.
 // The answer is what the learning trusts most (lessons.py). Answering is optional, and a click elsewhere skips it.
@@ -1210,24 +1251,39 @@ const ASK = {
   out: { q: "למה הוצאת את זה?", chips: ["לא קשור לנושא", "חוזר על עצמו", "ארוך מדי", "לא יצא טוב", "חלש", "לא מתאים לסגנון שלי"] },
   take: { q: "למה הגרסה הזאת?", chips: ["נשמעת טבעית יותר", "קצרה יותר", "בלי טעויות", "יותר אנרגיה"] },
 };
-function placeAsk(el) {
-  const a = S.ask;
-  if (!a) return;
-  const row = a.group != null ? $(`.dtakes[data-group="${a.group}"]`, el)
-    : [...el.querySelectorAll(`.dp[data-clip="${a.clip}"]`)].find((x) => +x.dataset.start - 0.02 <= a.t && a.t <= +x.dataset.end + 0.02);
+// the row a click was about, after the list was drawn again (it may have joined the piece it continues)
+function rowOf(el, w) {
+  if (w.group != null) return $(`.dtakes[data-group="${w.group}"]`, el);
+  const rows = [...el.querySelectorAll(`.dp[data-clip="${w.clip}"]`)];
+  // the row that holds the moment, or else the nearest one of the same file: the answer to a click is never lost
+  const off = (x) => Math.max(0, +x.dataset.start - w.t, w.t - +x.dataset.end);
+  return rows.find((x) => off(x) <= 0.02) || rows.sort((x, y) => off(x) - off(y))[0];
+}
+// Under the row clicked: what the click did (with "hear it"), and the question why, when there is one.
+function placeAfter(el) {
+  const n = S.decNote && S.decNote.sig === segSig(S.plan) ? S.decNote : null, a = S.ask;
+  const at = n || a;
+  if (!at) return;
+  const row = rowOf(el, at);
   if (!row) return;
-  if (a.sent) {
-    row.after(h("div", { class: "dask done", id: "dask" }, icon("spark", 12), h("span", {}, `נשמר: ${a.why}. כך Claude לומד את הטעם שלך.`)));
-    return;
-  }
+  const close = () => { S.decNote = null; S.ask = null; renderDecisions(); renderReelBar(); };
+  const box = h("div", { class: "dafter " + (n ? n.kind : ""), id: "dafter" },
+    n ? h("div", { class: "row dres", id: "dres" }, h("b", { class: "rmark" }, n.kind === "in" ? "✓" : "–"), h("span", { class: "grow" }, n.text),
+      n.play != null ? h("button", { class: "btn sm ghost", id: "dhear", onclick: () => playReelFrom(n.play) }, icon("play", 11), n.hear) : null,
+      h("button", { class: "btn icon ghost", id: "dclose", title: "סגירה", onclick: close }, icon("x", 12))) : null,
+    a ? askPart(a) : null);
+  row.after(box);
+}
+function askPart(a) {
+  if (a.sent) return h("div", { class: "dask done", id: "dask" }, icon("spark", 12), h("span", {}, `נשמר: ${a.why}. כך Claude לומד את הטעם שלך.`));
   const k = ASK[a.op];
   const input = h("input", { id: "askwhy", placeholder: "או במילים שלך…", maxlength: 200,
     onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); sendWhy(input.value); } else if (e.key === "Escape") { S.ask = null; renderDecisions(); } } });
-  row.after(h("div", { class: "dask", id: "dask" },
+  return h("div", { class: "dask", id: "dask" },
     h("div", { class: "row" }, h("strong", {}, k.q), h("span", { class: "small muted grow" }, "לא חובה. התשובה עוזרת ל-Claude ללמוד את ההחלטות שלך."),
-      h("button", { class: "btn icon ghost", id: "askskip", title: "בלי סיבה", onclick: () => { S.ask = null; renderDecisions(); } }, icon("x", 12))),
+      h("button", { class: "btn sm ghost", id: "askskip", title: "בלי סיבה", onclick: () => { S.ask = null; renderDecisions(); } }, "דילוג")),
     h("div", { class: "askchips" }, k.chips.map((t) => h("button", { class: "chip pick", onclick: () => sendWhy(t) }, t))),
-    h("div", { class: "row" }, h("div", { class: "grow" }, input), h("button", { class: "btn sm", id: "asksend", onclick: () => sendWhy(input.value) }, "שמירה"))));
+    h("div", { class: "row" }, h("div", { class: "grow" }, input), h("button", { class: "btn sm", id: "asksend", onclick: () => sendWhy(input.value) }, "שמירה")));
 }
 async function sendWhy(text) {
   const a = S.ask;
@@ -1270,9 +1326,7 @@ function renderReelBar() {
         title: `${k + 1}. ${partOf(s) || ROLES[s.role] || ""}` + (said(s) ? ` · ״${said(s).slice(0, 90)}״` : "") })),
       n && n.mark ? h("div", { class: "rbmark" + (n.fresh ? " fresh" : ""), id: "rbmark", style: { left: X(n.mark[0]), width: X(Math.max(0.15, n.mark[1] - n.mark[0])) } }) : null,
       n && n.cut != null ? h("div", { class: "rbcut" + (n.fresh ? " fresh" : ""), id: "rbcut", style: { left: X(n.cut) } }) : null,
-      h("div", { class: "rbph", id: "rbph", style: { left: X(S.playhead) } })),
-    n ? h("div", { class: "rbnote " + n.kind, id: "rbnote" }, h("span", {}, n.text),
-      n.play != null ? h("button", { class: "btn sm ghost", id: "rbhear", onclick: () => playReelFrom(n.play) }, icon("play", 11), n.hear) : null) : null);
+      h("div", { class: "rbph", id: "rbph", style: { left: X(S.playhead) } })));   // what the click did is said under its row
   if (n) n.fresh = false;
 }
 function reelBarPointer(e) {

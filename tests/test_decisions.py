@@ -387,3 +387,82 @@ def test_an_old_edit_shows_its_decisions_too(client, project, tmp_path):
     assert view["counts"]["unsure"] == 1 and len(view["dropped"]) == 3
     assert client.get("/api/projects/nothing/decisions").status_code == 404
     assert Path(project.plan_path).exists()
+
+
+
+def _pauses(client):
+    view = client.get(API + "/decisions").json()
+    return [(x["status"], x["start"], x["end"], x.get("role")) for x in view["clips"][0]["items"]
+            if x["type"] == "piece" and x["unit"] == "pause"], view["counts"]["in"]
+
+
+def test_a_pause_brought_back_has_a_row_and_goes_out_again(client, project):
+    """A pause between words that the creator brings back is in the reel, and it has a row of its own: the
+    creator sees where it went and takes it out again with one click. Next to a piece of the reel it lengthens
+    that piece; with nothing next to it, it is a piece of its own (a "בי-רול" on the reel bar) and counts as one."""
+    assert _pauses(client) == ([("out", 3.6, 4.7, None), ("out", 6.4, 10.0, None)], 3)
+    client.post(API + "/decide", json={"op": "in", "clip_id": "c1", "start": 3.6, "end": 4.7})
+    assert cut(project.plan())[2] == ("c1", 3.68, 6.4)          # "איך עורכים רילז" starts with the pause now
+    assert _pauses(client) == ([("in", 3.68, 4.8, "payoff"), ("out", 6.4, 10.0, None)], 3)   # listed, and not a piece of its own
+    client.post(API + "/decide", json={"op": "out", "clip_id": "c1", "start": 3.68, "end": 4.8})
+    assert cut(project.plan())[2] == ("c1", 4.75, 6.4)          # the pause goes, and "איך" keeps its air
+    assert _pauses(client)[0][0] == ("out", 3.6, 4.75, None)
+    # with nothing of the reel next to it
+    plan = make_plan([seg("c1", 0.4, 2.05, role="hook"), seg("c2", 1.0, 3.0, keep_audio=False, role="broll")], [],
+                     dropped=[Dropped(clip_id="c1", start=2.05, end=3.68, kind="weak", reason="חלש"),
+                              Dropped(clip_id="c1", start=4.75, end=6.4, kind="off_topic", reason="לא קשור")])
+    project.save_current(settle(plan, project.index()))
+    assert _pauses(client) == ([("out", 3.6, 4.8, None), ("out", 6.3, 10.0, None)], 2)
+    client.post(API + "/decide", json={"op": "in", "clip_id": "c1", "start": 3.6, "end": 4.8})
+    assert ("c1", 3.68, 4.75) in cut(project.plan())
+    assert _pauses(client) == ([("in", 3.68, 4.75, "broll"), ("out", 6.3, 10.0, None)], 3)
+    client.post(API + "/decide", json={"op": "out", "clip_id": "c1", "start": 3.68, "end": 4.75})
+    assert cut(project.plan()) == [("c1", 0.4, 2.05), ("c2", 1.0, 3.0)] and _pauses(client)[1] == 2
+
+
+def test_a_pause_inside_a_stretch_out_of_the_reel_goes_with_its_words(index):
+    """A stretch Claude took out with words in it is one decision: the pauses inside it are not more rows to
+    look at, and they are not counted."""
+    plan = make_plan([seg("c1", 0.4, 2.05, role="hook"), seg("c2", 1.0, 3.0, keep_audio=False, role="broll")], [],
+                     dropped=[Dropped(clip_id="c1", start=2.05, end=6.4, kind="off_topic", reason="לא קשור", uncertain=True)])
+    view = pieces(plan, index)
+    rows = [(x["unit"], x["status"], x["text"]) for x in view["clips"][0]["items"]]
+    assert rows == [("speech", "in", "שלום לכולם, היום"), ("speech", "unsure", "אה אני מראה לכם"),
+                    ("speech", "unsure", "איך עורכים רילז"), ("pause", "out", "")]   # the end of the clip, a decision of its own
+    assert view["counts"] == {"in": 2, "out": 0, "unsure": 2, "takes": 0}
+
+
+def test_whatever_plays_in_the_reel_has_a_row(scenes_index):
+    """Two pieces from one scene of the sea: the scene's row is about the first, and the second gets a row of its
+    own, in the order filmed, so it can be found and taken out."""
+    plan = make_plan([seg("c1", 0.4, 2.05, role="hook"), seg("c3", 4.5, 5.5, keep_audio=False, role="broll"),
+                      seg("c3", 6.5, 7.5, keep_audio=False, role="broll")], [])
+    items = pieces(plan, scenes_index)["clips"][2]["items"]
+    assert [(x["start"], x["end"], x["status"], x.get("seg")) for x in items] == [
+        (0.0, 4.0, "unsure", None), (4.0, 8.0, "in", 1), (6.5, 7.5, "in", 2), (8.0, 12.0, "unsure", None)]
+
+
+def test_keep_out_says_the_creator_looked(client, project):
+    """"להשאיר בחוץ" on a piece nobody decided about: it stays out, as the creator's decision, and the
+    question mark goes. On a piece that is not "not sure" there is nothing to do."""
+    view = client.get(API + "/decisions").json()
+    assert view["counts"]["unsure"] == 1
+    assert client.post(API + "/decide", json={"op": "keep", "clip_id": "c1", "start": 2.1, "end": 3.6}).status_code == 200
+    assert ("c1", 2.05, 3.68, None, False, "creator") in out(project.plan())
+    view = client.get(API + "/decisions").json()
+    row = next(x for x in view["clips"][0]["items"] if x["type"] == "piece" and x["text"] == "אה אני מראה לכם")
+    assert (row["status"], row["by"]) == ("out", "creator") and view["counts"]["unsure"] == 0
+    assert cut(project.plan()) == [("c1", 0.4, 2.05), ("c2", 1.0, 3.0), ("c1", 4.7, 6.4)]   # nothing in the reel moved
+    assert client.post(API + "/decide", json={"op": "keep", "clip_id": "c1", "start": 2.1, "end": 3.6}).status_code == 404
+
+
+def test_a_piece_claude_was_not_sure_about_left_out_is_still_claudes(client, project):
+    """Claude took "אה" out, not sure. Left out by the creator, it stays Claude's decision with its reason, only
+    sure now; brought back later, that is still a change to what Claude decided, and the creator is asked why."""
+    plan = project.plan()
+    plan.dropped = [Dropped(clip_id="c1", start=2.05, end=2.35, kind="filler", reason="אה", uncertain=True)]
+    project.save_current(settle(plan, project.index()))
+    assert client.post(API + "/decide", json={"op": "keep", "clip_id": "c1", "start": 2.1, "end": 2.3}).status_code == 200
+    assert ("c1", 2.05, 2.35, "filler", False, "claude") in out(project.plan())
+    r = client.post(API + "/decide", json={"op": "in", "clip_id": "c1", "start": 2.1, "end": 2.3}).json()
+    assert r["ask"] and r["ask"]["op"] == "in"

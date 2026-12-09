@@ -663,7 +663,8 @@ def decisions_view(name: str):
 
 
 class DecideIn(BaseModel):
-    op: str = Field(description="out: take the stretch out of the reel · in: bring it back · take: put another take in")
+    op: str = Field(description="out: take the stretch out of the reel · in: bring it back · take: put another take in · "
+                                "keep: a stretch Claude was not sure about stays out, as the creator's decision")
     clip_id: Optional[str] = None
     start: Optional[float] = None
     end: Optional[float] = None
@@ -689,7 +690,7 @@ def decide(name: str, body: DecideIn):
     idx = p.index()
     ed = Editor(plan, idx, list(p.images()), p.sound_lengths(), by="creator",
                 parts=templates.part_names(p.meta().get("video_type")))
-    if body.op in ("out", "in") and (body.clip_id not in idx["clips"] or body.start is None or body.end is None):
+    if body.op in ("out", "in", "keep") and (body.clip_id not in idx["clips"] or body.start is None or body.end is None):
         raise HTTPException(400, "חסר איזה קטע")
     meta = p.meta()
     # What the click changes of Claude's own decision is written down, with what Claude had decided, and the
@@ -705,7 +706,10 @@ def decide(name: str, body: DecideIn):
                       and s.start - 1e-6 <= (body.start + body.end) / 2 <= s.end + 1e-6), None)
             change = {"op": "out", "clip_id": body.clip_id, "start": body.start, "end": body.end,
                       "claude": {"part": (s.part or s.role) if s else None, "reason": s.reason if s else ""}}
-        text, failed = ed.run("drop", {"clip_id": body.clip_id, "start": body.start, "end": body.end})
+        a, b = body.start, body.end
+        if decisions.spoken(clip) and not decisions.said(clip, a, b):   # a pause: the words around it keep their air
+            a, b = decisions.pause_range(clip, a, b)
+        text, failed = ed.run("drop", {"clip_id": body.clip_id, "start": a, "end": b})
     elif body.op == "in":
         mid = (body.start + body.end) / 2
         hit = [d for d in ed.plan.dropped if d.clip_id == body.clip_id and d.start - 0.01 <= mid <= d.end + 0.01]
@@ -720,13 +724,7 @@ def decide(name: str, body: DecideIn):
         elif decisions.said(clip, body.start, body.end) or not decisions.spoken(clip):   # not for a pause
             change = {"op": "in", "clip_id": body.clip_id, "start": body.start, "end": body.end,
                       "claude": {"kind": d.kind, "reason": d.reason, "unsure": d.uncertain, "by": d.by}}
-        a, b = decisions.word_range(clip, body.start, body.end)
-        a, b = max(a, d.start), min(b, d.end)
-        if a - d.start < decisions.SILENCE_MIN and not decisions.said(clip, d.start, a):
-            a = d.start
-        if d.end - b < decisions.SILENCE_MIN and not decisions.said(clip, b, d.end):
-            b = d.end
-        a, b = round(a, 3), round(b, 3)
+        a, b = decisions.clicked(clip, d, body.start, body.end)
         if b - a >= decisions.TINY and (a > d.start + 1e-6 or b < d.end - 1e-6):
             piece = d.model_copy()
             piece.start, piece.end = a, b
@@ -734,6 +732,10 @@ def decide(name: str, body: DecideIn):
             ed.plan.dropped.append(piece)
             d = piece
         text, failed = ed.run("bring_back", {"ids": [ed._mark("d", d)]})
+    elif body.op == "keep":
+        if not decisions.keep_out(ed.plan, idx["clips"][body.clip_id], body.clip_id, body.start, body.end):
+            raise HTTPException(404, "הקטע הזה כבר לא מסומן ״לא בטוח״")
+        text, failed = "", False
     elif body.op == "take":
         if body.group is None or not 0 <= body.group < len(ed.plan.takes) or body.take is None:
             raise HTTPException(404, "הטייק לא נמצא")
