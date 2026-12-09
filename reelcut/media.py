@@ -19,7 +19,7 @@ class FFmpegError(RuntimeError):
 def require_ffmpeg() -> None:
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
-            raise FFmpegError(f"{tool} not found on PATH. Install ffmpeg first (e.g. `brew install ffmpeg`).")
+            raise FFmpegError(f"{tool} not found. Run the install line from GUIDE.md again, or install ffmpeg (e.g. `brew install ffmpeg`).")
 
 
 def run(cmd: List[str], capture: bool = False, cwd: Optional[Path] = None) -> str:
@@ -153,6 +153,31 @@ def read_photo(src: Path):
     return img
 
 
+# the colour labels setparams knows, by the names ffprobe gives them
+_LABELS = {
+    "color_space": {"bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "ycgco", "bt2020nc", "bt2020c", "gbr"},
+    "color_primaries": {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film", "bt2020", "smpte428",
+                        "smpte431", "smpte432", "jedec-p22"},
+    "color_transfer": {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "linear", "iec61966-2-4", "bt1361e",
+                       "iec61966-2-1", "bt2020-10", "bt2020-12", "smpte2084", "smpte428", "arib-std-b67"},
+}
+
+
+def colour_labels(path: Path) -> str:
+    """setparams options that give frames the colour labels of this file's picture ("unknown" where it has none).
+    Pictures that a filter puts together (joined, laid one over another) must say the same thing about their colours:
+    from ffmpeg 7.1 on, the filter converts the colours of a picture whose labels differ, where older ones took the
+    picture as it was."""
+    try:
+        out = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                   "stream=color_space,color_primaries,color_transfer", "-of", "json", str(path)])
+        s = (json.loads(out).get("streams") or [{}])[0]
+    except (FFmpegError, ValueError):
+        s = {}
+    val = {k: (s.get(k) if s.get(k) in ok else "unknown") for k, ok in _LABELS.items()}
+    return f"colorspace={val['color_space']}:color_primaries={val['color_primaries']}:color_trc={val['color_transfer']}"
+
+
 def photo_clip(src: Path, dst: Path) -> None:
     """Make the clip a photo is edited as: the picture standing still for PHOTO_SECONDS, without
     sound, at the photo's own size (up to PHOTO_LONG on its long side). From there on it is footage
@@ -173,9 +198,13 @@ def photo_clip(src: Path, dst: Path) -> None:
     try:
         if not cv2.imwrite(str(png), img, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
             raise FFmpegError(f"cannot write {png}")
-        # a photo's colours are full range RGB; video is bt709 in the narrow range, and says so
+        # a photo's colours are full range RGB; video is bt709 in the narrow range, and says so. The frames carry it
+        # (setparams) as well as the file: a newer ffmpeg (7 and on) writes what the frames say, and frames made from
+        # a PNG say nothing about their primaries and transfer
         run(["ffmpeg", "-y", "-v", "error", "-framerate", str(PHOTO_FPS), "-i", str(png),
-             "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,loop=loop=-1:size=1", "-t", str(PHOTO_ROUND),
+             "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+                    "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,loop=loop=-1:size=1",
+             "-t", str(PHOTO_ROUND),
              "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-crf", "16", "-g", str(PHOTO_FPS * PHOTO_ROUND), "-bf", "0",
              "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-an", str(one)])
         run(["ffmpeg", "-y", "-v", "error", "-stream_loop", str(round(PHOTO_SECONDS / PHOTO_ROUND) - 1), "-i", str(one),

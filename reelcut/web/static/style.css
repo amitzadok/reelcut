@@ -141,6 +141,24 @@ svg.i { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-widt
 .typeparts .tpart { color: var(--text); }
 .typeparts .tpart.opt { color: var(--muted); }
 .typeparts .arrow { color: var(--muted); opacity: .6; }
+/* Claude: the card that takes the creator's key, the quiet line when it works, and the news of a newer reelcut */
+#claudetop:empty, #claudebottom:empty, #news:empty { display: none; }
+.claude { width: min(680px, 100%); margin: 4vh auto 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 20px; display: grid; gap: 10px; }
+#claudebottom .claude { margin-top: 0; }
+.claude h2 { font-size: 18px; }
+.claude .csteps { margin: 0; padding-inline-start: 20px; display: grid; gap: 5px; line-height: 1.55; }
+.claude .csteps b { font-weight: 600; direction: ltr; unicode-bidi: isolate; }
+.claude a { color: var(--accent); }
+.keyrow { display: flex; gap: 8px; }
+.keyrow input { flex: 1; font-family: ui-monospace, Menlo, monospace; text-align: left; }
+.cwarn { color: var(--warn); }
+.claude > .btn.ghost { justify-self: start; }
+.cmsg:empty { display: none; }
+.cline { width: min(680px, 100%); margin: 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; color: var(--muted); }
+.news { width: min(680px, 100%); margin: 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent); border-radius: 10px; }
+.news > div { flex-basis: 100%; display: grid; gap: 6px; }
+.codeline { display: flex; gap: 8px; align-items: center; }
+.codeline code { flex: 1; direction: ltr; text-align: left; background: var(--panel-2); border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; font-size: 12px; overflow-x: auto; white-space: nowrap; }
 .mine { width: min(680px, 100%); margin: 0 auto; }
 .mine h2 { font-size: 15px; font-weight: 600; color: var(--muted); margin-bottom: 12px; }
 .mine .projects { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }

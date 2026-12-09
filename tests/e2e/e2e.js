@@ -79,6 +79,38 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
 
   // ---------------------------------------------------------------- create, analyze, first edit (+ automatic review)
   await page.goto(BASE + '/');
+  // ---- Claude: connected through the environment (the stand-in), one quiet line at the bottom
+  await page.waitForSelector('#claudebottom #claude');
+  check('connected: one quiet line, no card', (await page.locator('#claudebottom .chip.ok').innerText()).includes('מחובר')
+    && (await page.locator('#claudetop .claude').count()) === 0 && (await page.locator('#claudebottom').innerText()).includes('ANTHROPIC_API_KEY'));
+  // a computer with no key yet: the card, above the form, and the form waits for it
+  await page.route(BASE + '/api/claude', (r) => r.fulfill({ json: { source: null, key: '', installed: true, ok: false, kind: 'no_credential', message: 'עוד אין חיבור ל-Claude.' } }));
+  await page.reload();
+  await page.waitForSelector('#claudetop .claude');
+  const card = await page.locator('#claudetop .claude').innerText();
+  check('no key: the card says where to get one, step by step', /Claude Console/.test(card) && /Billing/.test(card) && /API keys/.test(card) && /Create key/.test(card), card.slice(0, 120));
+  const cardBox = await page.locator('#claudetop .claude').boundingBox(), formBox = await page.locator('.startform').boundingBox();
+  check('and stands above the form', cardBox.y + cardBox.height <= formBox.y, `${cardBox.y + cardBox.height} ${formBox.y}`);
+  await page.fill('textarea', 'בדיקה');
+  await page.setInputFiles('input[type=file]', [`${MEDIA}/h.mp4`]);
+  await page.click('.startform button[type=submit]');
+  const blocked = { toast: await toastText(), url: page.url(), focus: await page.evaluate(() => document.activeElement.id) };
+  check('a reel is not started before Claude is connected', blocked.toast.includes('קודם מחברים את Claude') && !blocked.url.includes('#/p/')
+    && blocked.focus === 'ckey', JSON.stringify(blocked));
+  await page.fill('#ckey', 'sk-ant-api03-bad-key');
+  await page.click('#claude .keyrow button');
+  await page.waitForSelector('#claude .cmsg.cwarn');
+  check('a key Claude does not know is refused, and says what to do', (await page.locator('#claude .cmsg').innerText()).includes('Console'));
+  // the refusal is an answer of 400, which the browser logs; it is the answer the page expects, not an error
+  const refused = errs.findIndex((e) => e.includes('status of 400'));
+  if (refused >= 0) errs.splice(refused, 1);
+  await page.fill('#ckey', '  sk-ant-api03-good-key-0123456789\n');
+  await page.click('#claude .keyrow button');
+  await page.waitForSelector('#claudebottom .chip.ok');
+  check('a good key is checked and kept: the card gives way to the line', (await page.locator('#claudetop .claude').count()) === 0
+    && (await toastText()).includes('המפתח עובד'));
+  await page.unroute(BASE + '/api/claude');
+  await page.reload();
   check('a new reel asks for no name', (await page.locator('.startform input:not([type=file])').count()) === 0);
   await page.fill('textarea', 'רילז על הבוקר שלי בים, מהקפה הראשון ועד הגל הראשון');
   await page.setInputFiles('input[type=file]', [`${MEDIA}/h.mp4`, `${MEDIA}/photo.jpg`, `${MEDIA}/v.mp4`]);

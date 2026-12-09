@@ -74,16 +74,20 @@ def _walk(frames: List[Optional[np.ndarray]], order: List[int], tmpl0: np.ndarra
     """Track through `frames` in the given order of indexes. -> {index: the item's centre in pixels, or None when lost}"""
     out: Dict[int, Optional[Point]] = {}
     tmpl, (bx, by, bw, bh) = tmpl0.copy(), box0
-    misses = 0
+    misses, vx, vy = 0, 0, 0
     for n in order:
         frame = frames[n]
         if frame is None:
             out[n] = None
+            vx = vy = 0
             continue
         fh, fw = frame.shape[:2]
         grow = 1.0 + min(misses, 4) * 0.5  # look further away the longer the item has been missing
         mx, my = int(bw * grow) + 8, int(bh * grow) + 8
-        region = (max(0, bx - mx), max(0, by - my), min(fw, bx + bw + mx), min(fh, by + bh + my))
+        # and further the way it is heading, as far as it went in the last step: an item that moves more than its
+        # own size in a step is otherwise half outside where we look, and something else that looks like it wins
+        region = (max(0, bx + min(vx, 0) - mx), max(0, by + min(vy, 0) - my),
+                  min(fw, bx + max(vx, 0) + bw + mx), min(fh, by + max(vy, 0) + bh + my))
         score, x, y, w, h = _find(frame, tmpl, region)
         if score < ACCEPT:  # not where we expected: search the whole frame, with the original look and the current one
             cands = [_find(frame, tmpl0, None, (1.0,)), _find(frame, tmpl, None, (1.0,))]
@@ -91,7 +95,9 @@ def _walk(frames: List[Optional[np.ndarray]], order: List[int], tmpl0: np.ndarra
             if score < REFIND:
                 out[n] = None
                 misses += 1
+                vx = vy = 0
                 continue
+        vx, vy = (x - bx, y - by) if misses == 0 else (0, 0)
         misses = 0
         bx, by, bw, bh = x, y, w, h
         out[n] = (bx + bw / 2, by + bh / 2)

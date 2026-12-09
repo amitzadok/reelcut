@@ -14,7 +14,7 @@ from typing import Callable, Dict, List, Optional
 
 import anthropic
 
-from . import decisions, templates
+from . import decisions, machine, templates
 from .analyze import index_as_text
 from .edits import PHOTO_ZOOM, TOOLS, Editor, fit_layer, moment, on_screen, snap_cuts, tidy_segment
 from .plan import (DROP_KINDS, LAYER_MIN, MAX_LAYERS, MAX_SOUNDS, Dropped, EditPlan, HookIdeas, HookOption, HookOptions,
@@ -134,7 +134,7 @@ SYSTEM_EDIT = "\n".join([_INTRO, _CHANGE_JOB, _SELECT, _ACCOUNT, _CHANGE_HOW])  
 
 
 def _client() -> anthropic.Anthropic:
-    return anthropic.Anthropic()
+    return machine.client()   # the key pasted in the app, or the environment's, or `ant auth login`
 
 
 def _image_block(path: str) -> dict:

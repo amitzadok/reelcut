@@ -3,12 +3,16 @@
 The real speech-to-text model is a large download; the tests only need words with times.
 Usage: REELCUT_HOME=<dir> ANTHROPIC_BASE_URL=http://127.0.0.1:8799 ANTHROPIC_API_KEY=x python tests/e2e/launch.py [port]
 """
+import os
 import sys
 
-import uvicorn
+# the key pasted on the home page goes to a folder of the test, never to this computer's reelcut
+os.environ.setdefault("REELCUT_APP", os.environ.get("REELCUT_HOME", "projects").rstrip("/") + "-app")
 
-import reelcut.analyze as analyze
-from reelcut.web.server import app
+import uvicorn  # noqa: E402
+
+import reelcut.analyze as analyze  # noqa: E402
+from reelcut.web.server import app  # noqa: E402
 
 # with a filler word ("אה"), a long pause, and the last line said twice (a retake, for the decisions page)
 WORDS = "שלום לכולם, היום אני אה אראה לכם איך עורכים רילז בקלות, עורכים רילז בקלות!".split()

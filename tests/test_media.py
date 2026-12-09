@@ -250,14 +250,14 @@ def test_a_zoom_follows_the_marked_item_across_and_down(footage, index, tmp_path
 
 
 def binomial_blur(img):
-    """ffmpeg's 5x5 binomial convolution (render.BLUR) with its edges (libavfilter/vf_convolution.c:
-    mirrored, the last row and column counted twice)."""
+    """ffmpeg's 5x5 binomial convolution (render.BLUR) with its edges mirrored without repeating the edge
+    (d c b | a b c d), as render.BLUR gives the picture before the convolution."""
     k = np.array([1, 4, 6, 4, 1], float)
     h, w = img.shape[:2]
 
     def at(n):
         i = np.abs(np.arange(-2, n + 2))
-        return np.where(i >= n, 2 * n - 1 - i, i)
+        return np.where(i >= n, 2 * n - 2 - i, i)
 
     p = img.astype(float)[at(h)][:, at(w)]
     return np.floor(sum(k[j] * k[i] * p[j:j + h, i:i + w] for j in range(5) for i in range(5)) / 256 + 0.5)
@@ -729,7 +729,9 @@ def test_hdr_footage_comes_out_as_normal_video(tmp_path):
         pytest.skip("this ffmpeg has no zscale filter")
     src = tmp_path / "hlg.mp4"
     made = subprocess.run(
-        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:d=1:r=30", "-c:v", "libx265",
+        # the labels on the frames too: from ffmpeg 7 on the encoder writes what the frames say, over these options
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:d=1:r=30", "-vf",
+         "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc", "-c:v", "libx265",
          "-x265-params", "log-level=error", "-pix_fmt", "yuv420p10le", "-color_primaries", "bt2020",
          "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc", "-tag:v", "hvc1", str(src)], capture_output=True)
     if made.returncode != 0:

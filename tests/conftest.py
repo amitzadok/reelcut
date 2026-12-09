@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import subprocess
 import wave
@@ -216,6 +217,19 @@ def project(home, tmp_path) -> Project:
 
 def dump(obj) -> str:
     return json.dumps(obj, ensure_ascii=False)
+
+
+@pytest.fixture(autouse=True)
+def own_app_dir(tmp_path, monkeypatch):
+    """Every test has its own app folder (machine.py): a key a test saves never reaches this computer's reelcut, and
+    a key saved there never changes what a test sees. And the environment it started with afterwards:
+    machine.prepare_env sets variables (the fonts of the installer's ffmpeg among them) that monkeypatch does not
+    take back when they were not set before, and the tests after it would run with them."""
+    before = dict(os.environ)
+    monkeypatch.setenv("REELCUT_APP", str(tmp_path / "app"))
+    yield
+    os.environ.clear()
+    os.environ.update(before)
 
 
 @pytest.fixture(autouse=True)

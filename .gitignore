@@ -6,3 +6,4 @@ projects/
 *.mov
 .pytest_cache/
 node_modules/
+build/

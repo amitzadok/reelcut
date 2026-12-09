@@ -197,7 +197,7 @@ def test_the_subtitles_land_on_the_words_of_the_rough_cut(tmp_path):
     assert abs(off[-5:].mean() - off[:5].mean()) < 0.012                           # and nothing adds up along the reel
     # the picture is the footage, with no text or subtitles drawn on it: the dark frame stays dark everywhere
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(video), "-vf", "select=not(mod(n\\,15)),scale=108:192",
-                          "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
+                          "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
     frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 192 * 108)
     assert frames.max() < 60 and frames[0].mean() > 10                            # nothing bright, and no fade from black
     assert lufs(video) == pytest.approx(-14, abs=1.0)                              # Instagram's level
@@ -216,7 +216,7 @@ def test_the_rough_cut_has_no_zoom_and_no_colour_look(footage, tmp_path):
     def square(plan):
         res = make(plan, index, tmp_path / "p", "x", log=lambda m: None)
         assert res["srt"] is None                                                   # no speech, no subtitle file
-        img = subprocess.run(["ffmpeg", "-v", "error", "-i", str(res["video"]), "-vf", "select=eq(n\\,15)", "-vsync", "0",
+        img = subprocess.run(["ffmpeg", "-v", "error", "-i", str(res["video"]), "-vf", "select=eq(n\\,15)", "-fps_mode", "passthrough",
                               "-f", "image2pipe", "-vcodec", "png", "-"], capture_output=True, check=True).stdout
         import cv2
         frame = cv2.imdecode(np.frombuffer(img, np.uint8), cv2.IMREAD_COLOR)

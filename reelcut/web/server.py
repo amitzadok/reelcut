@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .. import audio, decisions, lessons, media, perfcsv, perfshot, proxy, published, templates
+from .. import audio, decisions, lessons, machine, media, perfcsv, perfshot, proxy, published, templates
 from .. import profile as style_profile
 from ..captions import clean_style
 from ..plan import EditPlan, HookOption, Segment
@@ -126,10 +126,9 @@ _learn_lock = threading.Lock()
 
 
 def friendly_error(e: Exception) -> str:
-    if isinstance(e, anthropic.AuthenticationError):
-        return "אין חיבור ל-Claude. הריצו `ant auth login` או הגדירו ANTHROPIC_API_KEY, ואז הפעילו מחדש את השרת."
-    if isinstance(e, anthropic.RateLimitError):
-        return "Claude עמוס כרגע. נסו שוב בעוד דקה."
+    p = machine.problem(e)   # no key, a wrong one, no credit, a limit, Claude busy, no internet: in words, with what to do
+    if p:
+        return p[1]
     if isinstance(e, anthropic.APIStatusError):
         return f"שגיאה מ-Claude ({e.status_code}): {e.message}"
     if isinstance(e, anthropic.APIConnectionError):
@@ -275,6 +274,58 @@ def _summary(p: Project) -> dict:
 
 def _music_file(meta: dict) -> Optional[Path]:
     return Path(meta["music"]) if meta.get("music") and Path(meta["music"]).exists() else None
+
+
+# --------------------------------------------------------------------------- Claude: the creator's key
+# The home page asks whether Claude can be reached, and takes a key pasted there. The key is checked before it is
+# kept, kept only on this computer (machine.py), and never sent back whole: the page sees it masked.
+class KeyIn(BaseModel):
+    key: str
+
+
+@app.get("/api/about")
+def about():
+    """What is running: `reelcut web` asks it before starting a second copy, and the home page whether to say that a
+    newer reelcut is out."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        v = version("reelcut")
+    except PackageNotFoundError:
+        v = ""
+    return {"app": "reelcut", "version": v, "installed": machine.installed(), "update": machine.update_available()}
+
+
+@app.get("/api/claude")
+def claude_status(fresh: bool = False):
+    return machine.status(fresh)
+
+
+@app.post("/api/claude/key")
+def claude_key(body: KeyIn):
+    key = machine.clean_key(body.key)
+    if not key:
+        raise HTTPException(400, "הדביקו את המפתח בתיבה.")
+    if key.startswith("sk-ant-admin"):
+        raise HTTPException(400, "זה מפתח ניהול (Admin key), ו-Claude לא עונה איתו. צריך מפתח רגיל: "
+                                 "ב-Console, בעמוד API keys, לוחצים Create key.")
+    if key.startswith("sk-ant-oat"):
+        raise HTTPException(400, "זה קוד התחברות של מנוי Claude, לא מפתח API. צריך מפתח מ-Console: "
+                                 "בעמוד API keys לוחצים Create key.")
+    if not key.startswith("sk-ant-"):
+        raise HTTPException(400, "זה לא נראה כמו מפתח של Claude: מפתח מתחיל ב-sk-ant-. העתיקו אותו שוב מ-Console.")
+    ok, kind, msg = machine.check(key)
+    # a key Claude knows is kept even when it cannot be used this minute (a limit, no credit): the message says why
+    if not ok and kind not in ("limit", "no_credit", "spend_limit"):
+        raise HTTPException(400, msg)
+    machine.save_key(key)
+    return machine.status(fresh=True)
+
+
+@app.delete("/api/claude/key")
+def claude_forget_key():
+    machine.forget_key()
+    return machine.status(fresh=True)
 
 
 # --------------------------------------------------------------------------- projects

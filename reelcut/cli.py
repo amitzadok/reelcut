@@ -17,15 +17,21 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import media
+from . import machine, media
 from .plan import MUSIC_VOLUME, EditPlan
 
 app = typer.Typer(add_completion=False, help="AI editor: raw footage + your idea -> Instagram Reel.")
 console = Console()
 
 
+@app.callback()
+def _start() -> None:
+    """AI editor: raw footage + your idea -> Instagram Reel."""
+    machine.prepare_env()   # an installed reelcut: its own ffmpeg and fonts, and the reels in Movies
+
+
 def _home() -> Path:
-    return Path(os.environ.get("REELCUT_HOME", "projects"))
+    return Path(os.environ.get("REELCUT_HOME") or machine.default_home())
 
 
 def _proj(name: str) -> Path:
@@ -73,14 +79,14 @@ def _log(msg: str) -> None:
 def _api_guard(fn, *a, **kw):
     try:
         return fn(*a, **kw)
-    except anthropic.AuthenticationError:
-        console.print("[red]Claude API: not signed in. Run `ant auth login` or set ANTHROPIC_API_KEY.[/red]")
-    except anthropic.RateLimitError:
-        console.print("[red]Claude API: rate limited. Try again in a minute.[/red]")
-    except anthropic.APIStatusError as e:
-        console.print(f"[red]Claude API error {e.status_code}: {e.message}[/red]")
-    except anthropic.APIConnectionError:
-        console.print("[red]Could not reach the Claude API. Check your internet connection.[/red]")
+    except (anthropic.APIError, TypeError) as e:
+        p = machine.problem(e)   # the same words the app shows: no key, a wrong one, no credit, a limit, no internet
+        if p:
+            console.print(f"[red]Claude: {p[1]}[/red]")
+        elif isinstance(e, anthropic.APIStatusError):
+            console.print(f"[red]Claude API error {e.status_code}: {e.message}[/red]")
+        else:
+            raise
     except RuntimeError as e:
         console.print(f"[red]{e}[/red]")
     raise typer.Exit(1)
@@ -264,6 +270,30 @@ def undo(name: str):
 
 
 @app.command()
+def setup(skip_model: bool = typer.Option(False, "--skip-model", help="Leave the speech model for its first use")):
+    """Check that this computer is ready for reelcut, and download the speech model (the installer runs this)."""
+    from .transcribe import DEFAULT_MODELS
+
+    bad = 0
+    for what, ok, why in machine.checks():
+        console.print(f"  {'[green]✓[/green]' if ok else '[red]✗[/red]'} {what}  [dim]{why}[/dim]")
+        bad += not ok
+    if bad:
+        console.print("[red]חסר משהו ש-reelcut צריך (מסומן ב-✗). הריצו שוב את שורת ההתקנה מהמדריך.[/red]")
+        raise typer.Exit(1)
+    if not skip_model:
+        console.print("  מוריד את מודל התמלול (בערך 1.6 GB, רק בפעם הראשונה)…")
+        try:
+            machine.download_speech_model(DEFAULT_MODELS["he"])
+        except Exception as e:  # noqa: BLE001 - the model also comes down by itself the first time it is used
+            console.print(f"[yellow]  מודל התמלול לא ירד עכשיו ({e.__class__.__name__}). "
+                          "הוא יירד לבד בפעם הראשונה שמתמללים, או בהרצה הבאה של שורת ההתקנה.[/yellow]")
+        else:
+            console.print("  [green]✓[/green] מודל התמלול")
+    console.print("[green]הכול מוכן.[/green]")
+
+
+@app.command()
 def web(
     port: int = typer.Option(8765, help="Port for the local web app"),
     no_browser: bool = typer.Option(False, "--no-browser", help="Don't open the browser"),
@@ -274,14 +304,45 @@ def web(
 
     import uvicorn
 
-    media.require_ffmpeg()
+    url = f"http://127.0.0.1:{port}"
+    running = _running_at(port)
+    if running:
+        # the app in the Dock was opened again while reelcut runs: show it, don't start a second one
+        console.print(f"reelcut כבר פועל: {url}")
+        if not no_browser:
+            webbrowser.open(url)
+        return
+    if running is None:
+        console.print(f"[red]הפורט {port} תפוס על ידי תוכנה אחרת. סגרו אותה, או הריצו `reelcut web --port 8766`.[/red]")
+        raise typer.Exit(1)
+    try:
+        media.require_ffmpeg()
+    except media.FFmpegError:
+        console.print("[red]חסר ffmpeg, ובלעדיו reelcut לא יכול לעבוד עם וידאו. "
+                      "הריצו שוב את שורת ההתקנה מהמדריך (GUIDE.md), והיא תביא אותו.[/red]")
+        raise typer.Exit(1)
     _home().mkdir(parents=True, exist_ok=True)
     os.environ["REELCUT_HOME"] = str(_home().resolve())
-    url = f"http://127.0.0.1:{port}"
     console.print(f"reelcut is running at [bold]{url}[/bold]  (projects: {_home().resolve()})  Ctrl+C to stop")
     if not no_browser:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     uvicorn.run("reelcut.web.server:app", host="127.0.0.1", port=port, log_level="warning")
+
+
+def _running_at(port: int) -> Optional[bool]:
+    """False: the port is free. True: reelcut answers there. None: something else holds it."""
+    import socket
+    import urllib.request
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        if sock.connect_ex(("127.0.0.1", port)) != 0:
+            return False
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/about", timeout=2) as r:
+            return json.loads(r.read().decode()).get("app") == "reelcut"
+    except Exception:
+        return None
 
 
 @app.command()

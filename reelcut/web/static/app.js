@@ -263,7 +263,13 @@ async function renderHome() {
   fill(app, topbar(), h("div", { class: "page" }, h("div", { class: "muted" }, "טוען…")));
   let projects = [];
   try { projects = await api("GET", "/api/projects"); } catch (e) { toast(e.message, true); }
+  // Claude's state comes after the list (it may take a second to check): the card goes above the form when
+  // Claude cannot be used at all, else one quiet line at the bottom
+  const top = h("div", { id: "claudetop" }), bottom = h("div", { id: "claudebottom" }), news = h("div", { id: "news" });
+  loadClaude(false);
+  api("GET", "/api/about").then((a) => { if (a.update) fill(news, updateLine()); }).catch(() => {});
   fill($(".page"),
+    news, top,
     newProjectForm(),
     projects.length ? h("section", { class: "mine" }, h("h2", {}, "הרילים שלי"),
       h("div", { class: "projects" }, projects.map((p) =>
@@ -284,7 +290,94 @@ async function renderHome() {
               p.job && p.job.status === "running" ? h("span", { class: "chip warn" }, JOBNAME[p.job.kind] + "…") :
                 p.outputs.final ? h("span", { class: "chip ok" }, "מוכן") : p.has_plan ? h("span", { class: "chip" }, "בעריכה") : h("span", { class: "chip" }, "חדש"),
               p.has_numbers ? h("span", { class: "chip", title: "הוזנו מספרים מאינסטגרם" }, icon("chart", 11), "יש מספרים") : null)))))) : null,
-    projects.some((p) => p.has_plan) ? h("p", { class: "small muted" }, "אחרי הפרסום: גוררים צילום מסך של ״תובנות״ הריל מאינסטגרם אל הכרטיס שלו, ו-Claude קורא את המספרים.") : null);
+    projects.some((p) => p.has_plan) ? h("p", { class: "small muted" }, "אחרי הפרסום: גוררים צילום מסך של ״תובנות״ הריל מאינסטגרם אל הכרטיס שלו, ו-Claude קורא את המספרים.") : null,
+    bottom);
+}
+
+// ================================================================== Claude: the creator's key (machine.py)
+// reelcut works with the creator's own Claude key. The home page says whether Claude can be reached; when it cannot,
+// a card says how to get a key and takes it. The key is checked before it is kept, kept only on this computer, and
+// shown masked.
+const CONSOLE = "https://platform.claude.com";
+const GUIDE = "https://github.com/amitzadok/reelcut/blob/main/GUIDE.md";
+const INSTALL_LINE = "curl -LsSf https://raw.githubusercontent.com/amitzadok/reelcut/main/install.sh | sh";
+const NO_CLAUDE = ["no_credential", "bad_key", "forbidden", "no_credit", "spend_limit"];   // nothing works until the creator acts
+const ext = (href, text) => h("a", { href, target: "_blank", rel: "noopener" }, text);
+
+async function loadClaude(fresh) {
+  try { S.claude = await api("GET", "/api/claude" + (fresh ? "?fresh=1" : "")); }
+  catch (e) { S.claude = { ok: false, kind: "other", message: e.message }; }
+  showClaude();
+}
+function showClaude(open) {
+  const top = $("#claudetop"), bottom = $("#claudebottom"), st = S.claude;
+  if (!top || !bottom || !st) return;
+  const big = !st.ok && NO_CLAUDE.includes(st.kind);
+  fill(top, big ? claudeCard(st) : null);
+  fill(bottom, big ? null : open ? claudeCard(st) : claudeLine(st));
+}
+// the card: what to do, step by step, and the place to paste the key
+function claudeCard(st) {
+  const input = h("input", { id: "ckey", type: "password", dir: "ltr", autocomplete: "off", spellcheck: "false",
+    placeholder: "sk-ant-…", "aria-label": "מפתח Claude" });
+  const save = h("button", { class: "btn primary", type: "submit" }, "בדיקה ושמירה");
+  const said = h("p", { class: "cmsg", role: "status" });
+  const first = st.kind === "no_credential";
+  return h("section", { class: "claude", id: "claude" },
+    h("h2", {}, first ? "חיבור ל-Claude" : st.ok ? "החלפת המפתח" : "צריך לתקן את החיבור ל-Claude"),
+    first ? h("p", {}, "reelcut עובד עם Claude, דרך מפתח משלכם. מחברים פעם אחת, והמפתח נשמר במחשב הזה.")
+      : !st.ok ? h("p", { class: "cwarn" }, st.message) : null,
+    h("ol", { class: "csteps" },
+      h("li", {}, "נכנסים ל-", ext(CONSOLE, "Claude Console"), " ונרשמים. זה חשבון נפרד מ-claude.ai, ומנוי Pro לא כולל אותו."),
+      h("li", {}, "בעמוד ", h("b", {}, "Billing"), " לוחצים ", h("b", {}, "Buy credits"), " (לפחות 5$), ובעמוד ",
+        h("b", {}, "Spend limits"), " קובעים תקרת הוצאה לחודש."),
+      h("li", {}, "בעמוד ", h("b", {}, "API keys"), " לוחצים ", h("b", {}, "Create key"),
+        ", נותנים שם (למשל reelcut) ומעתיקים את המפתח. הוא מוצג רק פעם אחת."),
+      h("li", {}, "מדביקים אותו כאן ולוחצים ״בדיקה ושמירה״.")),
+    h("form", { class: "keyrow", onsubmit: async (e) => {
+      e.preventDefault();
+      if (!input.value.trim()) { input.focus(); return; }
+      save.disabled = true; save.textContent = "בודק…"; said.className = "cmsg"; said.textContent = "";
+      try {
+        S.claude = await api("POST", "/api/claude/key", { key: input.value });
+        input.value = "";
+        toast(S.claude.ok ? "המפתח עובד ונשמר. אפשר ליצור ריל." : S.claude.message, !S.claude.ok);
+        showClaude();
+      } catch (err) {
+        said.className = "cmsg cwarn"; said.textContent = err.message;
+        save.disabled = false; save.textContent = "בדיקה ושמירה"; input.focus();
+      }
+    } }, input, save),
+    said,
+    h("p", { class: "small muted" }, "המפתח נשמר רק במחשב הזה, ונשלח רק ל-Claude. ", ext(GUIDE, "המדריך"),
+      " מסביר כל שלב, וכמה זה עולה בערך."),
+    !first ? h("button", { class: "btn ghost sm", type: "button", onclick: () => showClaude(false) }, "ביטול") : null);
+}
+// one quiet line when Claude can be reached (or for a moment cannot: no internet, busy, a limit)
+function claudeLine(st) {
+  const how = st.source === "saved" ? ["מפתח ", h("bdi", { dir: "ltr" }, st.key)]
+    : st.source === "signin" ? ["דרך ", h("bdi", { dir: "ltr" }, "ant auth login")]
+    : st.source === "env" ? ["מהמשתנה ", h("bdi", { dir: "ltr" }, "ANTHROPIC_API_KEY")] : [];
+  return h("div", { class: "cline small" + (st.ok ? "" : " warn"), id: "claude" },
+    st.ok ? h("span", { class: "chip ok" }, "✓ מחובר ל-Claude") : h("span", { class: "cwarn" }, st.message),
+    how.length ? h("span", { class: "muted" }, ...how) : null,
+    !st.ok ? h("button", { class: "btn ghost sm", onclick: () => loadClaude(true) }, "בדיקה חוזרת") : null,
+    st.source !== "env" ? h("button", { class: "btn ghost sm", onclick: () => { showClaude(true); $("#ckey").focus(); } },
+      st.source === "saved" ? "החלפת מפתח" : "הדבקת מפתח") : null,
+    st.source === "saved" ? h("button", { class: "btn ghost sm", onclick: async () => {
+      if (!confirm("למחוק את המפתח מהמחשב הזה? בלי מפתח, Claude לא יוכל לערוך.")) return;
+      try { S.claude = await api("DELETE", "/api/claude/key"); showClaude(); } catch (e) { toast(e.message, true); }
+    } }, "מחיקת המפתח") : null);
+}
+// a newer reelcut is out: the same line that installed it updates it
+function updateLine() {
+  const more = h("div", { class: "hidden small" },
+    h("p", {}, "סוגרים את reelcut (את חלון הטרמינל שלו), פותחים Terminal, מדביקים את השורה הזו ולוחצים Enter:"),
+    h("div", { class: "codeline" }, h("code", { dir: "ltr" }, INSTALL_LINE),
+      h("button", { class: "btn sm", onclick: () => navigator.clipboard.writeText(INSTALL_LINE).then(() => toast("השורה הועתקה")) }, icon("copy", 12), "העתקה")),
+    h("p", { class: "muted" }, "הרילים והמפתח נשארים כמו שהם."));
+  return h("div", { class: "news small" }, h("span", {}, "יש גרסה חדשה של reelcut."),
+    h("button", { class: "btn ghost sm", onclick: () => more.classList.toggle("hidden") }, "איך מעדכנים"), more);
 }
 
 const PHOTO_FILE = /\.(jpe?g|png|webp|heic|heif)$/i;   // a photo in the raw footage becomes a piece that stands still (and moves slowly)
@@ -347,6 +440,10 @@ function newProjectForm() {
     e.preventDefault();
     if (!files.length) return toast("גררו לפחות סרטון או תמונה אחת", true);
     if (!brief.value.trim()) { brief.focus(); return toast("כתבו במשפט אחד על מה הריל", true); }
+    if (S.claude && !S.claude.ok && NO_CLAUDE.includes(S.claude.kind)) {   // the footage would be read, then Claude would fail
+      const k = $("#ckey"); if (k) k.focus();
+      return toast("קודם מחברים את Claude: מדביקים מפתח בכרטיס ״חיבור ל-Claude״ למעלה.", true);
+    }
     const fd = new FormData();
     fd.append("brief", brief.value); fd.append("lang", lang.value); fd.append("start", "true");
     if (vtype) fd.append("video_type", vtype);

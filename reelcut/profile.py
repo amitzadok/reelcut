@@ -32,7 +32,7 @@ from typing import Dict, List, Literal, Optional, Tuple
 import anthropic
 from pydantic import BaseModel, Field
 
-from . import lessons, published
+from . import lessons, machine, published
 from .plan import EditPlan, write_text_atomic
 
 MODEL = "claude-opus-5-5"
@@ -266,7 +266,7 @@ from performance. The summary and the rules are in the creator's language."""
 
 
 def _client() -> anthropic.Anthropic:
-    return anthropic.Anthropic()
+    return machine.client()   # the key pasted in the app, or the environment's, or `ant auth login`
 
 
 def _picture(path: str) -> dict:

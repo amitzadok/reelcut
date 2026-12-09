@@ -51,10 +51,11 @@
   // height of the picture shown whole across a frame w wide, in even pixels (render.fit_height)
   const fitHeight = (dw, dh, w) => Math.max(2, Math.floor(w * dh / dw / 2 + 0.5) * 2);
   /* ffmpeg's convolution with the 5x5 binomial kernel (1 4 6 4 1)²/256 on an image of w x h, `n` values a
-     pixel (the first 3 are blurred); its edges are mirrored as in libavfilter/vf_convolution.c. */
+     pixel (the first 3 are blurred); its edges are mirrored without repeating the edge (d c b | a b c d), as
+     render.BLUR mirrors them before the convolution. */
   function blur5(px, w, h, n) {
     const K = [1, 4, 6, 4, 1], out = new Float32Array(w * h * 3);
-    const at = (v, len) => { v = Math.abs(v); return v >= len ? 2 * len - 1 - v : v; };
+    const at = (v, len) => { v = Math.abs(v); return v >= len ? 2 * len - 2 - v : v; };
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) {
       let sum = 0;
       for (let j = 0; j < 5; j++) for (let i = 0; i < 5; i++) sum += K[i] * K[j] * px[(at(y + j - 2, h) * w + at(x + i - 2, w)) * n + c];

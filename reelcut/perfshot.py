@@ -13,6 +13,8 @@ import cv2
 import numpy as np
 from pydantic import BaseModel, Field
 
+from . import machine
+
 MODEL = "claude-opus-5-5"
 LONG_SIDE = 1568      # a phone screenshot is larger than the model needs; the numbers stay sharp at this size
 MAX_BYTES = 15 * 1024 * 1024
@@ -41,7 +43,7 @@ seconds. If the picture is not a screen of statistics, set `insights` to false a
 
 
 def _client() -> anthropic.Anthropic:
-    return anthropic.Anthropic()
+    return machine.client()   # the key pasted in the app, or the environment's, or `ant auth login`
 
 
 def picture(raw: bytes) -> bytes:

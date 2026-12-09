@@ -221,6 +221,29 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def do_GET(self):
+        # the key check on the home page lists the models: free, and enough to know the key. A key with "bad" in it is
+        # one Claude does not know, one with "nocredit" belongs to an account with no credit left
+        if not self.path.startswith("/v1/models"):
+            return self.reply(404, {"type": "error", "error": {"type": "not_found_error", "message": "not found"}})
+        key = self.headers.get("x-api-key") or self.headers.get("authorization", "")   # the SDK sends either
+        print("REQ models | key:", "bad" if "bad" in key else "ok", file=sys.stderr, flush=True)
+        if "bad" in key:
+            return self.reply(401, {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}})
+        if "nocredit" in key:
+            return self.reply(400, {"type": "error", "error": {"type": "invalid_request_error", "message":
+                              "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}})
+        model = {"type": "model", "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "created_at": "2026-01-01T00:00:00Z"}
+        self.reply(200, {"data": [model], "has_more": False, "first_id": model["id"], "last_id": model["id"]})
+
+    def reply(self, code: int, obj: dict) -> None:
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         system = body.get("system", "")

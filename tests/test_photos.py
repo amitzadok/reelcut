@@ -79,7 +79,7 @@ def test_a_photo_becomes_a_clip_that_stands_still(tmp_path):
     assert [s["codec_type"] for s in streams] == ["video"]                       # no sound
     assert (v["width"], v["height"], v["pix_fmt"], v["avg_frame_rate"]) == (1600, 1200, "yuv420p", f"{media.PHOTO_FPS}/1")
     assert float(v["duration"]) == pytest.approx(media.PHOTO_SECONDS, abs=0.01)
-    assert (v["color_space"], v["color_transfer"], v["color_range"]) == ("bt709", "bt709", "tv")
+    assert (v["color_space"], v["color_transfer"], v.get("color_primaries"), v["color_range"]) == ("bt709", "bt709", "bt709", "tv")
     # the photo's own colours, at its start, in its middle, where its stretches meet and at its end
     for n in (0, 50, 99, 100, 345, 599):
         assert np.abs(np.array(quarters(frame(clip, n))) - np.array(quarters(src))).max() <= 4, n
@@ -287,3 +287,44 @@ def test_photos_come_in_through_the_app(home, footage, tmp_path):
     assert live["clips"]["c3"]["ready"] and not live["clips"]["c3"]["error"]
     server.JOBS.clear()
     server.PROXY.clear()
+
+
+def test_a_photo_after_a_clip_keeps_its_colours_through_a_dissolve(tmp_path):
+    """A photo's clip says what its colours are (bt709), a phone's file often says nothing. From ffmpeg 7.1 on, the
+    filter that dissolves one shot into the next converted the photo because the two disagreed, and it came out
+    paler than the same photo standing alone. The join gives every shot the same labels, and the pictures go
+    through as they are."""
+    from reelcut import render
+    ff = ["ffmpeg", "-y", "-v", "error"]
+    subprocess.run(ff + ["-f", "lavfi", "-i", "testsrc2=s=1080x1920:d=3:r=30", "-c:v", "libx264", "-preset", "ultrafast",
+                         "-pix_fmt", "yuv420p", "-an", str(tmp_path / "phone.mp4")], check=True)
+    assert media.colour_labels(tmp_path / "phone.mp4") == "colorspace=unknown:color_primaries=unknown:color_trc=unknown"
+    photo(tmp_path / "p.jpg", 1080, 1920)
+    media.photo_clip(tmp_path / "p.jpg", tmp_path / "stills" / "c2.mp4")
+    assert "color_primaries=bt709" in media.colour_labels(tmp_path / "stills" / "c2.mp4")
+    clips = {"c1": {"path": str(tmp_path / "phone.mp4"), "duration": 3.0, "display_w": 1080, "display_h": 1920, "fps": 30.0,
+                    "has_audio": False, "transfer": "bt709"},
+             "c2": {"path": str(tmp_path / "stills" / "c2.mp4"), "photo": str(tmp_path / "p.jpg"), "duration": 60.0,
+                    "display_w": 1080, "display_h": 1920, "fps": 10.0, "has_audio": False, "transfer": "bt709"}}
+    plan = make_plan([seg("c1", 0, 2, keep_audio=False, transition="fade", transition_duration=0.4),
+                      seg("c2", 0, 2, keep_audio=False)], [])
+    parts = []
+    for k, s in enumerate(plan.segments):
+        parts.append(tmp_path / f"s{k}.mov")
+        render_segment(s, clips[s.clip_id], parts[-1], tmp_path, preview=True, intermediate=True)
+    body = render._join(plan, parts, [12, 0], tmp_path, preview=True)
+    # the stored values (Y, U, V), not a decoder's RGB: a decoder reads the same values by what the file says they are
+    alone, joined = yuv(parts[1], 50), yuv(body, 60 - 12 + 50)
+    for a, j in zip(quarters(alone), quarters(joined)):
+        assert np.abs(np.array(a) - np.array(j)).max() <= 3, (a, j)
+
+
+def yuv(path, n):
+    """Frame n as it is stored: (h, w, 3) of Y, U and V, U and V at full size."""
+    w, h = stream(path)[0]["width"], stream(path)[0]["height"]
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vf", f"select=eq(n\\,{n})", "-fps_mode", "passthrough",
+                          "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], capture_output=True, check=True).stdout
+    y = np.frombuffer(raw[:w * h], np.uint8).reshape(h, w)
+    u = np.frombuffer(raw[w * h:w * h * 5 // 4], np.uint8).reshape(h // 2, w // 2).repeat(2, 0).repeat(2, 1)
+    v = np.frombuffer(raw[w * h * 5 // 4:w * h * 3 // 2], np.uint8).reshape(h // 2, w // 2).repeat(2, 0).repeat(2, 1)
+    return np.dstack([y, u, v])

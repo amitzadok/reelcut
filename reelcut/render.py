@@ -165,8 +165,13 @@ def crop_window(dw: int, dh: int, seg: Segment, track: Optional[List[Tuple[float
 # reframe 'fit': the whole wide picture across the width, and above and below it the middle 9:16 window of
 # the same picture, reduced to BACK_W x BACK_H, blurred (5x5 binomial) and darkened. live.js draws the same.
 BACK_W, BACK_H, BACK_DIM = 36, 64, 0.8
-BLUR = "convolution=" + ":".join(f"{p}m='1 4 6 4 1 4 16 24 16 4 6 24 36 24 6 4 16 24 16 4 1 4 6 4 1'" for p in range(3)) \
-    + ":" + ":".join(f"{p}rdiv=1/256" for p in range(3))
+# The picture gets its mirrored edges (d c b | a b c d) before the blur and loses them after it: ffmpeg's convolution
+# mirrors the edges itself, but before ffmpeg 7 it did it one way on the left and top and another on the right and
+# bottom, and from 7 on the same way everywhere. With edges of its own the blur never reaches the picture's edge,
+# and every ffmpeg gives the same background, the one live.js draws.
+BLUR = ("pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=reflect,convolution="
+        + ":".join(f"{p}m='1 4 6 4 1 4 16 24 16 4 6 24 36 24 6 4 16 24 16 4 1 4 6 4 1'" for p in range(3))
+        + ":" + ":".join(f"{p}rdiv=1/256" for p in range(3)) + ",crop=iw-4:ih-4:2:2")
 
 
 def shows_whole(dw: int, dh: int, seg: Segment) -> bool:
@@ -647,8 +652,13 @@ def _join(plan: EditPlan, parts: list, tds: List[int], tmp: Path, preview: bool)
     for p in parts:
         cmd += ["-i", str(p)]
     fc = []
+    # every shot with the labels of the first: shots from different footage say different things about their colours
+    # (a photo bt709, a file that says nothing), and from ffmpeg 7.1 on a filter that joins them converts the ones that
+    # differ. The pictures are joined as they are, as the plain copy above does
+    labels = media.colour_labels(parts[0])
     for k in range(n):
-        fc.append(f"[{k}:v]settb=AVTB,setpts=PTS-STARTPTS[v{k}];[{k}:a]asettb=AVTB,asetpts=PTS-STARTPTS[a{k}]")
+        fc.append(f"[{k}:v]setparams={labels},settb=AVTB,setpts=PTS-STARTPTS[v{k}];"
+                  f"[{k}:a]asettb=AVTB,asetpts=PTS-STARTPTS[a{k}]")
     lens = [round(media.probe(p).duration * FPS) for p in parts]  # frames
     cur_v, cur_a, acc = "v0", "a0", lens[0]
     for k in range(1, n):
@@ -761,10 +771,12 @@ def _render_layers(plan: EditPlan, index: dict, proj: Path, tmp: Path, preview: 
     return out
 
 
-def _layer_graph(layers: List[dict], first_input: int, matrix: str = "bt709") -> Tuple[List[str], str, str, List[str]]:
+def _layer_graph(layers: List[dict], first_input: int, matrix: str = "bt709",
+                 labels: str = "colorspace=unknown:color_primaries=unknown:color_trc=unknown") -> Tuple[List[str], str, str, List[str]]:
     """The final pass with layers. Returns (inputs, picture graph, sound graph, sound labels):
     the picture graph takes [0:v] and leaves [pic]; every layer with sound leaves one label.
-    `matrix`: the colour matrix of the footage under the layers."""
+    `matrix`: the colour matrix of the footage under the layers. `labels`: its colour labels (media.colour_labels),
+    which every layer is given, so that overlay takes it as it is (ffmpeg 7.1 on converts one that says otherwise)."""
     inputs, vf, af, heard = [], [], [], []
     cur, n = "0:v", first_input
     for k, it in enumerate(layers):
@@ -774,7 +786,7 @@ def _layer_graph(layers: List[dict], first_input: int, matrix: str = "bt709") ->
         vi = n
         n += 1
         # an image is RGB: it is turned into video with the colour matrix of the footage, or its colours would shift
-        chain = f"[{vi}:v]" + (f"scale=out_color_matrix={matrix}:out_range=tv," if still else "") + "format=yuva420p"
+        chain = f"[{vi}:v]" + (f"scale=out_color_matrix={matrix}:out_range=tv," if still else "") + f"format=yuva420p,setparams={labels}"
         if it["mask"] is not None:
             inputs += ["-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.5f}", "-i", str(it["mask"])]
             vf.append(f"{chain}[ly{k}c];[{n}:v]format=gray[ly{k}m]")
@@ -928,7 +940,7 @@ def render(
         inputs += ["-stream_loop", "-1", "-i", str(music)]
     # what is over the picture: drawn under the subtitles and texts, its sound mixed with the pieces' own
     matrix = "bt709" if any(it["file"].suffix == ".png" for it in layers) and media.probe(body).space == "bt709" else "bt601"
-    lay_in, lay_v, lay_a, heard = _layer_graph(layers, 2 if music else 1, matrix)
+    lay_in, lay_v, lay_a, heard = _layer_graph(layers, 2 if music else 1, matrix, media.colour_labels(body) if layers else "")
     inputs += lay_in
     # effects and voice-over: a voice is part of what is said (the music ducks under it), an effect is not
     snd_in, snd_a, voices, effects = _sound_graph(plan, proj, (2 if music else 1) + lay_in.count("-i"), total, log)
