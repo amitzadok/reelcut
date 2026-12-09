@@ -215,10 +215,21 @@ const S = {
 };
 
 window.addEventListener("hashchange", route);
+window.addEventListener("beforeunload", (e) => { if (S.typesDirty) { e.preventDefault(); e.returnValue = ""; } });   // types not saved
 document.addEventListener("keydown", onKey);
 route();
 
 function route() {
+  // the video types edited on the style page and not saved: leaving asks first (and staying puts the address back)
+  if (S.typesDirty && location.hash !== "#/style") {
+    if (!confirm("יש שינויים בסוגי הסרטונים שלא נשמרו. לצאת בלי לשמור אותם?")) { history.pushState(null, "", "#/style"); return; }
+    S.typesDirty = false;
+  }
+  // where "back" on the style page leads: the reel it was opened from, or the list of reels
+  if (location.hash === "#/style" && S.here !== "#/style") {
+    S.backTo = S.project && S.here ? { hash: S.here, label: `חזרה לריל ״${S.project.title}״` } : { hash: "#/", label: "חזרה לרילים שלי" };
+  }
+  S.here = location.hash;
   clearInterval(S.pollTimer);
   const m = location.hash.match(/^#\/p\/(.+)$/);
   if (m) return openProject(decodeURIComponent(m[1]));
@@ -228,11 +239,13 @@ function route() {
 }
 
 function topbar(...mid) {
+  const here = location.hash === "#/style";
   return h("div", { class: "topbar" },
-    h("a", { class: "logo", href: "#/", title: "כל הפרויקטים" }, h("span", {}, "reel"), "cut"),
+    h("a", { class: "logo", href: "#/", title: "כל הרילים" }, h("span", {}, "reel"), "cut"),
     ...mid,
     h("div", { class: "grow" }),
-    h("a", { class: "btn ghost sm", href: "#/style", title: "מה Claude למד על סגנון העריכה שלכם" }, icon("spark"), "הסגנון שלי"));
+    h("a", { class: "btn ghost sm" + (here ? " on" : ""), href: "#/style", "aria-current": here ? "page" : null,
+      title: "מה Claude למד על סגנון העריכה שלכם, וסוגי הסרטונים" }, icon("spark"), "הסגנון שלי"));
 }
 
 // ================================================================== home
@@ -407,10 +420,10 @@ async function typesEditor(card) {
     try {
       const r = await api("PUT", "/api/templates", { templates: list });
       list = clone(r.templates); S.templates = clone(r.templates);
-      saveBtn.disabled = true; flag.hidden = true; toast("הסוגים נשמרו"); draw();
+      saveBtn.disabled = true; flag.hidden = true; S.typesDirty = false; toast("הסוגים נשמרו"); draw();
     } catch (e) { toast(e.message, true); }
   } }, "שמירת הסוגים");
-  const touch = () => { saveBtn.disabled = false; flag.hidden = false; };
+  const touch = () => { saveBtn.disabled = false; flag.hidden = false; S.typesDirty = true; };
   const change = () => { touch(); draw(); };
   const move = (a, k, d) => { const [x] = a.splice(k, 1); a.splice(k + d, 0, x); };
   const newName = () => { let n = "סוג חדש", k = 2; while (list.some((t) => t.name === n)) n = `סוג חדש ${k++}`; return n; };
@@ -456,7 +469,9 @@ async function typesEditor(card) {
 async function renderStyle() {
   S.project = null;
   const app = $("#app");
-  fill(app, topbar(h("span", { class: "muted" }, "/"), h("span", { class: "crumb" }, "הסגנון שלי")), h("div", { class: "page" }, "טוען…"));
+  const back = S.backTo || { hash: "#/", label: "חזרה לרילים שלי" };
+  fill(app, topbar(h("a", { class: "btn ghost sm navback", id: "navback", href: back.hash, title: "חזרה למקום שממנו הגעתם" }, icon("back", 14), back.label)),
+    h("div", { class: "page" }, "טוען…"));
   let prof;
   try { prof = await api("GET", "/api/profile"); } catch (e) { return toast(e.message, true); }
   const page = $(".page");
@@ -765,6 +780,7 @@ function renderTop() {
       S.showLog ? h("div", { class: "joblog", id: "joblog" }, S.job.error ? h("div", { style: { color: "var(--err)" } }, S.job.error, "\n\n") : null, S.job.logs.join("\n")) : null);
   }
   top.replaceWith(h("div", { id: "top" }, topbar(
+    h("a", { class: "btn ghost sm navback", id: "navhome", href: "#/", title: "חזרה לרשימת הרילים" }, icon("back", 14), "הרילים שלי"),
     h("span", { class: "muted" }, "/"), h("span", { class: "crumb" }, p.title),
     has ? h("nav", { class: "tabs" }, [["decide", "החלטות", "מה נכנס לריל, מה נשאר בחוץ ולמה"], ["polish", "ליטוש", "ציר הזמן וכלי העריכה"]].map(([k, label, tip]) =>
       h("button", { class: S.tab === k ? "on" : "", id: `tab-${k}`, title: tip, onclick: () => setTab(k) }, label))) : null,

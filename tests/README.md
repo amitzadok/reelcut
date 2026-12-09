@@ -76,7 +76,9 @@ the zoom off with one ⌘Z for both, no 9:16 window and no item to follow on its
 has no controls, Claude setting it when asked, with its zoom cleaned off), CSV import, learning, export, final render,
 the style page (**the video types**: a part renamed, one added, described and moved up, one made optional, a type
 added, saved; a type back to its default and another deleted; a type without parts refused; the form remembering the
-type picked last), **a reel's type changed** on the decisions page (with none, no parts and every piece saying its part
+type picked last), **the way back** (from the style page to the reel it was opened from, asking first about types not
+saved and keeping them unsaved; "my reels" in a reel's top bar; from the style page to the list of reels; the browser's
+back button), **a reel's type changed** on the decisions page (with none, no parts and every piece saying its part
 in the story; back to tips, with its parts), resizing the windows (the timeline grows and its lanes with it, the sizes are
 remembered, a double click resets them), a text put anywhere in the picture (see below), a text at
 the bottom with the subtitle moving clear of it, and the refusal of requests from another website.

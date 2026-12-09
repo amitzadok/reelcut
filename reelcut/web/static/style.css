@@ -80,6 +80,8 @@ svg.i { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-widt
 .logo { font-weight: 800; font-size: 18px; letter-spacing: -.5px; text-decoration: none; }
 .logo span { background: linear-gradient(135deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .crumb { font-weight: 700; }
+.navback { font-weight: 600; }
+.navback .i { flex: none; }
 .savestate { font-size: 12px; color: var(--muted); }
 .jobpill { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px; border-radius: 99px; background: var(--panel-2); border: 1px solid var(--line); font-size: 12px; font-weight: 600; cursor: pointer; position: relative; }
 .jobpill.err { color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, transparent); }

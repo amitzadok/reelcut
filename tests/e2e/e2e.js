@@ -1948,10 +1948,28 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   const bad = await page.request.put(BASE + '/api/templates', { data: { templates: [{ key: 'x', name: 'x', parts: [] }] } });
   check('a type without parts is refused', bad.status() === 400);
   await shot('14-style');
-  await page.goto(BASE + '/');
+  // back to where the style page was opened from; types that were not saved are asked about first
+  check('the style page leads back to the reel it was opened from', (await page.locator('#navback').innerText()).includes('חזרה לריל'),
+    await page.locator('#navback').innerText());
+  await page.locator('.ttype[data-type="tips"] .tthead').click();
+  await page.locator('.ttype.open [data-k="tname"]').fill('טיפים!');
+  let asked = '';
+  page.once('dialog', (d) => { asked = d.message(); });   // (the page says yes to it)
+  await page.click('#navback');
+  await page.waitForSelector('#dec .dp');
+  check('back on the reel, after a question about the types not saved', (await page.evaluate(() => location.hash)) === `#/p/${NAME}` && asked.includes('לא נשמרו'), asked);
+  check('which stay as they were saved', (await get('/api/templates')).templates[1].name === 'טיפים');
+  check('a reel leads back to the list of reels', (await page.locator('#navhome').getAttribute('href')) === '#/');
+  await page.click('#navhome');
   await page.waitForSelector('.pcard');
   await page.waitForSelector('#types .pick.on');
   check('the form remembers the type picked last', (await page.locator('#types .pick.on').innerText()) === 'טיפים');
+  await page.click('a:has-text("הסגנון שלי")');
+  await page.waitForSelector('#navback');
+  check('from the list, the style page leads back to the list', (await page.locator('#navback').innerText()).includes('חזרה לרילים שלי'));
+  await page.goBack();
+  await page.waitForSelector('.startform');
+  check("and the browser's back button goes back too", (await page.evaluate(() => location.hash)) !== '#/style');
 
   // ---------------------------------------------------------------- the windows can be resized, the timeline most of all
   await page.goto(`${BASE}/#/p/${NAME}`);
