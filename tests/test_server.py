@@ -243,6 +243,7 @@ def test_a_new_project_needs_no_name(client, project, monkeypatch):
 
 def test_make_goes_from_the_footage_to_a_first_edit(client, project, monkeypatch):
     import reelcut.analyze as analyze
+    import reelcut.transcribe as transcribe
     from reelcut.project import Project
 
     fresh = Project("fresh")
@@ -258,11 +259,13 @@ def test_make_goes_from_the_footage_to_a_first_edit(client, project, monkeypatch
 
     monkeypatch.setattr(analyze, "analyze_project", fake_analysis)
     monkeypatch.setattr(server, "start_proxies", lambda p: None)
+    monkeypatch.setattr(transcribe, "model_ready", lambda *a: False)   # a new computer: the speech model is not here yet
     monkeypatch.setattr(director, "make_plan", lambda *a, **k: Revision(reply="בניתי עריכה", changed=True, plan=make_plan(title="הים בבוקר")))
     assert client.post("/api/projects/fresh/make").json()["kind"] == "make"
     job = wait_job(client, name="fresh")
     assert job["status"] == "done", job
     assert [s["key"] for s in job["stages"]] == ["listen", "edit"] and seen == ["קובץ 1 מתוך 2", "קובץ 2 מתוך 2"]
+    assert job["model_download"] is True   # a file with sound is transcribed, so the page says the model comes down
     d = client.get("/api/projects/fresh").json()
     assert d["analyzed"] and d["has_plan"] and d["versions"][0]["label"] == LABEL_FIRST
     assert d["title"] == "הים בבוקר"   # Claude named the reel
@@ -276,6 +279,30 @@ def test_make_goes_from_the_footage_to_a_first_edit(client, project, monkeypatch
     job = wait_job(client, name="fresh")
     assert job["status"] == "error" and "התשובה נקטעה" in job["error"] and [s["key"] for s in job["stages"]] == ["edit"]
     assert fresh.chat()[-1].get("error") is True and client.get("/api/projects/fresh").json()["title"] == "הים בבוקר"
+    assert job["model_download"] is False   # nothing was listened to this time
+
+
+def test_the_model_note_only_when_it_is_so(client, project, monkeypatch):
+    """The speech model is said to come down only when a file with sound is transcribed and the model is missing."""
+    import reelcut.analyze as analyze
+    import reelcut.transcribe as transcribe
+
+    monkeypatch.setattr(analyze, "analyze_project", lambda *a, **k: None)
+    m = project.meta()
+    for ready, clips, said in [(True, m["clips"], False),                                                 # already here
+                               (False, {k: {**c, "has_audio": False} for k, c in m["clips"].items()}, False)]:   # no sound
+        monkeypatch.setattr(transcribe, "model_ready", lambda *a, r=ready: r)
+        project.save_meta({**m, "clips": clips})
+        job = server.Job("demo", "analyze")
+        server._analyze(project, job)
+        assert job.model_download is said
+
+
+def test_the_speech_model_is_looked_for_on_this_computer_only(tmp_path):
+    from reelcut import transcribe
+
+    assert transcribe.model_ready("he", str(tmp_path))                       # a model in a folder: here
+    assert not transcribe.model_ready("he", "reelcut-tests/no-such-model")   # not in the cache, and not looked for online
 
 
 def test_a_question_changes_nothing(client, project, monkeypatch):

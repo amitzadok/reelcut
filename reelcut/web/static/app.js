@@ -261,12 +261,14 @@ async function renderHome() {
   S.project = null;
   const app = $("#app");
   fill(app, topbar(), h("div", { class: "page" }, h("div", { class: "muted" }, "טוען…")));
+  const asked = loadClaude(false);
   let projects = [];
   try { projects = await api("GET", "/api/projects"); } catch (e) { toast(e.message, true); }
-  // Claude's state comes after the list (it may take a second to check): the card goes above the form when
-  // Claude cannot be used at all, else one quiet line at the bottom
+  // Claude's state: when Claude cannot be used at all the card stands in place of the form, else one quiet line at
+  // the bottom. With no key the answer comes at once (a saved key is checked once in ten minutes), so the page waits
+  // for it a moment: a first look should not show a form that is taken away a second later.
+  await Promise.race([asked, new Promise((r) => setTimeout(r, 300))]);
   const top = h("div", { id: "claudetop" }), bottom = h("div", { id: "claudebottom" }), news = h("div", { id: "news" });
-  loadClaude(false);
   api("GET", "/api/about").then((a) => { if (a.update) fill(news, updateLine()); }).catch(() => {});
   fill($(".page"),
     news, top,
@@ -292,6 +294,7 @@ async function renderHome() {
               p.has_numbers ? h("span", { class: "chip", title: "הוזנו מספרים מאינסטגרם" }, icon("chart", 11), "יש מספרים") : null)))))) : null,
     projects.some((p) => p.has_plan) ? h("p", { class: "small muted" }, "אחרי הפרסום: גוררים צילום מסך של ״תובנות״ הריל מאינסטגרם אל הכרטיס שלו, ו-Claude קורא את המספרים.") : null,
     bottom);
+  showClaude();
 }
 
 // ================================================================== Claude: the creator's key (machine.py)
@@ -313,8 +316,13 @@ function showClaude(open) {
   const top = $("#claudetop"), bottom = $("#claudebottom"), st = S.claude;
   if (!top || !bottom || !st) return;
   const big = !st.ok && NO_CLAUDE.includes(st.kind);
+  const form = $(".startform"), waited = !!form && form.hidden;
   fill(top, big ? claudeCard(st) : null);
   fill(bottom, big ? null : open ? claudeCard(st) : claudeLine(st));
+  // until Claude can be used the card is alone, with the one button that matters: the form would only refuse.
+  // The reels already made stay listed: they open, and are exported, without Claude.
+  if (form) form.hidden = big;
+  if (waited && !big) form.querySelector("textarea").focus();   // the key works: on to the idea of the first reel
 }
 // the card: what to do, step by step, and the place to paste the key
 function claudeCard(st) {
@@ -440,10 +448,6 @@ function newProjectForm() {
     e.preventDefault();
     if (!files.length) return toast("גררו לפחות סרטון או תמונה אחת", true);
     if (!brief.value.trim()) { brief.focus(); return toast("כתבו במשפט אחד על מה הריל", true); }
-    if (S.claude && !S.claude.ok && NO_CLAUDE.includes(S.claude.kind)) {   // the footage would be read, then Claude would fail
-      const k = $("#ckey"); if (k) k.focus();
-      return toast("קודם מחברים את Claude: מדביקים מפתח בכרטיס ״חיבור ל-Claude״ למעלה.", true);
-    }
     const fd = new FormData();
     fd.append("brief", brief.value); fd.append("lang", lang.value); fd.append("start", "true");
     if (vtype) fd.append("video_type", vtype);
@@ -941,10 +945,12 @@ function divider(k) {
 // The page may be closed meanwhile: the work goes on in the server, and the reel waits here.
 const STEPS = [
   ["upload", "הצילומים עלו"],
-  ["listen", "הקשבה לצילומים ותמלול הדיבור", "התמלול נעשה על המחשב שלכם. בפעם הראשונה יורד גם מודל התמלול, וזה לוקח כמה דקות יותר."],
+  ["listen", "הקשבה לצילומים ותמלול הדיבור", "התמלול נעשה על המחשב שלכם."],
   ["edit", "Claude בוחר את הרגעים הטובים ובונה ריל", "Claude קורא את הרעיון ואת כל מה שנאמר, ובוחר מה נכנס לריל."],
-  ["review", "Claude צופה בריל ומלטש", "Claude צופה בתוצאה כמו צופה באינסטגרם, ומתקן את מה שלא עובד."],
+  ["review", "Claude צופה בריל ובודק את הבחירות", "Claude צופה בתוצאה כמו צופה באינסטגרם, ומתקן את מה שלא עובד."],
 ];
+// said only while it is so: the server found the speech model missing when the listening began
+const MODEL_NOTE = "הפעם יורד גם מודל התמלול. זה קורה רק בפעם הראשונה, ולוקח כמה דקות.";
 const MAKING = ["make", "analyze", "plan"];
 const clock = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
 function making() {
@@ -969,6 +975,7 @@ function updateMaking() {
   const order = STEPS.map(([k]) => k).filter((k) => k !== "review" || p.review !== false);
   const lastErr = (p.chat || []).filter((m) => m.error).slice(-1)[0];
   fill(box, STEPS.filter(([k]) => order.includes(k)).map(([k, label, hint]) => {
+    if (k === "listen" && j && j.model_download) hint = `${hint} ${MODEL_NOTE}`;
     const done = k === "upload" || (k === "listen" && p.analyzed && cur !== "listen") || (!!cur && order.indexOf(k) < order.indexOf(cur));
     const state = done ? "done" : k === cur ? (run ? "now" : failed ? "failed" : "later") : "later";
     const t = at[k], secs = t && t.to != null ? t.to - t.from : null;

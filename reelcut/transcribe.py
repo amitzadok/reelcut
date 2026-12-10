@@ -34,6 +34,21 @@ def _model(name: str):
     return _cache[name]
 
 
+def model_ready(language: str = "he", model_name: Optional[str] = None) -> bool:
+    """Is the speech model already on this computer? If not, the first transcription downloads it (about 1.6 GB),
+    and only then does the page say that this step takes minutes longer. Looks in the cache only, never online."""
+    name = model_name or DEFAULT_MODELS.get(language, FALLBACK_MODEL)
+    if name in _cache or Path(name).is_dir():
+        return True
+    try:
+        from faster_whisper.utils import download_model
+
+        download_model(name, local_files_only=True)
+    except Exception:  # noqa: BLE001 - not in the cache (or faster-whisper cannot say): it would be downloaded
+        return False
+    return True
+
+
 def load_wav(path: Path) -> np.ndarray:
     """Read the 16 kHz mono 16-bit WAV that media.extract_audio writes, as float32 in [-1, 1].
 

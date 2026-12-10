@@ -103,6 +103,7 @@ class Job:
         self.finished: Optional[float] = None
         self.stages: List[dict] = []      # the stages of a long job as they began: [{key, at}]
         self.detail: Optional[str] = None  # where the current stage is, in a few words (file 2 of 3)
+        self.model_download = False        # listening to the footage downloads the speech model first (once only)
 
     def log(self, msg: str) -> None:
         self.logs.append(progress_text(msg))
@@ -116,7 +117,7 @@ class Job:
         return {
             "id": self.id, "kind": self.kind, "status": self.status, "logs": self.logs[-200:],
             "error": self.error, "started": self.started, "finished": self.finished,
-            "stages": self.stages, "detail": self.detail, "now": time.time(),
+            "stages": self.stages, "detail": self.detail, "model_download": self.model_download, "now": time.time(),
         }
 
 
@@ -1362,11 +1363,13 @@ def job_status(name: str):
 
 def _analyze(p: Project, job: Job) -> None:
     """Transcribe and look through the footage (on this computer)."""
+    from .. import transcribe
     from ..analyze import analyze_project
 
     m = p.meta()
     model = os.environ.get("REELCUT_WHISPER_MODEL") or None
     order = list(m["clips"])
+    lang = m.get("language", "he")
 
     def log(msg: str) -> None:
         at = re.match(r"^\[(\w+)\]", msg)
@@ -1375,8 +1378,11 @@ def _analyze(p: Project, job: Job) -> None:
         job.log(msg)
 
     job.stage("listen")
-    job.log("מנתח את החומר (בפעם הראשונה יורד מודל התמלול, זה לוקח כמה דקות)")
-    analyze_project(p.dir, m["clips"], m.get("language", "he"), model, log=log)
+    # the page says the model is coming down only when it is: the files with sound are transcribed, and it is not here
+    talks = any(c.get("has_audio") and not c.get("photo") for c in m["clips"].values())
+    job.model_download = talks and not transcribe.model_ready(lang, model)
+    job.log("מנתח את החומר" + (" (הפעם יורד גם מודל התמלול, רק בפעם הראשונה: זה לוקח כמה דקות)" if job.model_download else ""))
+    analyze_project(p.dir, m["clips"], lang, model, log=log)
     job.detail = None
     job.log("הניתוח הסתיים")
 

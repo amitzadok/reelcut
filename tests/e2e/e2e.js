@@ -83,20 +83,15 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await page.waitForSelector('#claudebottom #claude');
   check('connected: one quiet line, no card', (await page.locator('#claudebottom .chip.ok').innerText()).includes('מחובר')
     && (await page.locator('#claudetop .claude').count()) === 0 && (await page.locator('#claudebottom').innerText()).includes('ANTHROPIC_API_KEY'));
-  // a computer with no key yet: the card, above the form, and the form waits for it
+  // a computer with no key yet: the card alone, in place of the form (which could only refuse until Claude is connected)
   await page.route(BASE + '/api/claude', (r) => r.fulfill({ json: { source: null, key: '', installed: true, ok: false, kind: 'no_credential', message: 'עוד אין חיבור ל-Claude.' } }));
   await page.reload();
   await page.waitForSelector('#claudetop .claude');
   const card = await page.locator('#claudetop .claude').innerText();
   check('no key: the card says where to get one, step by step', /Claude Console/.test(card) && /Billing/.test(card) && /API keys/.test(card) && /Create key/.test(card), card.slice(0, 120));
-  const cardBox = await page.locator('#claudetop .claude').boundingBox(), formBox = await page.locator('.startform').boundingBox();
-  check('and stands above the form', cardBox.y + cardBox.height <= formBox.y, `${cardBox.y + cardBox.height} ${formBox.y}`);
-  await page.fill('textarea', 'בדיקה');
-  await page.setInputFiles('input[type=file]', [`${MEDIA}/h.mp4`]);
-  await page.click('.startform button[type=submit]');
-  const blocked = { toast: await toastText(), url: page.url(), focus: await page.evaluate(() => document.activeElement.id) };
-  check('a reel is not started before Claude is connected', blocked.toast.includes('קודם מחברים את Claude') && !blocked.url.includes('#/p/')
-    && blocked.focus === 'ckey', JSON.stringify(blocked));
+  const primaries = await page.locator('.page .btn.primary:visible').allInnerTexts();
+  check('and stands alone: no form, and one button that matters', !(await page.locator('.startform').isVisible())
+    && primaries.join('|') === 'בדיקה ושמירה', primaries.join('|'));
   await page.fill('#ckey', 'sk-ant-api03-bad-key');
   await page.click('#claude .keyrow button');
   await page.waitForSelector('#claude .cmsg.cwarn');
@@ -109,6 +104,8 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   await page.waitForSelector('#claudebottom .chip.ok');
   check('a good key is checked and kept: the card gives way to the line', (await page.locator('#claudetop .claude').count()) === 0
     && (await toastText()).includes('המפתח עובד'));
+  check('and to the form, with the cursor where the idea is written', await page.locator('.startform').isVisible()
+    && await page.evaluate(() => document.activeElement === document.querySelector('.startform textarea')));
   await page.unroute(BASE + '/api/claude');
   await page.reload();
   check('a new reel asks for no name', (await page.locator('.startform input:not([type=file])').count()) === 0);
@@ -128,6 +125,14 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   check('a type picked shows its parts, in order', (await page.locator('#types .pick.on').innerText()) === 'טיפים'
     && /פתיחה.*הטיפים.*\(סיכום\)/.test(tipParts.replace(/\n/g, ' ')), tipParts);
   await shot('01-home');
+  // the making screen is held on its first step for a moment, to read what it says there (the reel is made meanwhile)
+  const held = { on: true, model: true };
+  await page.route('**/api/projects/*/job', (r) => {
+    if (!held.on) return r.continue();
+    const now = Date.now() / 1000;
+    return r.fulfill({ json: { id: 'held', kind: 'make', status: 'running', logs: ['מנתח את החומר'], error: null, started: now - 3, finished: null,
+      stages: [{ key: 'listen', at: now - 3 }], detail: null, model_download: held.model, now } });
+  });
   await page.click('button[type=submit]');
   // one button: the footage is looked through, and Claude edits and reviews, with no other click
   await page.waitForSelector('#making .step', { timeout: 60000 });
@@ -136,11 +141,24 @@ let NAME = null;   // the app names the project's folder (by the date): read fro
   const shown = await page.locator('#making .step').evaluateAll((els) => els.map((e) => e.dataset.step));
   check('while the reel is made, its steps are shown', shown.join(',') === 'upload,listen,edit,review', shown.join(','));
   check('and the reel is called by its idea', (await page.locator('.crumb').innerText()) === 'רילז על הבוקר שלי בים');
+  await page.waitForSelector('#making .step.now[data-step="listen"] .hint');
+  const hintDown = await page.locator('#making .step.now .hint').innerText();
+  held.model = false;
+  await page.waitForFunction(() => { const x = document.querySelector('#making .step.now .hint'); return !!x && !x.textContent.includes('מודל'); });
+  const hintHere = await page.locator('#making .step.now .hint').innerText();
+  check('the speech model is said to come down only when it does', hintDown.includes('הפעם יורד גם מודל התמלול') && hintHere === 'התמלול נעשה על המחשב שלכם.',
+    JSON.stringify([hintDown, hintHere]));
+  const stepTexts = await page.locator('#making .step').allInnerTexts();
+  check('and Claude watches the reel to check its choices, not to polish', stepTexts.some((t) => t.includes('Claude צופה בריל ובודק את הבחירות'))
+    && !stepTexts.some((t) => t.includes('מלטש')), JSON.stringify(stepTexts));
+  held.on = false;
+  await page.unroute('**/api/projects/*/job');
   // a made reel opens on its decisions: everything that was filmed, and what is in the reel, what is out and why
   await page.waitForSelector('#dec .dp', { timeout: 180000 });
   await page.waitForTimeout(500);
   let p = await project();
   log('first edit');
+  check('the server said so for this reel: the model came down with its first transcription', (await get(`/api/projects/${NAME}/job`)).model_download === true);
   check('then by the name Claude gave it', (await page.locator('.crumb').innerText()) === 'בדיקה' && p.title === 'בדיקה');
   check('the plan dropped the clip that does not exist', p.plan.segments.length === 3 && !p.plan.segments.some((s) => s.clip_id === 'c9'), `segments=${p.plan.segments.length}`);
   check('automatic review answered in the chat', (await page.locator('.msg.ai').count()) === 2 && (await page.locator('.msg.ai .chip:has-text("בדיקה")').count()) === 1);
